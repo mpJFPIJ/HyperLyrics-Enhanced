@@ -98,7 +98,16 @@ class AppleUiProbeSamplingPolicyTest {
         ).substringBefore("private fun nativeMaskDrawRectStateDetails(flex: ViewGroup): String {")
         // An owner mismatch must invalidate the complete inventory; counting
         // it as a normal immutable edge difference produces false E-8 evidence.
-        assertTrue(immutableReader.contains("AppleReflection.field(mask, \"k\") !== flex"))
+        // Obfuscated identifiers live in the pinned host profile, not in
+        // the diagnostics. The same immutable owner gate still applies.
+        val profile = listOf(
+            File("app/src/main/java/io/github/proify/lyricon/amprovider/xposed/AppleMusicHookProfiles.kt"),
+            File("src/main/java/io/github/proify/lyricon/amprovider/xposed/AppleMusicHookProfiles.kt"),
+        ).first(File::isFile).readText()
+        assertTrue(profile.contains("const val MASK_OWNER = \"k\""))
+        assertTrue(immutableReader.contains(
+            "AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_OWNER) !== flex",
+        ))
         assertTrue(immutableReader.contains("return@runCatching null"))
     }
 

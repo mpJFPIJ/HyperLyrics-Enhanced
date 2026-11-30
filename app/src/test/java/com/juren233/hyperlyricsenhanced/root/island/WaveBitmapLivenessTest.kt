@@ -43,6 +43,9 @@ class WaveBitmapLivenessTest {
         assertTrue(source.contains("artwork == null || !isWaveBitmapNotRecycled("))
         assertTrue(source.contains("if (artwork == null || !isWaveBitmapNotRecycled("))
         assertTrue(source.contains("return deferredRetryFailure(allowDeferredRetry)"))
-        assertTrue(source.contains("if (isWaveBitmapNotRecycled(isRecycled = { bitmap.isRecycled }))"))
+        // The native callback's bitmap is diagnostic-only now; the actual
+        // fallback must validate the provenance-checked weak artwork ref.
+        assertTrue(source.contains("if (remembered != null && verifiedArt != null &&"))
+        assertTrue(source.contains("isWaveBitmapNotRecycled(isRecycled = { verifiedArt.isRecycled })"))
     }
 }

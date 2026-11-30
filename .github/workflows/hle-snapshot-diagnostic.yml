@@ -40,12 +40,12 @@ jobs:
           sdkmanager --list --channel=3 > "$RUNNER_TEMP/android-sdk-packages.txt"
           echo "Android 17 SDK candidates:"
           grep -iE 'platforms;android-(37|CinnamonBun)|Android 17|Cinnamon Bun' "$RUNNER_TEMP/android-sdk-packages.txt" || true
-          if grep -Eq '^[[:space:]]*platforms;android-37[[:space:]]*[|]' "$RUNNER_TEMP/android-sdk-packages.txt"; then
-            sdkmanager --channel=3 'platforms;android-37'
-          elif grep -Eq '^[[:space:]]*platforms;android-CinnamonBun[[:space:]]*[|]' "$RUNNER_TEMP/android-sdk-packages.txt"; then
-            sdkmanager --channel=3 'platforms;android-CinnamonBun'
+          # Android 17 uses versioned SDK paths, e.g. android-37.0.
+          # Choose the baseline API 37.0 package matching compileSdk = 37.
+          if grep -Eq '^[[:space:]]*platforms;android-37[.]0[[:space:]]*[|]' "$RUNNER_TEMP/android-sdk-packages.txt"; then
+            sdkmanager --channel=3 'platforms;android-37.0'
           else
-            echo "::error::Android 17 platform not available in the Android SDK channels"
+            echo "::error::Android 17 platform android-37.0 is unavailable"
             exit 1
           fi
 

@@ -21,10 +21,12 @@ import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaArtworkSampler
 import com.juren233.hyperlyricsenhanced.root.utils.CoverColorHelper
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import com.juren233.hyperlyricsenhanced.root.utils.RuntimeResourceCleanup
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Field
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ExecutorService
@@ -69,6 +71,7 @@ internal object IslandMusicWaveColorHooker {
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>())
     )
     private val colorRequest = AtomicInteger()
+    private val waveResultDeliveryFailures = WaveResultDeliveryFailures()
     private val colorCache = LruCache<String, WaveColors>(8)
 
     @Volatile
@@ -84,10 +87,16 @@ internal object IslandMusicWaveColorHooker {
     private var desiredColors: WaveColors? = null
 
     @Volatile
+    private var desiredSongStamp: WaveArtworkSongStamp? = null
+
+    @Volatile
     private var desiredToken: String? = null
 
     @Volatile
     private var pendingToken: String? = null
+
+    @Volatile
+    private var pendingSongStamp: WaveArtworkSongStamp? = null
 
     @Volatile
     private var inputToken: String? = null
@@ -98,11 +107,58 @@ internal object IslandMusicWaveColorHooker {
     @Volatile
     private var overrideApplied = false
 
+    private data class AcceptedArtwork(
+        val bitmap: WeakReference<Bitmap>,
+        val song: WaveArtworkSongStamp,
+    )
+
     @Volatile
-    private var lastArtworkRef: java.lang.ref.WeakReference<Bitmap>? = null
+    private var lastArtworkRef: AcceptedArtwork? = null
+
+    /** Stable snapshot on either side of song updates; missing identity is
+     * never permission to reuse another track's artwork. */
+    private fun currentArtworkSongStamp(): WaveArtworkSongStamp? {
+        val generation = LyriconDataBridge.versionCounter.get()
+        val song = LyriconDataBridge.currentSong
+        val title = song?.name?.takeIf { it.isNotBlank() }
+            ?: LyriconDataBridge.currentSongName
+        val stamp = WaveArtworkProvenancePolicy.snapshot(generation, song?.id, title)
+        return stamp.takeIf { generation == LyriconDataBridge.versionCounter.get() }
+    }
+
+    private fun rememberAcceptedArtwork(bitmap: Bitmap, song: WaveArtworkSongStamp) {
+        if (WaveArtworkProvenancePolicy.canReuse(song, currentArtworkSongStamp())) {
+            lastArtworkRef = AcceptedArtwork(WeakReference(bitmap), song)
+        }
+    }
+
+    private fun liveDesiredColors(): WaveColors? = desiredColors?.takeIf {
+        WaveArtworkProvenancePolicy.canReuse(desiredSongStamp, currentArtworkSongStamp())
+    }
+
+    /** `clearState` does not emit songChangedListeners, so the root lyric sink
+     * must explicitly retire an old palette even without a following song. */
+    internal fun onLyricTrackCleared() {
+        val boundaryGeneration = LyriconDataBridge.versionCounter.get()
+        runOnMain {
+            if (isWaveRetired() || LyriconDataBridge.versionCounter.get() != boundaryGeneration) {
+                return@runOnMain
+            }
+            val current = currentArtworkSongStamp()
+            if (!WaveArtworkProvenancePolicy.canReuse(lastArtworkRef?.song, current)) {
+                lastArtworkRef = null
+            }
+            if (!WaveArtworkProvenancePolicy.canReuse(desiredSongStamp, current)) {
+                runCatching { restoreNativeColors() }.onFailure { error ->
+                    HookLogger.e(TAG, "清曲后恢复原生律动颜色失败", error)
+                }
+            }
+        }
+    }
 
     @Volatile
     private var mediaTriggersInstalled = false
+    private val mediaTriggerLock = Any()
 
     @Volatile
     private var lastMediaFetchAt: Long = 0L
@@ -112,6 +168,7 @@ internal object IslandMusicWaveColorHooker {
 
     private val watchdogLock = Any()
     private var watchdogScheduled = false
+    private var watchdogRetired = false
 
     @Volatile
     private var watchdogDeadlineMs = 0L
@@ -121,6 +178,9 @@ internal object IslandMusicWaveColorHooker {
     private val songChangedListener = {
         scheduleColorsFromMediaChange()
     }
+
+    private fun isWaveRetired(): Boolean =
+        SystemUiHookLifetime.retired || synchronized(watchdogLock) { watchdogRetired }
 
     private val prefs: SharedPreferences?
         get() = (module as? HookEntry)?.prefs
@@ -204,6 +264,7 @@ internal object IslandMusicWaveColorHooker {
 
     fun refresh() {
         runOnMain {
+            if (isWaveRetired()) return@runOnMain
             armModeWatchdog()
             val sharedPrefs = prefs
             if (sharedPrefs == null || !isEnabled(sharedPrefs)) {
@@ -214,26 +275,31 @@ internal object IslandMusicWaveColorHooker {
             if (refreshColorsFromMediaSession("preference_refresh", allowDeferredRetry = false)) {
                 return@runOnMain
             }
-            val lastBitmap = lastArtworkRef?.get()
-            if (lastBitmap != null && !lastBitmap.isRecycled) {
+            val remembered = lastArtworkRef?.takeIf {
+                WaveArtworkProvenancePolicy.canReuse(it.song, currentArtworkSongStamp())
+            }
+            val lastBitmap = remembered?.bitmap?.get()
+            if (remembered != null && lastBitmap != null &&
+                isWaveBitmapNotRecycled(isRecycled = { lastBitmap.isRecycled })
+            ) {
                 // 媒体会话暂不可用时退回最近的封面，仍按最新偏好重算，保证模式切换立即生效
                 trace { "refresh: 媒体会话不可用，按最近封面重取色 bitmap=${System.identityHashCode(lastBitmap)}" }
-                scheduleOptimizedColors(lastBitmap, sharedPrefs)
+                scheduleOptimizedColors(lastBitmap, sharedPrefs, remembered.song)
             } else {
-                trace { "refresh: 无可用封面，重放期望色" }
-                desiredColors?.let { colorAccessor?.write(it) }
-                invalidateTrackedLottieViews()
+                trace { "refresh: 无同曲封面，恢复原生色" }
+                lastArtworkRef = null
+                restoreNativeColors()
             }
         }
     }
 
     /** 渲染管线捎带入口：宿主内容刷新已取得最新媒体信息时直接喂给取色管线。 */
     fun onMediaArtworkUpdated(mediaInfo: MediaMetadataHelper.MediaInfo?) {
+        if (isWaveRetired()) return
         val sharedPrefs = prefs ?: return
         val artwork = mediaInfo?.albumArt
-        if (artwork == null || artwork.isRecycled) return
-        lastArtworkRef = java.lang.ref.WeakReference(artwork)
-        if (!isEnabled(sharedPrefs)) return
+        if (artwork == null || !isWaveBitmapNotRecycled(isRecycled = { artwork.isRecycled })) return
+        val stamp = currentArtworkSongStamp() ?: return
         val lyricSong = LyriconDataBridge.currentSong
         val lyricTitle = lyricSong?.name?.takeIf { it.isNotBlank() }
             ?: LyriconDataBridge.currentSongName?.takeIf { it.isNotBlank() }
@@ -243,6 +309,10 @@ internal object IslandMusicWaveColorHooker {
                 lyricArtist = lyricSong?.artist?.takeIf { it.isNotBlank() },
                 mediaArtist = mediaInfo.artist,
                 mediaAlbum = mediaInfo.album,
+            ) || !WaveArtworkProvenancePolicy.hasPositiveTrackEvidence(
+                lyricTitle = lyricTitle,
+                mediaTitle = mediaInfo.title,
+                mediaAlbum = mediaInfo.album,
             )
         ) {
             // 切歌竞态：封面可能还是上一首的，不采用，交给切歌监听的延迟复查纠正
@@ -250,17 +320,23 @@ internal object IslandMusicWaveColorHooker {
             scheduleDeferredMediaRecheck()
             return
         }
+        rememberAcceptedArtwork(artwork, stamp)
+        if (!isEnabled(sharedPrefs)) return
         runOnMain {
-            runCatching { scheduleOptimizedColors(artwork, sharedPrefs) }.onFailure { e ->
+            if (isWaveRetired()) return@runOnMain
+            if (!WaveArtworkProvenancePolicy.canReuse(stamp, currentArtworkSongStamp())) return@runOnMain
+            runCatching { scheduleOptimizedColors(artwork, sharedPrefs, stamp) }.onFailure { e ->
                 HookLogger.e(TAG, "应用音频律动颜色失败", e)
             }
         }
     }
 
     private fun ensureMediaTriggers() {
-        if (mediaTriggersInstalled) return
-        mediaTriggersInstalled = true
-        LyriconDataBridge.addSongChangedListener(songChangedListener)
+        synchronized(mediaTriggerLock) {
+            if (SystemUiHookLifetime.retired || mediaTriggersInstalled) return
+            LyriconDataBridge.addSongChangedListener(songChangedListener)
+            mediaTriggersInstalled = true
+        }
         armModeWatchdog()
     }
 
@@ -273,6 +349,7 @@ internal object IslandMusicWaveColorHooker {
     private val modeWatchdog = object : Runnable {
         override fun run() {
             synchronized(watchdogLock) { watchdogScheduled = false }
+            if (isWaveRetired()) return
             runCatching {
                 val sharedPrefs = prefs
                 if (sharedPrefs != null && isEnabled(sharedPrefs)) {
@@ -286,7 +363,7 @@ internal object IslandMusicWaveColorHooker {
                     refresh()
                 }
             }.onFailure { e ->
-                HookLogger.e(TAG, "模式对账看门狗异常", e)
+                runCatching { HookLogger.e(TAG, "模式对账看门狗异常", e) }
             }
             if (!IslandWaveColorWatchdogPolicy.shouldKeepRunning(
                     nowMs = SystemClock.uptimeMillis(),
@@ -295,11 +372,24 @@ internal object IslandMusicWaveColorHooker {
             ) {
                 return
             }
-            synchronized(watchdogLock) {
-                if (watchdogScheduled) return
-                watchdogScheduled = true
+            runCatching { scheduleModeWatchdog() }.onFailure { error ->
+                runCatching { HookLogger.e(TAG, "模式看门狗重新调度失败", error) }
             }
-            mainHandler.postDelayed(this, MODE_WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private fun scheduleModeWatchdog() {
+        synchronized(watchdogLock) {
+            if (SystemUiHookLifetime.retired || watchdogRetired || watchdogScheduled) return
+            watchdogScheduled = true
+            try {
+                if (!mainHandler.postDelayed(modeWatchdog, MODE_WATCHDOG_INTERVAL_MS)) {
+                    watchdogScheduled = false
+                }
+            } catch (failure: Throwable) {
+                watchdogScheduled = false
+                throw failure
+            }
         }
     }
 
@@ -313,22 +403,33 @@ internal object IslandMusicWaveColorHooker {
             return
         }
         watchdogDeadlineMs = SystemClock.uptimeMillis() + IslandWaveColorWatchdogPolicy.WINDOW_MS
-        synchronized(watchdogLock) {
-            if (watchdogScheduled) return
-            watchdogScheduled = true
+        runCatching { scheduleModeWatchdog() }.onFailure { error ->
+            runCatching { HookLogger.e(TAG, "模式看门狗布防失败", error) }
         }
-        mainHandler.postDelayed(modeWatchdog, MODE_WATCHDOG_INTERVAL_MS)
     }
 
     private fun scheduleColorsFromMediaChange() {
+        if (isWaveRetired()) return
         val sharedPrefs = prefs ?: return
         if (!isEnabled(sharedPrefs)) return
         runOnMain {
+            if (isWaveRetired()) return@runOnMain
             armModeWatchdog()
+            val current = currentArtworkSongStamp()
+            if (!WaveArtworkProvenancePolicy.canReuse(lastArtworkRef?.song, current)) {
+                lastArtworkRef = null
+            }
+            if (!WaveArtworkProvenancePolicy.canReuse(desiredSongStamp, current)) {
+                // Accepted B artwork is not evidence that A's applied colors
+                // have been retired. Rollback failures must not skip B's fetch.
+                runCatching { restoreNativeColors() }.onFailure { error ->
+                    HookLogger.e(TAG, "切歌后恢复原生律动颜色失败", error)
+                }
+            }
             runCatching {
                 refreshColorsFromMediaSession("song_changed", allowDeferredRetry = true)
             }.onFailure { e ->
-                HookLogger.e(TAG, "切歌后重取音频律动颜色失败", e)
+                runCatching { HookLogger.e(TAG, "切歌后重取音频律动颜色失败", e) }
             }
         }
     }
@@ -342,6 +443,7 @@ internal object IslandMusicWaveColorHooker {
         allowDeferredRetry: Boolean
     ): Boolean {
         val sharedPrefs = prefs ?: return deferredRetryFailure(allowDeferredRetry)
+        val stamp = currentArtworkSongStamp() ?: return deferredRetryFailure(allowDeferredRetry)
         val context = resolveColorContext() ?: return deferredRetryFailure(allowDeferredRetry)
         val packageName = LyriconDataBridge.currentLyricPackageName?.takeIf { it.isNotEmpty() }
             ?: LyriconDataBridge.activePackageName?.takeIf { it.isNotEmpty() }
@@ -351,7 +453,7 @@ internal object IslandMusicWaveColorHooker {
             MediaMetadataHelper.getMediaInfo(context, packageName, HookLogger)
         }.getOrNull() ?: return deferredRetryFailure(allowDeferredRetry)
         val artwork = mediaInfo.albumArt
-        if (artwork == null || artwork.isRecycled) {
+        if (artwork == null || !isWaveBitmapNotRecycled(isRecycled = { artwork.isRecycled })) {
             return deferredRetryFailure(allowDeferredRetry)
         }
         val lyricSong = LyriconDataBridge.currentSong
@@ -363,15 +465,24 @@ internal object IslandMusicWaveColorHooker {
                 lyricArtist = lyricSong?.artist?.takeIf { it.isNotBlank() },
                 mediaArtist = mediaInfo.artist,
                 mediaAlbum = mediaInfo.album,
+            ) || !WaveArtworkProvenancePolicy.hasPositiveTrackEvidence(
+                lyricTitle = lyricTitle,
+                mediaTitle = mediaInfo.title,
+                mediaAlbum = mediaInfo.album,
             )
         ) {
             // 切歌竞态：MediaSession 元数据可能仍是上一首，封面不可信，交给延迟复查
             trace { "媒体封面与歌词标题不一致，跳过本轮: reason=$reason" }
             return deferredRetryFailure(allowDeferredRetry)
         }
-        lastArtworkRef = java.lang.ref.WeakReference(artwork)
+        if (!WaveArtworkProvenancePolicy.canReuse(stamp, currentArtworkSongStamp())) {
+            return deferredRetryFailure(allowDeferredRetry)
+        }
+        rememberAcceptedArtwork(artwork, stamp)
         trace { "按媒体会话封面重取色: reason=$reason, bitmap=${System.identityHashCode(artwork)}" }
-        scheduleOptimizedColors(artwork, sharedPrefs)
+        if (!scheduleOptimizedColors(artwork, sharedPrefs, stamp)) {
+            return deferredRetryFailure(allowDeferredRetry)
+        }
         return true
     }
 
@@ -448,38 +559,69 @@ internal object IslandMusicWaveColorHooker {
     }
 
     internal fun releaseForReload() {
+        check(Looper.myLooper() == Looper.getMainLooper()) {
+            "Island wave-color hot reload must release synchronously on the main thread"
+        }
         mediaRecheckToken.incrementAndGet()
-        LyriconDataBridge.removeSongChangedListener(songChangedListener)
-        mediaTriggersInstalled = false
+        val retirement = RuntimeResourceCleanup()
+        retirement.attempt("wave song listener") {
+            synchronized(mediaTriggerLock) {
+                if (mediaTriggersInstalled) {
+                    LyriconDataBridge.removeSongChangedListener(songChangedListener)
+                    // Keep registration ownership if removal failed; a later cleanup can retry.
+                    mediaTriggersInstalled = false
+                }
+            }
+        }
         watchdogDeadlineMs = 0L
-        synchronized(watchdogLock) { watchdogScheduled = false }
-        cleanup()
-        mainHandler.removeCallbacksAndMessages(null)
-        colorExecutor.shutdownNow()
+        retirement.attempt("wave watchdog") {
+            synchronized(watchdogLock) {
+                watchdogRetired = true
+                watchdogScheduled = false
+            }
+        }
+        retirement.attempt("wave native colors") { cleanup() }
+        retirement.attempt("wave handler") { mainHandler.removeCallbacksAndMessages(null) }
+        retirement.attempt("wave worker") { colorExecutor.shutdownNow() }
+        retirement.throwIfFailed()
     }
 
     fun cleanup() {
         colorRequest.incrementAndGet()
-        colorExecutor.shutdown()
-        runOnMain {
-            restoreNativeColors()
-            synchronized(trackedLottieViews) {
-                trackedLottieViews.clear()
+        waveResultDeliveryFailures.clear()
+        val retirement = RuntimeResourceCleanup()
+        retirement.attempt("wave color worker") { colorExecutor.shutdown() }
+        retirement.attempt("wave UI restoration") {
+            runOnMain {
+                val uiRetirement = RuntimeResourceCleanup()
+                uiRetirement.attempt("native wave colors") { restoreNativeColors() }
+                // A failed native static-field write leaves the override active. Retain
+                // the original colors, accessor and weak owners so rollback can retry.
+                if (!overrideApplied) {
+                    uiRetirement.attempt("wave Lottie views") {
+                        synchronized(trackedLottieViews) { trackedLottieViews.clear() }
+                    }
+                    uiRetirement.attempt("wave Lottie holders") {
+                        synchronized(trackedHolders) { trackedHolders.clear() }
+                    }
+                    uiRetirement.attempt("wave first color callbacks") { firstColorCallbacks.clear() }
+                    uiRetirement.attempt("original wave colors") { nativeColors = null }
+                    uiRetirement.attempt("native wave accessor") { colorAccessor = null }
+                }
+                uiRetirement.attempt("wave artwork reference") { lastArtworkRef = null }
+                uiRetirement.throwIfFailed()
             }
-            synchronized(trackedHolders) {
-                trackedHolders.clear()
-            }
-            firstColorCallbacks.clear()
-            nativeColors = null
-            colorAccessor = null
-            lastArtworkRef = null
         }
+        retirement.throwIfFailed()
     }
 
     private fun scheduleOptimizedColors(
         bitmap: Bitmap,
-        sharedPrefs: SharedPreferences
-    ) {
+        sharedPrefs: SharedPreferences,
+        song: WaveArtworkSongStamp,
+    ): Boolean {
+        if (isWaveRetired()) return false
+        if (!WaveArtworkProvenancePolicy.canReuse(song, currentArtworkSongStamp())) return false
         // cleanup()（如环境重初始化）会关掉取色线程；不复活的话异步重算会静默失败，
         // 表现为切模式/切歌后颜色永远停留在旧值，只有重放路径还活着。
         if (colorExecutor.isShutdown) {
@@ -489,102 +631,198 @@ internal object IslandMusicWaveColorHooker {
         val useGradient = IslandMusicWaveColorMode.usesCoverGradient(
             IslandRuntimePreferenceReader.getMusicWaveColorMode(sharedPrefs)
         )
-        val nextInputToken =
-            "${System.identityHashCode(bitmap)}:${bitmap.generationId}:" +
-                "${bitmap.width}x${bitmap.height}:$useGradient"
+        val bitmapInputToken = waveBitmapInputToken(
+            identity = System.identityHashCode(bitmap),
+            generationId = { bitmap.generationId },
+            width = { bitmap.width },
+            height = { bitmap.height },
+            gradient = useGradient,
+        ) ?: return false
+        val nextInputToken = "$bitmapInputToken:${song.generation}:${song.songId}:${song.title}"
+        if (waveResultDeliveryFailures.consumeIfCurrent(colorRequest.get(), pendingToken, inputToken)) {
+            pendingToken = null
+            pendingSongStamp = null
+            inputToken = null
+        }
         if (inputToken == nextInputToken) {
-            if (pendingToken != null) {
+            if (pendingToken != null &&
+                WaveArtworkProvenancePolicy.canReuse(pendingSongStamp, song)
+            ) {
                 trace { "调度早退: 输入未变且有在途任务 inputToken=$inputToken" }
-                return
+                return true
             }
             val token = desiredToken
-            val colors = desiredColors
+            val colors = liveDesiredColors()
             trace { "调度早退: 输入未变，重放期望色 token=$token" }
-            if (token != null && colors != null) applyOptimizedColors(colors, token)
-            return
+            if (token != null && colors != null) {
+                applyOptimizedColors(colors, token, song)
+                return true
+            }
+            // A retired request or an unowned palette is not accepted work.
+            inputToken = null
         }
-        inputToken = nextInputToken
         trace { "调度重算: inputToken=$nextInputToken" }
 
-        val sample = MediaArtworkSampler.sample(bitmap) ?: return
-        val token = "${MediaArtworkSampler.fingerprint(sample)}:$useGradient"
+        val (sample, token) = captureWaveSampleToken(
+            sample = { MediaArtworkSampler.sample(bitmap) },
+            fingerprint = { sample -> MediaArtworkSampler.fingerprint(sample) },
+            gradient = useGradient,
+            discard = { sample -> if (!sample.isRecycled) sample.recycle() },
+        ) ?: return false
+        inputToken = nextInputToken
 
-        if (desiredToken == token) {
-            sample.recycle()
+        if (desiredToken == token && liveDesiredColors() != null) {
+            retireSupersededPendingOnReuse(token)
+            discardWaveSampleSafely { sample.recycle() }
             trace { "调度早退: 同一封面已取色，直接复用 token=$token" }
-            desiredColors?.let { applyOptimizedColors(it, token) }
-            return
+            liveDesiredColors()?.let { applyOptimizedColors(it, token, song) }
+            return true
         }
-        if (pendingToken == token) {
-            sample.recycle()
-            return
+        if (pendingToken == token &&
+            WaveArtworkProvenancePolicy.canReuse(pendingSongStamp, song)
+        ) {
+            discardWaveSampleSafely { sample.recycle() }
+            return true
         }
 
         colorCache.get(token)?.let { colors ->
-            sample.recycle()
-            applyOptimizedColors(colors, token)
-            return
+            retireSupersededPendingOnReuse(token)
+            discardWaveSampleSafely { sample.recycle() }
+            applyOptimizedColors(colors, token, song)
+            return true
         }
 
         val request = colorRequest.incrementAndGet()
         pendingToken = token
-        runCatching {
+        pendingSongStamp = song
+        return runCatching {
             colorExecutor.execute {
-                if (colorRequest.get() != request || pendingToken != token) {
-                    sample.recycle()
+                if (!WaveArtworkProvenancePolicy.canReuse(song, currentArtworkSongStamp())) {
+                    // Same-song lyric replacement advances the generation but
+                    // does not notify songChangedListeners. Do not leave the
+                    // old pending token stuck in the same-input fast path.
+                    postWaveResultOrRecord(
+                        post = {
+                            mainHandler.post {
+                                if (colorRequest.get() == request && pendingToken == token) {
+                                    pendingToken = null
+                                    pendingSongStamp = null
+                                    inputToken = null
+                                }
+                            }
+                        },
+                        failed = {
+                            waveResultDeliveryFailures.record(request, token, nextInputToken)
+                        },
+                    )
+                    runCatching { if (!sample.isRecycled) sample.recycle() }
                     return@execute
                 }
-                val colors = try {
-                    colorsFromPalette(
-                        ColorExtractor.extractThemePalette(
-                            sample,
-                            if (useGradient) 4 else 1
-                        ).onBlackBackground,
-                        useGradient
-                    )
-                } catch (e: Throwable) {
-            HookLogger.e(TAG, "提取音频律动颜色失败", e)
-                    null
-                } finally {
-                    sample.recycle()
+                if (colorRequest.get() != request || pendingToken != token) {
+                    runCatching { if (!sample.isRecycled) sample.recycle() }
+                    return@execute
                 }
+                val colors = processOwnedWaveSample(
+                    sample = sample,
+                    extract = { owned ->
+                        colorsFromPalette(
+                            ColorExtractor.extractThemePalette(
+                                owned,
+                                if (useGradient) 4 else 1
+                            ).onBlackBackground,
+                            useGradient
+                        )
+                    },
+                    discard = { owned -> if (!owned.isRecycled) owned.recycle() },
+                    reportFailure = { failure -> HookLogger.e(TAG, "提取音频律动颜色失败", failure) },
+                )
 
-                runOnMain {
-                    if (colors != null) colorCache.put(token, colors)
-                    if (colorRequest.get() != request || pendingToken != token) return@runOnMain
-                    pendingToken = null
-                    val currentPrefs = prefs
-                    if (colors == null || currentPrefs == null || !isEnabled(currentPrefs)) {
-                        if (colors == null) inputToken = null
-                        return@runOnMain
-                    }
-                    val currentGradient = IslandMusicWaveColorMode.usesCoverGradient(
-                        IslandRuntimePreferenceReader.getMusicWaveColorMode(currentPrefs)
-                    )
-                    if (currentGradient != useGradient) return@runOnMain
-                    applyOptimizedColors(colors, token)
-                }
+                postWaveResultOrRecord(
+                    post = {
+                        mainHandler.post uiResult@{
+                            if (colors != null) colorCache.put(token, colors)
+                            if (!WaveArtworkProvenancePolicy.canReuse(song, currentArtworkSongStamp())) {
+                                if (colorRequest.get() == request) {
+                                    pendingToken = null
+                                    pendingSongStamp = null
+                                    inputToken = null
+                                }
+                                return@uiResult
+                            }
+                            if (colorRequest.get() != request || pendingToken != token) return@uiResult
+                            pendingToken = null
+                            pendingSongStamp = null
+                            val currentPrefs = prefs
+                            if (colors == null || currentPrefs == null || !isEnabled(currentPrefs)) {
+                                if (colors == null) inputToken = null
+                                return@uiResult
+                            }
+                            val currentGradient = IslandMusicWaveColorMode.usesCoverGradient(
+                                IslandRuntimePreferenceReader.getMusicWaveColorMode(currentPrefs)
+                            )
+                            if (currentGradient != useGradient) return@uiResult
+                            applyOptimizedColors(colors, token, song)
+                        }
+                    },
+                    failed = {
+                        waveResultDeliveryFailures.record(request, token, nextInputToken)
+                        runCatching { HookLogger.w(TAG, "音频律动取色结果提交主线程失败") }
+                    },
+                )
             }
-        }.onFailure { e ->
-            sample.recycle()
-            if (colorRequest.get() == request && pendingToken == token) pendingToken = null
-            HookLogger.e(TAG, "调度音频律动取色任务失败", e)
+            true
+        }.getOrElse { e ->
+            runCatching { if (!sample.isRecycled) sample.recycle() }
+            val currentRequest = colorRequest.get()
+            val rejectedCurrent = currentRequest == request && pendingToken == token
+            val retryInput = shouldRetryRejectedWaveInput(
+                currentRequest = currentRequest,
+                rejectedRequest = request,
+                pendingToken = pendingToken,
+                rejectedToken = token,
+                inputToken = inputToken,
+                rejectedInputToken = nextInputToken,
+            )
+            if (rejectedCurrent) pendingToken = null
+            if (rejectedCurrent) pendingSongStamp = null
+            if (retryInput) inputToken = null
+            runCatching { HookLogger.e(TAG, "调度音频律动取色任务失败", e) }
+            false
         }
     }
 
-    private fun applyOptimizedColors(colors: WaveColors, token: String) {
+    private fun retireSupersededPendingOnReuse(token: String) {
+        if (!shouldRetirePendingWaveOnReuse(pendingToken, token)) return
+        // Main-thread ownership: an old A result must not overwrite a reused B palette.
+        colorRequest.incrementAndGet()
+        pendingToken = null
+        pendingSongStamp = null
+    }
+
+    private fun applyOptimizedColors(
+        colors: WaveColors,
+        token: String,
+        song: WaveArtworkSongStamp,
+    ) {
+        if (!WaveArtworkProvenancePolicy.canReuse(song, currentArtworkSongStamp())) return
         // 可见的 Lottie 不会因静态字段变化而自动重读（用户实测必须重绑才变色），
         // 因此记录应用前颜色，仅在颜色真正变化时重挂原生颜色回调。
         val colorsChanged = desiredColors != colors
+        desiredSongStamp = song
         desiredColors = colors
         desiredToken = token
-        if (pendingToken == token) pendingToken = null
+        if (pendingToken == token) {
+            pendingToken = null
+            pendingSongStamp = null
+        }
         val accessor = colorAccessor ?: return
         if (!overrideApplied && nativeColors == null) {
             nativeColors = accessor.read()
         }
-        accessor.write(colors)
+        // Two reflective field writes are not atomic. Claim restoration ownership
+        // before writing the first field so a partial write cannot lose rollback.
         overrideApplied = true
+        accessor.write(colors)
         prefs?.let { lastAppliedMode = IslandRuntimePreferenceReader.getMusicWaveColorMode(it) }
         armModeWatchdog()
         trace { "应用取色: token=$token, colors=$colors, colorsChanged=$colorsChanged" }
@@ -611,14 +849,16 @@ internal object IslandMusicWaveColorHooker {
             val holders = synchronized(trackedHolders) { trackedHolders.keys.toList() }
             holders.forEach { holder ->
                 runCatching { method.invoke(holder) }.onFailure { e ->
-                    HookLogger.w(
-                        TAG,
-                        "重挂律动颜色回调失败: holder=${System.identityHashCode(holder)}",
-                        e
-                    )
+                    runCatching {
+                        HookLogger.w(
+                            TAG,
+                            "重挂律动颜色回调失败: holder=${System.identityHashCode(holder)}",
+                            e
+                        )
+                    }
                 }
             }
-            trace { "重挂律动颜色回调: holders=${holders.size}" }
+            runCatching { trace { "重挂律动颜色回调: holders=${holders.size}" } }
         } finally {
             reapplyingLottieCallbacks = false
         }
@@ -628,13 +868,17 @@ internal object IslandMusicWaveColorHooker {
     private fun restoreNativeColors(rootView: ViewGroup? = null) {
         colorRequest.incrementAndGet()
         desiredColors = null
+        desiredSongStamp = null
         desiredToken = null
         pendingToken = null
+        pendingSongStamp = null
         inputToken = null
         lastAppliedMode = IslandMusicWaveColorMode.UNSPECIFIED
         val wasApplied = overrideApplied
         if (overrideApplied) {
-            nativeColors?.let { colorAccessor?.write(it) }
+            val original = checkNotNull(nativeColors) { "Missing original wave colors for rollback" }
+            val accessor = checkNotNull(colorAccessor) { "Missing native wave accessor for rollback" }
+            accessor.write(original)
             overrideApplied = false
         }
         if (wasApplied) {
@@ -688,7 +932,9 @@ internal object IslandMusicWaveColorHooker {
         val views = synchronized(trackedLottieViews) {
             trackedLottieViews.keys.toList()
         }
-        views.forEach(View::invalidate)
+        val retirement = RuntimeResourceCleanup()
+        views.forEach { view -> retirement.attempt("wave Lottie view") { view.invalidate() } }
+        retirement.throwIfFailed()
     }
 
     private fun invalidateLottieViews(view: View) {
@@ -714,9 +960,11 @@ internal object IslandMusicWaveColorHooker {
         override fun intercept(chain: Chain): Any? {
             if (SystemUiHookLifetime.retired) return chain.proceed()
             val result = chain.proceed()
+            // Our own holder re-registration must not overwrite the rollback
+            // snapshot or recursively launch another MediaSession fetch.
+            if (reapplyingLottieCallbacks) return result
             runCatching {
                 val bitmap = chain.args.firstOrNull() as? Bitmap ?: return@runCatching
-                lastArtworkRef = java.lang.ref.WeakReference(bitmap)
                 val holder = chain.thisObject
                 val classLoader = holder?.javaClass?.classLoader
                 if (classLoader != null && firstColorCallbacks.add(classLoader)) {
@@ -738,8 +986,10 @@ internal object IslandMusicWaveColorHooker {
                     trace { "回调时功能未启用，重置覆盖状态" }
                     colorRequest.incrementAndGet()
                     desiredColors = null
+                    desiredSongStamp = null
                     desiredToken = null
                     pendingToken = null
+                    pendingSongStamp = null
                     inputToken = null
                     overrideApplied = false
                     invalidateTrackedLottieViews()
@@ -751,9 +1001,15 @@ internal object IslandMusicWaveColorHooker {
                         // 统一以媒体会话封面为取色源：原生缓存封面（64px 调色板位图）与
                         // 媒体封面采样指纹不同，双源调度会令颜色来回跳（闪烁）。
                         if (!refreshColorsFromMediaSession("native_color_callback", allowDeferredRetry = false)) {
-                            if (!bitmap.isRecycled) {
-                                trace { "媒体封面不可用，回退原生回调封面取色" }
-                                scheduleOptimizedColors(bitmap, sharedPrefs)
+                            val remembered = lastArtworkRef?.takeIf {
+                                WaveArtworkProvenancePolicy.canReuse(it.song, currentArtworkSongStamp())
+                            }
+                            val verifiedArt = remembered?.bitmap?.get()
+                            if (remembered != null && verifiedArt != null &&
+                                isWaveBitmapNotRecycled(isRecycled = { verifiedArt.isRecycled })
+                            ) {
+                                trace { "媒体封面不可用，仅复用已确认同曲封面" }
+                                scheduleOptimizedColors(verifiedArt, sharedPrefs, remembered.song)
                             }
                         }
                     }.onFailure { e ->
@@ -780,13 +1036,14 @@ internal object IslandMusicWaveColorHooker {
             val result = chain.proceed()
             runCatching {
                 if (!overrideApplied) return@runCatching
-                val colors = desiredColors ?: return@runCatching
-                val sharedPrefs = prefs ?: return@runCatching
-                if (!isEnabled(sharedPrefs)) return@runCatching
-                // 记录原生当前想写的颜色，作为关闭功能恢复原生色时的最新值
+                // Even if a song switch made our desired palette obsolete,
+                // capture the host's newly written native value for rollback.
                 (chain.args.firstOrNull() as? Int)?.let { value ->
                     recordNativeColor(methodName, value)
                 }
+                val colors = liveDesiredColors() ?: return@runCatching
+                val sharedPrefs = prefs ?: return@runCatching
+                if (!isEnabled(sharedPrefs)) return@runCatching
                 val holder = chain.thisObject
                 val classLoader = holder?.javaClass?.classLoader
                     ?: IslandMusicWaveColorHooker.module?.javaClass?.classLoader
@@ -857,7 +1114,7 @@ internal object IslandMusicWaveColorHooker {
                     val refreshScheduled = now - lastMediaFetchAt >= MEDIA_REFRESH_MIN_INTERVAL_MS &&
                         refreshColorsFromMediaSession("lottie_rebind", allowDeferredRetry = false)
                     if (!refreshScheduled) {
-                        desiredColors?.let { colorAccessor?.write(it, holder) }
+                        liveDesiredColors()?.let { colorAccessor?.write(it, holder) }
                     }
                 }
                 lottieView.invalidate()

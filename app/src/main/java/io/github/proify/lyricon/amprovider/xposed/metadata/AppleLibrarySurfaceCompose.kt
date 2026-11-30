@@ -101,7 +101,10 @@ internal fun AppleLibrarySurfaceHooks.refreshControllers(
             event = "library_epoxy_refresh_decision",
             details = "contentId=$mediaId, refs=${refs.size}, collected=$collectedRefs, " +
                 "stale=$staleRefs, alreadyApplied=$alreadyAppliedRefs, " +
-                "targets=${targets.size}, alias=${alias?.title}/${alias?.artist}/${alias?.album}",
+                "targets=${targets.size}, " +
+                "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                "aliasAlbumPresent=${!alias?.album.isNullOrBlank()}",
         )
     }
     var scheduledTargets = 0

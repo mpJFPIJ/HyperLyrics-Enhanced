@@ -624,8 +624,10 @@ internal class AppleCollectionSurfaceHooks(
             host.logMetadataIdentity(
                 event = "playlist_row_direct_bound",
                 details = "contentId=$mediaId, titleView=${titleView != null}, " +
-                    "subtitleView=${subtitleView != null}, model=$modelTitle/$modelSubtitle, " +
-                    "accountArtist=$accountArtist, explicitMethod=" +
+                    "subtitleView=${subtitleView != null}, " +
+                    "modelTitlePresent=${!modelTitle.isNullOrBlank()}, " +
+                    "modelSubtitlePresent=${!modelSubtitle.isNullOrBlank()}, " +
+                    "accountArtistPresent=${!accountArtist.isNullOrBlank()}, explicitMethod=" +
                     mediaEntityTarget.runtimeMemberName(
                         AppleMusicRuntimeMember.COLLECTION_ENTITY_EXPLICIT_METHOD
                     ),
@@ -689,7 +691,9 @@ internal class AppleCollectionSurfaceHooks(
             host.logMetadataIdentity(
                 event = "playlist_row_direct_applied",
                 details = "contentId=$mediaId, titleApplied=$titleApplied, " +
-                    "subtitleApplied=$subtitleApplied, alias=${alias.title}/${alias.artist}",
+                    "subtitleApplied=$subtitleApplied, " +
+                    "aliasTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                    "aliasArtistPresent=${!alias.artist.isNullOrBlank()}",
             )
         }
         return titleApplied && subtitleApplied
@@ -757,8 +761,11 @@ internal class AppleCollectionSurfaceHooks(
                 ProviderLogger.info(
                     "Apple Music 元数据链路: event=collection_page_row_bound, " +
                         "contentId=$mediaId, pageType=$pageType, controllers=${controllers.size}, " +
-                        "entity=$entityName/$entityArtist, " +
-                        "effective=${alias?.title}/${alias?.artist}/${alias?.album}, " +
+                        "entityTitlePresent=${!entityName.isNullOrBlank()}, " +
+                        "entityArtistPresent=${!entityArtist.isNullOrBlank()}, " +
+                        "effectiveTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                        "effectiveArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                        "effectiveAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
                         "request=${host.shouldRequestOverride(mediaId)}"
                 )
             }
@@ -813,9 +820,11 @@ internal class AppleCollectionSurfaceHooks(
                         "binding=${binding?.javaClass?.name}@" +
                         "${binding?.let(System::identityHashCode)}, " +
                         "rootVisible=${root?.let(dataBindingHooks::isRootVisible) == true}, " +
-                        "effective=${alias?.title}/${alias?.artist}/${alias?.album}, " +
+                        "effectiveTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                        "effectiveArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                        "effectiveAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
                         "alreadyRendered=$aliasAlreadyRendered, request=$shouldRequest, " +
-                        "texts=${root?.let(dataBindingHooks::renderedTexts)}"
+                        "renderedTextCount=${root?.let(dataBindingHooks::renderedTexts)?.size ?: 0}"
                 )
             }
         }

@@ -10,11 +10,26 @@ import com.juren233.hyperlyricsenhanced.BuildConfig
 import com.juren233.hyperlyricsenhanced.common.lyric.LyricMetadataKeys
 import com.juren233.hyperlyricsenhanced.lyric.model.Song as LocalSong
 import io.github.proify.lyricon.lyric.model.Song as ProviderSong
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /** Metadata only: no lyric text, payload serialization, extra hooks, or release tracing. */
 internal object AppleMetadataFlowDiagnostics {
     private const val TAG = "AppleMetadataFlow"
     private val history by lazy { AppleMetadataTraceBuffer() }
+    // Generated independently for each host process. Never persist/log the key:
+    // a static hash would permit dictionary attacks against familiar song names.
+    private val traceTokenKey by lazy {
+        ByteArray(16).also { SecureRandom().nextBytes(it) }
+    }
+    private val traceMac = ThreadLocal.withInitial {
+        Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec(traceTokenKey, "HmacSHA256"))
+        }
+    }
+    private val knownSourceNames = setOf("QM", "NE", "KUWO", "KUGOU", "LB")
 
     fun record(stage: String, changedOnly: Boolean = false, details: () -> String) {
         if (!BuildConfig.DEBUG) return
@@ -45,15 +60,46 @@ internal object AppleMetadataFlowDiagnostics {
         System.identityHashCode(song),
     )
 
-    fun text(value: Any?): String = value?.toString().orEmpty()
-        .replace('\n', ' ').replace('\r', ' ').take(64)
+    /** Only decimal catalog IDs retain their exact value for cross-process
+     * correlation. An arbitrary media ID remains confidential. */
+    fun id(value: String?): String =
+        value?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) } ?: text(value)
+
+    /** Hook logs can be exported. Never return free-form song or artist
+     * substrings, even inside debug checkpoints. */
+    fun text(value: Any?): String {
+        val original = value?.toString()
+        if (original.isNullOrBlank()) {
+            return "p=0,l=${original?.length ?: 0}"
+        }
+        // Encode UTF-16 code units explicitly: CharsetEncoder would replace
+        // malformed surrogates, collapsing distinct metadata into one token.
+        val codeUnits = ByteArray(original.length * 2)
+        for (index in original.indices) {
+            val code = original[index].code
+            codeUnits[index * 2] = (code ushr 8).toByte()
+            codeUnits[index * 2 + 1] = code.toByte()
+        }
+        val digest = traceMac.get().doFinal(codeUnits)
+        val token = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(digest.copyOfRange(0, 9))
+        return "p=1,l=${original.length},h=$token"
+    }
 
     private fun snapshot(
         id: String?, title: String?, artist: String?, lines: Int,
         originalArtist: String?, source: String?, supplement: String?, identity: Int,
-    ): String = "{id=${text(id)},title=${text(title)},artist=${text(artist)}," +
-        "originalArtist=${text(originalArtist)},source=${text(source)}," +
-        "supplement=${text(supplement)},lines=$lines,obj=$identity}"
+    ): String {
+        val safeId = this.id(id)
+        val safeSource = when {
+            source == null -> "none"
+            source in knownSourceNames -> source
+            else -> "other"
+        }
+        return "{id=$safeId,title=${text(title)},artist=${text(artist)}," +
+            "originalArtist=${text(originalArtist)},source=$safeSource," +
+            "supplement=${supplement == "true"},lines=$lines,obj=$identity}"
+    }
 
     private fun now(): Long = SystemClock.elapsedRealtime()
 

@@ -139,9 +139,11 @@ object LyriconDataBridge : StateResetter {
         MediaCardDiagnosticLogger.log(
             stage = "bridge",
             event = "song_update_begin",
-            details = "incomingId=${MediaCardDiagnosticLogger.sanitize(song?.id)},incomingTitle=${MediaCardDiagnosticLogger.sanitize(song?.name)},incomingLines=${song?.lyrics.orEmpty().size}",
+            details = "incomingIdPresent=${!song?.id.isNullOrBlank()}," +
+                "incomingTitlePresent=${!song?.name.isNullOrBlank()},incomingLines=${song?.lyrics.orEmpty().size}",
         )
-        HookLogger.d("LyriconDataBridge", "歌曲变更: ${song?.name}")
+        HookLogger.d("LyriconDataBridge", "歌曲变更: present=${song != null}, " +
+            "lines=${song?.lyrics.orEmpty().size}")
         isTextMode = false
         currentSong = song
         currentSongName = song?.name
@@ -177,7 +179,7 @@ object LyriconDataBridge : StateResetter {
             stage = "bridge",
             event = "song_update_complete",
             reason = if (song == null) "cleared" else "prepared",
-            details = "incomingId=${MediaCardDiagnosticLogger.sanitize(song?.id)},version=${versionCounter.get()}",
+            details = "incomingIdPresent=${!song?.id.isNullOrBlank()},version=${versionCounter.get()}",
         )
         if (song != null) {
             songChangedListeners.forEach { listener -> listener() }
@@ -188,7 +190,7 @@ object LyriconDataBridge : StateResetter {
         val previousSong = currentSong ?: return false
         if (!isSameSong(previousSong, song)) return false
 
-        HookLogger.d("LyriconDataBridge", "同曲内容更新: ${song.name}")
+        HookLogger.d("LyriconDataBridge", "同曲内容更新")
         isTextMode = false
         currentSong = song
         currentSongName = song.name
@@ -460,7 +462,8 @@ object LyriconDataBridge : StateResetter {
         MediaCardDiagnosticLogger.log(
             stage = "bridge",
             event = "clear_begin",
-            details = "oldSongId=${MediaCardDiagnosticLogger.sanitize(currentSong?.id)},oldPosition=$currentPosition,oldPlaying=$currentPlaybackState",
+            details = "oldSongIdPresent=${!currentSong?.id.isNullOrBlank()}," +
+                "oldPosition=$currentPosition,oldPlaying=$currentPlaybackState",
         )
         currentSong = null
         currentSongName = null

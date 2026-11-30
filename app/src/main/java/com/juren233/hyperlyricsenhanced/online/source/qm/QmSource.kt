@@ -10,6 +10,7 @@ import com.juren233.hyperlyricsenhanced.online.model.Source
 import com.juren233.hyperlyricsenhanced.online.utils.QmCryptoUtils
 import com.juren233.hyperlyricsenhanced.online.utils.QrcParser
 import com.juren233.hyperlyricsenhanced.utils.LogManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -88,6 +89,8 @@ class QmSource(
                     picUrl = picUrl
                 )
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             LogManager.w("QmSource", "搜索异常", e)
             emptyList()
@@ -149,6 +152,8 @@ class QmSource(
 
             QrcParser.parse(lyricsData)
 
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             LogManager.w("QmSource", "歌词获取异常", e)
             null

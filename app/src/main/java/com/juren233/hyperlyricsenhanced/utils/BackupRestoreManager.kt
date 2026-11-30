@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.io.IOException
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.common.ServiceConstants
 import com.juren233.hyperlyricsenhanced.common.UIConstants
@@ -28,7 +29,9 @@ object BackupRestoreManager {
         val prefs = context.getSharedPreferences(UIConstants.PREF_NAME, Context.MODE_PRIVATE)
         val config = JSONObject()
         prefs.all.forEach { (key, value) ->
-            if (key == RootConstants.KEY_HOOK_AI_TRANS_API_KEY) return@forEach
+            if (key == RootConstants.KEY_HOOK_AI_TRANS_API_KEY ||
+                key == RootConstants.KEY_HOOK_AI_TRANS_API_KEYS
+            ) return@forEach
             when (value) {
                 is Boolean -> config.put(key, value)
                 is Int -> config.put(key, value)
@@ -60,7 +63,8 @@ object BackupRestoreManager {
                     val key = keys.next()
                     val value = config.get(key)
                     if (key == "key_send_normal_notification" || key == "key_send_focus_notification" || key == "key_persistent_foreground"
-                        || key == RootConstants.KEY_HOOK_AI_TRANS_API_KEY) continue
+                        || key == RootConstants.KEY_HOOK_AI_TRANS_API_KEY
+                        || key == RootConstants.KEY_HOOK_AI_TRANS_API_KEYS) continue
                     if (key == ServiceConstants.KEY_NOTIFICATION_WHITELIST ||
                         key == RootConstants.KEY_HOOK_ISLAND_ALBUM_COVER_STYLE_APP_WHITELIST
                     ) {
@@ -117,7 +121,9 @@ fun rememberBackupRestoreHelper(snackbarHostState: SnackbarHostState): BackupRes
                 try {
                     val jsonBytes = BackupRestoreManager.buildBackupJson(context).toByteArray(Charsets.UTF_8)
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use {
+                        (context.contentResolver.openOutputStream(uri) ?: throw IOException(
+                            "Cannot open backup destination for writing"
+                        )).use {
                             it.write(jsonBytes)
                             it.flush()
                         }
@@ -144,7 +150,7 @@ fun rememberBackupRestoreHelper(snackbarHostState: SnackbarHostState): BackupRes
                 try {
                     val json = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use {
-                            it.bufferedReader(Charsets.UTF_8).readText()
+                            BackupPayloadIo.readUtf8(it)
                         } ?: ""
                     }
                     if (json.isBlank()) {

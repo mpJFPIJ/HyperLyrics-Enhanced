@@ -11,6 +11,23 @@ package com.juren233.hyperlyricsenhanced.lyric.view.line
  * Returning false while the text does not overflow keeps the line retryable.
  */
 internal object MarqueeStartPolicy {
+    /** A posted start is a deferred mutation of a particular bound line.
+     * Reject a callback queued before rebind, pause, detach or role change. */
+    fun canDispatchQueuedStart(
+        queuedModel: Any,
+        currentModel: Any,
+        queuedGeneration: Long,
+        currentGeneration: Long,
+        contentSwitchPaused: Boolean,
+        layoutRolePaused: Boolean,
+        playbackActive: Boolean,
+        scrollStarted: Boolean,
+        attached: Boolean,
+        shown: Boolean,
+    ): Boolean = queuedModel === currentModel && queuedGeneration == currentGeneration &&
+        !contentSwitchPaused && !layoutRolePaused && playbackActive &&
+        scrollStarted && attached && shown
+
     fun canStart(
         playbackActive: Boolean,
         isStaticPreview: Boolean,

@@ -592,7 +592,10 @@ class LocalTimelineDriver(
             renderSink.onSongChanged(song)
         }
         renderSink.onMetadata(track.title, track.artist, track.album, track.packageName)
-        resetSourceClock()
+        // A same-track translation/content revision does not invalidate the
+        // lyric provider's fresh clock. A true track switch already retires
+        // it in onTrackChanged; fallback cross-track apply must also reset.
+        if (!sameTrack) resetSourceClock()
         timelinePosition()?.let(renderSink::onPositionChanged)
         refreshRenderPlaybackState()
         HookLogger.i(

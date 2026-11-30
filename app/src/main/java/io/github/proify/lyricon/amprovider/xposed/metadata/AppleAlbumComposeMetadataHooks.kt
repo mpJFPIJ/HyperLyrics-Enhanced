@@ -205,7 +205,7 @@ internal class AppleAlbumComposeMetadataHooks(
                 "albumId=${page.id}, contentId=$id, active=$pageActive, shouldRequest=$shouldRequest, " +
                     "vm=${System.identityHashCode(vm)}, fragment=${System.identityHashCode(fragment)}, " +
                     "resumed=${fragment?.let { resumed?.invoke(it) }}, current=${current(page)}, " +
-                    "alias=${host.effectiveAlias(id)}"
+                    "aliasFound=${host.effectiveAlias(id) != null}"
             }
             if (!pageActive || !shouldRequest || !page.requested.add(id)) return@post
             runtime.mainHandler.post resolve@{

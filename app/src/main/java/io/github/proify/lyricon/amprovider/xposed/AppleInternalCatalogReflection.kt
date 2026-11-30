@@ -318,7 +318,9 @@ internal fun AppleInternalCatalogResolver.parseCatalogEntity(
     }
     if (relationshipArtists.isNotEmpty() && artist != attributeArtist) {
         ProviderLogger.info(
-            "Apple 歌手关系名称已优先: attributes=$attributeArtist, relationship=$artist"
+            "Apple 歌手关系名称已优先: " +
+                "attributeArtistPresent=${attributeArtist.isNotBlank()}, " +
+                "relationshipArtistPresent=${artist.isNotBlank()}"
         )
     }
     val isrc = if (entityType == LocalizedEntityType.SONG) {

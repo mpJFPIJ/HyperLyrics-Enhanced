@@ -17,5 +17,7 @@ data class SyncData(
     val notificationAlbumBitmapCircular: Bitmap?,
     val identifier: String,
     val lyricInfoRaw: String? = null,
-    val lyricRaw: String? = null
+    val lyricRaw: String? = null,
+    /** Monotonic media-session song event, shared with the early reset signal. */
+    val songEpoch: Long = 0L,
 )

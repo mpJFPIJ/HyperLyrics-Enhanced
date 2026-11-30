@@ -15,8 +15,6 @@ import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import com.juren233.hyperlyricsenhanced.lyric.DynamicLyricData
 import com.juren233.hyperlyricsenhanced.service.LiveLyricService
-import java.io.BufferedReader
-import java.io.InputStreamReader
 
 internal data class LogExportMusicApp(
     val packageName: String,
@@ -104,9 +102,9 @@ internal object LogExportEnvironmentCollector {
     private fun readSystemProperty(key: String): String? {
         return runCatching {
             val process = Runtime.getRuntime().exec(arrayOf("getprop", key))
-            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            BoundedProcessReader.read(process, timeoutMs = 2_000L) { reader ->
                 reader.readLine()?.trim()?.takeIf(String::isNotEmpty)
-            }.also { process.waitFor() }
+            }
         }.getOrNull()
     }
 }

@@ -11,7 +11,6 @@ import com.juren233.hyperlyricsenhanced.root.island.renderer.BaseIslandRenderer
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
-import java.util.WeakHashMap
 
 /**
  * The two full-island viewports still measure at their maximum capacity. After native
@@ -20,7 +19,10 @@ import java.util.WeakHashMap
  */
 internal object IslandFullIslandDynamicWidth {
     private data class ResultApi(val getters: List<Method>, val constructor: Constructor<*>)
-    private val resultApis = WeakHashMap<Class<*>, ResultApi>()
+    private val resultApis = WeakClassValueCache { type ->
+        ResultApi(IslandDynamicLimitProfile.RESULT_GETTERS.map { type.getMethod(it) },
+            type.getConstructor(*Array(9) { Int::class.javaPrimitiveType!! }))
+    }
     private var loggedHit = false
 
     fun apply(result: Any?, params: Any?, helper: Any?, pad: Boolean): Any? {
@@ -42,10 +44,7 @@ internal object IslandFullIslandDynamicWidth {
             val rightArea = IslandViewHelper.findViewByName(root, "area_right") as? ViewGroup ?: return result
             if (left.measuredWidth <= 0 || right.measuredWidth <= 0) return result
             // All runtime descriptors are the existing, original-DEX-verified result profile.
-            val api = resultApis.getOrPut(result.javaClass) {
-                ResultApi(IslandDynamicLimitProfile.RESULT_GETTERS.map { result.javaClass.getMethod(it) },
-                    result.javaClass.getConstructor(*Array(9) { Int::class.javaPrimitiveType!! }))
-            }
+            val api = resultApis.valueFor(result.javaClass)
             val values = api.getters.map { it.invoke(result) as Int }.toMutableList()
             // A preview promotion may temporarily reserve an incoming width. It is not
             // a new maximum capacity; preserve the last native limit until landing.

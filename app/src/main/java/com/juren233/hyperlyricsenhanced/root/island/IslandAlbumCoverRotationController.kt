@@ -8,6 +8,7 @@ import android.view.animation.LinearInterpolator
 import android.widget.ImageView
 import com.juren233.hyperlyricsenhanced.BuildConfig
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
 internal data class IslandCoverPivot(
@@ -69,8 +70,10 @@ internal object IslandAlbumCoverRotationController {
     fun detach(view: ImageView) {
         runOnMain {
             val state = states.remove(view) ?: return@runOnMain
-            view.removeOnAttachStateChangeListener(attachStateListener)
-            view.removeOnLayoutChangeListener(layoutChangeListener)
+            runCatching { view.removeOnAttachStateChangeListener(attachStateListener) }
+                .onFailure { logCleanupFailure("remove attach listener", it) }
+            runCatching { view.removeOnLayoutChangeListener(layoutChangeListener) }
+                .onFailure { logCleanupFailure("remove layout listener", it) }
             stopAnimator(view, state, resetRotation = true)
         }
     }
@@ -80,11 +83,10 @@ internal object IslandAlbumCoverRotationController {
         playbackActive = active
         runOnMain {
             states.toList().forEach { (view, state) ->
-                if (active) {
-                    startIfNeeded(view, state)
-                } else {
-                    state.animator?.takeIf { it.isStarted && !it.isPaused }?.pause()
-                }
+                runCatching {
+                    if (active) startIfNeeded(view, state)
+                    else state.animator?.takeIf { it.isStarted && !it.isPaused }?.pause()
+                }.onFailure { logCleanupFailure("switch playback", it) }
             }
         }
     }
@@ -92,9 +94,12 @@ internal object IslandAlbumCoverRotationController {
     fun cleanup() {
         runOnMain {
             states.toList().forEach { (view, state) ->
-                view.removeOnAttachStateChangeListener(attachStateListener)
-                view.removeOnLayoutChangeListener(layoutChangeListener)
-                stopAnimator(view, state, resetRotation = true)
+                runCatching { view.removeOnAttachStateChangeListener(attachStateListener) }
+                    .onFailure { logCleanupFailure("cleanup attach listener", it) }
+                runCatching { view.removeOnLayoutChangeListener(layoutChangeListener) }
+                    .onFailure { logCleanupFailure("cleanup layout listener", it) }
+                runCatching { stopAnimator(view, state, resetRotation = true) }
+                    .onFailure { logCleanupFailure("cleanup animator", it) }
             }
             states.clear()
         }
@@ -111,6 +116,7 @@ internal object IslandAlbumCoverRotationController {
             return
         }
 
+        val viewReference = WeakReference(view)
         state.animator = ValueAnimator.ofFloat(0f, 360f).apply {
             duration = ROTATION_DURATION_MS
             interpolator = LinearInterpolator()
@@ -119,20 +125,26 @@ internal object IslandAlbumCoverRotationController {
             // 岛收起/被遮挡时 isShown 为 false：继续写 rotation 只会让宿主重复合成，
             // 看不到任何视觉变化。恢复可见后的下一帧再写回当前角度。
             addUpdateListener { animation ->
+                val liveView = viewReference.get() ?: run {
+                    if (state.animator === animation) state.animator = null
+                    runCatching { animation.removeAllUpdateListeners() }
+                    runCatching { animation.cancel() }
+                    return@addUpdateListener
+                }
                 state.angle = animation.animatedValue as Float
-                if (!view.isShown) {
+                if (!liveView.isShown) {
                     state.hiddenFrames += 1
                     if (BuildConfig.DEBUG && state.hiddenFrames == 300L) {
                         HookLogger.d(
                             TAG,
                             "旋转封面不可见，已跳过 ${state.hiddenFrames} 帧旋转写入: " +
-                                "view=${System.identityHashCode(view)}",
+                                "view=${System.identityHashCode(liveView)}",
                         )
                     }
                     return@addUpdateListener
                 }
                 state.hiddenFrames = 0
-                view.rotation = state.angle
+                liveView.rotation = state.angle
             }
             start()
         }
@@ -143,13 +155,22 @@ internal object IslandAlbumCoverRotationController {
         state: RotationState,
         resetRotation: Boolean
     ) {
-        state.animator?.cancel()
+        val animator = state.animator
         state.animator = null
+        runCatching { animator?.removeAllUpdateListeners() }
+            .onFailure { logCleanupFailure("remove animator update listener", it) }
+        runCatching { animator?.cancel() }
+            .onFailure { logCleanupFailure("cancel animator", it) }
         state.hiddenFrames = 0
         if (resetRotation) {
             state.angle = 0f
-            view.rotation = 0f
+            runCatching { view.rotation = 0f }
+                .onFailure { logCleanupFailure("reset native rotation", it) }
         }
+    }
+
+    private fun logCleanupFailure(stage: String, error: Throwable) {
+        runCatching { HookLogger.e(TAG, "旋转封面资源清理失败: $stage", error) }
     }
 
     private fun ensureCenteredPivot(view: ImageView) {

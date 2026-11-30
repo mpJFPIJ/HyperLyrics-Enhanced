@@ -131,7 +131,8 @@ internal fun AppleInternalCatalogResolver.resolveOriginalMetadataFromCatalog(
         ) {
             ProviderLogger.info(
                 "Apple 内部歌曲空身份重试: id=${metadata.id}, " +
-                    "title=${metadata.title}, artist=${metadata.artist}"
+                    "titlePresent=${!metadata.title.isNullOrBlank()}, " +
+                    "artistPresent=${!metadata.artist.isNullOrBlank()}"
             )
             mainHandler.post {
                 resolveOriginalMetadataFromCatalog(

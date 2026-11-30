@@ -36,6 +36,7 @@ import com.juren233.hyperlyricsenhanced.lyric.view.SongPreprocessor
 import com.juren233.hyperlyricsenhanced.root.ClassicAodFocusNotificationRecovery
 import com.juren233.hyperlyricsenhanced.root.HookEntry
 import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
+import com.juren233.hyperlyricsenhanced.root.WeakClassLoaderValueCache
 import com.juren233.hyperlyricsenhanced.root.utils.DisplayDiagnosticLogger
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import com.juren233.hyperlyricsenhanced.root.utils.MediaCardDiagnosticLogger
@@ -106,13 +107,34 @@ object NotificationMediaAodLyricHooker {
     internal val aodPluginStates = Collections.synchronizedMap(
         WeakHashMap<Any, AodPluginState>()
     )
-    private val nativeApis = Collections.synchronizedMap(WeakHashMap<ClassLoader, NativeApi>())
-    private val aodPluginApis = Collections.synchronizedMap(
-        WeakHashMap<ClassLoader, AodPluginApi>()
+    private val nativeApis = WeakClassLoaderValueCache(NativeApi::create)
+    private val aodPluginApis = WeakClassLoaderValueCache<AodPluginApi> { loader ->
+        AodPluginApi.create(loader)
+    }
+    private val dozeRefreshApis = WeakClassLoaderValueCache(DozeRefreshApi::create)
+    // An API holds reflective Classes from its loader, but references its
+    // native Host weakly. A live Host key, not a loader key, may own the API.
+    private val dozeRefreshHosts = Collections.synchronizedMap(
+        WeakHashMap<Any, DozeHostBinding>()
     )
-    private val dozeRefreshApis = Collections.synchronizedMap(
-        WeakHashMap<ClassLoader, DozeRefreshApi>()
+    private val knownDozeApiLoaders = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>())
     )
+
+    private data class DozeHostBinding(
+        val loader: ClassLoader,
+        val api: DozeRefreshApi
+    )
+
+    private fun captureDozeHost(loader: ClassLoader, refreshApi: DozeRefreshApi, host: Any) {
+        refreshApi.captureHost(host)
+        knownDozeApiLoaders.add(loader)
+        synchronized(dozeRefreshHosts) {
+            // The API itself targets only the latest host per loader.
+            dozeRefreshHosts.entries.removeAll { it.value.loader === loader }
+            dozeRefreshHosts[host] = DozeHostBinding(loader, refreshApi)
+        }
+    }
     internal var positionPollScheduled = false
     internal var lastNoLyricPreviewRefreshAt = 0L
     internal val positionPollRunnable = object : Runnable {
@@ -192,13 +214,14 @@ object NotificationMediaAodLyricHooker {
                 runCatching {
                     xposedModule.deoptimize(constructor)
                     handles += xposedModule.hook(constructor)
-                        .intercept(DozeHostConstructorHook(refreshApi))
+                        .intercept(DozeHostConstructorHook(refreshApi, classLoader))
                     dozeConstructorHookCount++
                 }.onFailure {
                     HookLogger.e(TAG, "安装 DozeServiceHost 捕获 Hook 失败", it)
                 }
             }
-            dozeRefreshApis[classLoader] = refreshApi
+            dozeRefreshApis.remember(classLoader, refreshApi)
+            knownDozeApiLoaders.add(classLoader)
         }
         var headerVisibilityHookCount = 0
         runCatching { classLoader.loadClass(MEDIA_HEADER_VIEW_CLASS) }
@@ -219,7 +242,10 @@ object NotificationMediaAodLyricHooker {
         if (controllerHookCount != api.hookMethods.size) {
             handles.forEach(HookHandle::unhook)
             hookedClassLoaders.remove(classLoader)
-            dozeRefreshApis.remove(classLoader)
+            synchronized(dozeRefreshHosts) {
+                dozeRefreshHosts.entries.removeAll { it.value.loader === classLoader }
+            }
+            knownDozeApiLoaders.remove(classLoader)
             HookLogger.w(TAG, "息屏歌词 Hook 安装不完整")
         } else {
             HookLogger.i(
@@ -261,7 +287,7 @@ object NotificationMediaAodLyricHooker {
             }
         }
         if (installedCount == api.hookMethods.size) {
-            aodPluginApis[classLoader] = api
+            aodPluginApis.remember(classLoader, api)
             HookLogger.i(
                 TAG,
                 "通知图标式息屏歌词 Hook 已初始化: methods=$installedCount, " +
@@ -357,8 +383,8 @@ object NotificationMediaAodLyricHooker {
         }.toTypedArray() },
         synchronized(aodPluginStates) { aodPluginStates.keys.toTypedArray() },
         synchronized(hookedAodPluginClassLoaders) { hookedAodPluginClassLoaders.toTypedArray() },
-        synchronized(dozeRefreshApis) { dozeRefreshApis.mapNotNull { (loader, api) ->
-            api.snapshotHost()?.let { arrayOf(loader, it) }
+        synchronized(dozeRefreshHosts) { dozeRefreshHosts.values.mapNotNull { binding ->
+            binding.api.snapshotHost()?.let { arrayOf(binding.loader, it) }
         }.toTypedArray() },
     )
 
@@ -382,26 +408,43 @@ object NotificationMediaAodLyricHooker {
         }
         (values.getOrNull(3) as? Array<*>)?.filterIsInstance<Array<*>>()?.forEach { row ->
             val loader = row.getOrNull(0) as? ClassLoader ?: return@forEach
-            row.getOrNull(1)?.let { dozeRefreshApis[loader]?.captureHost(it) }
+            val host = row.getOrNull(1) ?: return@forEach
+            runCatching {
+                val refreshApi = dozeRefreshApis.valueFor(loader)
+                captureDozeHost(loader, refreshApi, host)
+            }.onFailure { HookLogger.e(TAG, "热重载后恢复 Doze 刷新宿主失败", it) }
         }
         refresh()
     }
 
     fun releaseAll() = runOnMain {
         synchronized(states) { states.entries.toList() }.forEach { (_, state) ->
-            restoreActions(state)
-            removeOverlay(state)
+            BestEffortCleanup.run(
+                actions = listOf(
+                    { restoreActions(state) },
+                    { removeOverlay(state) }
+                ),
+                onFailure = { error -> HookLogger.e(TAG, "关闭时清理 AOD 媒体宿主失败", error) }
+            )
         }
         states.clear()
-        synchronized(aodPluginStates) { aodPluginStates.values.toList() }.forEach {
-            removeAodPluginOverlay(it)
+        synchronized(aodPluginStates) { aodPluginStates.values.toList() }.forEach { state ->
+            runCatching { removeAodPluginOverlay(state) }
+                .onFailure { error ->
+                    runCatching { HookLogger.e(TAG, "关闭时清理 AOD 插件覆盖层失败", error) }
+                }
         }
         aodPluginStates.clear()
         nativeApis.clear()
         aodPluginApis.clear()
         dozeRefreshApis.clear()
+        dozeRefreshHosts.clear()
+        knownDozeApiLoaders.clear()
         firstAodPluginCallbackClasses.clear()
-        mainHandler.removeCallbacks(positionPollRunnable)
+        runCatching { mainHandler.removeCallbacks(positionPollRunnable) }
+            .onFailure { error ->
+                runCatching { HookLogger.e(TAG, "关闭时移除 AOD 轮询回调失败", error) }
+            }
         positionPollScheduled = false
     }
 
@@ -428,8 +471,16 @@ object NotificationMediaAodLyricHooker {
             )
 
             if (methodName == "bindMediaData" || methodName == "detach") {
-                restoreActions(state)
-                if (methodName == "detach") removeOverlay(state)
+                runCatching { restoreActions(state) }
+                    .onFailure { error ->
+                        runCatching { HookLogger.e(TAG, "绑定前恢复息屏按钮失败", error) }
+                    }
+                if (methodName == "detach") {
+                    runCatching { removeOverlay(state) }
+                        .onFailure { error ->
+                            runCatching { HookLogger.e(TAG, "分离前移除息屏覆盖层失败", error) }
+                        }
+                }
             }
 
             val result = chain.proceed()
@@ -571,36 +622,56 @@ object NotificationMediaAodLyricHooker {
     }
 
     private class DozeHostConstructorHook(
-        private val refreshApi: DozeRefreshApi
+        private val refreshApi: DozeRefreshApi,
+        private val classLoader: ClassLoader
     ) : Hooker {
         override fun intercept(chain: Chain): Any? {
             if (SystemUiHookLifetime.retired) return chain.proceed()
             val result = chain.proceed()
-            chain.thisObject?.let(refreshApi::captureHost)
+            chain.thisObject?.let { host ->
+                runCatching {
+                    NotificationMediaAodLyricHooker.captureDozeHost(classLoader, refreshApi, host)
+                }.onFailure { error ->
+                    runCatching { HookLogger.e(TAG, "捕获 Doze 刷新宿主失败", error) }
+                }
+            }
             return result
         }
     }
 
     private fun removeOverlay(state: ControllerState) {
         val overlay = state.overlay ?: return
-        overlay.lifetime.dispose()
-        // 宿主销毁即释放息屏绘制窗口；正常路径由 1s 超时兜底，这里消除残留窗口。
-        if (overlay.drawWakeLock.isHeld) overlay.drawWakeLock.release()
-        restorePlayerHeight(overlay, state.fullAod)
-        (overlay.root.parent as? ViewGroup)?.removeView(overlay.root)
-        state.overlay = null
+        BestEffortCleanup.run(
+            actions = listOf(
+                { overlay.lifetime.dispose() },
+                // 宿主销毁即释放息屏绘制窗口；正常路径由 1s 超时兜底。
+                { if (overlay.drawWakeLock.isHeld) overlay.drawWakeLock.release() },
+                { restorePlayerHeight(overlay, state.fullAod) },
+                { (overlay.root.parent as? ViewGroup)?.removeView(overlay.root) }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "移除 AOD 锁屏覆盖层失败", error) }
+        )
+        if (state.overlay === overlay && overlay.root.parent == null) state.overlay = null
     }
 
     private fun removeAodPluginOverlay(state: AodPluginState) {
         val overlay = state.overlay ?: return
-        overlay.preDrawListener?.let { listener ->
-            if (overlay.aodRoot.viewTreeObserver.isAlive) {
-                overlay.aodRoot.viewTreeObserver.removeOnPreDrawListener(listener)
-            }
-        }
-        if (overlay.drawWakeLock.isHeld) overlay.drawWakeLock.release()
-        (overlay.root.parent as? ViewGroup)?.removeView(overlay.root)
-        state.overlay = null
+        overlay.allowsUpdates = false
+        BestEffortCleanup.run(
+            actions = listOf(
+                {
+                    overlay.preDrawListener?.let { listener ->
+                        overlay.preDrawObserver?.let { observer ->
+                            if (observer.isAlive) observer.removeOnPreDrawListener(listener)
+                        }
+                    }
+                },
+                { if (overlay.drawWakeLock.isHeld) overlay.drawWakeLock.release() },
+                { (overlay.root.parent as? ViewGroup)?.removeView(overlay.root) }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "移除 AOD 插件覆盖层失败", error) }
+        )
+        if (state.overlay === overlay && overlay.root.parent == null) state.overlay = null
     }
 
     internal fun applyContentAlignment(
@@ -815,18 +886,14 @@ object NotificationMediaAodLyricHooker {
 
     internal fun resolveApi(classLoader: ClassLoader?): NativeApi? {
         classLoader ?: return null
-        nativeApis[classLoader]?.let { return it }
-        return runCatching { NativeApi.create(classLoader) }
-            .onSuccess { nativeApis[classLoader] = it }
+        return runCatching { nativeApis.valueFor(classLoader) }
             .onFailure { HookLogger.w(TAG, "息屏歌词接口不可用: reason=${it.message}") }
             .getOrNull()
     }
 
     internal fun resolveAodPluginApi(classLoader: ClassLoader?): AodPluginApi? {
         classLoader ?: return null
-        aodPluginApis[classLoader]?.let { return it }
-        return runCatching { AodPluginApi.create(classLoader) }
-            .onSuccess { aodPluginApis[classLoader] = it }
+        return runCatching { aodPluginApis.valueFor(classLoader) }
             .onFailure {
                 HookLogger.w(TAG, "通知图标式息屏歌词接口不可用: reason=${it.message}")
             }
@@ -834,8 +901,15 @@ object NotificationMediaAodLyricHooker {
     }
 
     internal fun requestAodFrameRefresh(classLoader: ClassLoader?) {
-        val refreshApi = classLoader?.let(dozeRefreshApis::get)
-            ?: synchronized(dozeRefreshApis) { dozeRefreshApis.values.firstOrNull() }
+        val bindings = synchronized(dozeRefreshHosts) { dozeRefreshHosts.values.toList() }
+        // A Doze-installed loader without a Host must not tick another
+        // loader. Plugin-only loaders still need the historical fallback.
+        val refreshApi = DozeHostRefreshSelection.choose(
+            requestedLoader = classLoader,
+            requestedLoaderHasDozeApi = classLoader != null &&
+                knownDozeApiLoaders.contains(classLoader),
+            liveApis = bindings.map { it.loader to it.api }
+        )
         if (refreshApi == null) {
             MediaCardDiagnosticLogger.log(
                 stage = "aod_refresh",

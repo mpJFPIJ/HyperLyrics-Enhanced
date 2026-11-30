@@ -383,9 +383,22 @@ fun MainPage() {
             null
         }
     }
-    val aboutDeviceModel = remember { AboutDeviceInfoHelper.resolveDeviceModel() }
-    var aboutDeviceName by remember { mutableStateOf(AboutDeviceInfoHelper.resolveDeviceName(context)) }
+    // Hidden-API reflection can fail on Android 16. The fallback `getprop`
+    // subprocess has a deadline, but even two seconds belongs on IO rather
+    // than inside Compose's initial synchronous remember block.
+    var aboutDeviceModel by remember { mutableStateOf(Build.MODEL) }
+    var aboutDeviceName by remember { mutableStateOf(Build.MODEL) }
+    var aboutOsVersion by remember { mutableStateOf(Build.DISPLAY) }
     LaunchedEffect(Unit) {
+        aboutDeviceModel = withContext(Dispatchers.IO) {
+            AboutDeviceInfoHelper.resolveDeviceModel()
+        }
+        aboutDeviceName = withContext(Dispatchers.IO) {
+            AboutDeviceInfoHelper.resolveDeviceName(context)
+        }
+        aboutOsVersion = withContext(Dispatchers.IO) {
+            AboutDeviceInfoHelper.getSystemProperty("ro.build.version.incremental") ?: Build.DISPLAY
+        }
         val rootName = withContext(Dispatchers.IO) {
             AboutDeviceInfoHelper.resolveDeviceNameWithRoot(context)
         }
@@ -393,7 +406,6 @@ fun MainPage() {
             aboutDeviceName = rootName
         }
     }
-    val aboutOsVersion = remember { AboutDeviceInfoHelper.getSystemProperty("ro.build.version.incremental") ?: Build.DISPLAY }
     val aboutAndroidVersion = Build.VERSION.RELEASE
 
     // --- nav items ---

@@ -6,6 +6,8 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Picture
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -22,16 +24,18 @@ import java.util.WeakHashMap
 /** The full-island glyph morph, applied to two independently split Rich lyric rows. */
 internal object IslandSeparatedLyricTransition {
     private val roles = WeakHashMap<RichLyricLineView, Boolean>()
-    private val running = WeakHashMap<RichLyricLineView, Transition>()
+    private val running = WeakTransitionRegistry<RichLyricLineView, Transition>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun contentApplied(view: View, split: Boolean?) {
         if (view !is RichLyricLineView) return
         if (split == null) roles.remove(view) else roles[view] = split
     }
 
-    fun isApplying(view: View): Boolean = running[view]?.applying == true
+    fun isApplying(view: View): Boolean =
+        (view as? RichLyricLineView)?.let { running[it]?.applying } == true
 
-    fun cancel(view: View) { running[view]?.finish() }
+    fun cancel(view: View) { (view as? RichLyricLineView)?.let { running[it]?.finish() } }
 
     fun forget(view: View) {
         cancel(view)
@@ -64,10 +68,10 @@ internal object IslandSeparatedLyricTransition {
         active?.finish()
         running[left] = transition
         running[right] = transition
-        left.cancelLayoutRoleTransition = transition::finish
-        right.cancelLayoutRoleTransition = transition::finish
-        left.layoutRoleDrawing = { transition.draw(it, left) }
-        right.layoutRoleDrawing = { transition.draw(it, right) }
+        left.cancelLayoutRoleTransition = transition.cancelCallback
+        right.cancelLayoutRoleTransition = transition.cancelCallback
+        left.layoutRoleDrawing = transition.leftDrawCallback
+        right.layoutRoleDrawing = transition.rightDrawCallback
         transition.bind(apply)
         return IslandShortLyricTransition.UpdateResult.CONTENT_APPLIED
     }
@@ -129,6 +133,9 @@ internal object IslandSeparatedLyricTransition {
         val lines: List<IRichLyricLine?>,
         val wholeLine: IRichLyricLine?,
     ) {
+        val cancelCallback: () -> Unit = ::finish
+        val leftDrawCallback: (Canvas) -> Unit = { canvas -> draw(canvas, left) }
+        val rightDrawCallback: (Canvas) -> Unit = { canvas -> draw(canvas, right) }
         var applying = false
         private val slots = listOf(left, right)
         private val tracks = mutableListOf<Track>()
@@ -260,7 +267,7 @@ internal object IslandSeparatedLyricTransition {
                 slots.forEachIndexed { index, slot -> slot.applyLayoutRoleContent { apply(slot, lines[index]) } }
                 slots.forEach { it.pauseLayoutRoleContent(true) }
                 preDraw = OneShotPreDrawListener.add(right) { begin() }
-                right.postDelayed(watchdog, duration + 250L)
+                mainHandler.postDelayed(watchdog, duration + 250L)
                 invalidate()
             } catch (error: Exception) {
                 finish()
@@ -380,21 +387,51 @@ internal object IslandSeparatedLyricTransition {
                 return
             }
             closed = true
-            animator?.removeAllListeners()
-            animator?.removeAllUpdateListeners()
-            animator?.cancel()
-            preDraw?.removeListener()
-            geometryListener?.let { listener -> observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(listener) }
-            right.removeCallbacks(watchdog)
-            if (BuildConfig.DEBUG) HookLogger.d("SwitchTrace", "separated morph end completed=${fraction >= 1f} split=$split " +
-                "same=${tracks.filterNot { it.outgoing }.all { it.renderer?.geometry?.target == snapshot(slots[it.side])?.geometry }}")
-            for (slot in slots) {
-                slot.layoutRoleDrawing = null
-                slot.cancelLayoutRoleTransition = null
-                running.remove(slot)
-                slot.pauseLayoutRoleContent(false)
-            }
-            invalidate()
+            val closingAnimator = animator
+            animator = null
+            val closingPreDraw = preDraw
+            preDraw = null
+            val closingGeometryListener = geometryListener
+            val closingObserver = observer
+            geometryListener = null
+            observer = null
+            IslandTransitionCleanup.run(
+                actions = listOf(
+                    { running.removeIfSame(left, this) },
+                    { running.removeIfSame(right, this) },
+                    { closingAnimator?.removeAllListeners() },
+                    { closingAnimator?.removeAllUpdateListeners() },
+                    { closingAnimator?.cancel() },
+                    { closingPreDraw?.removeListener() },
+                    {
+                        if (closingGeometryListener != null && closingObserver?.isAlive == true) {
+                            closingObserver.removeOnPreDrawListener(closingGeometryListener)
+                        }
+                    },
+                    { mainHandler.removeCallbacks(watchdog) },
+                    {
+                        if (BuildConfig.DEBUG) HookLogger.d("SwitchTrace",
+                            "separated morph end completed=${fraction >= 1f} split=$split " +
+                                "same=${tracks.filterNot { it.outgoing }.all { it.renderer?.geometry?.target == snapshot(slots[it.side])?.geometry }}")
+                    },
+                    { if (left.layoutRoleDrawing === leftDrawCallback) left.layoutRoleDrawing = null },
+                    { if (right.layoutRoleDrawing === rightDrawCallback) right.layoutRoleDrawing = null },
+                    { if (left.cancelLayoutRoleTransition === cancelCallback) left.cancelLayoutRoleTransition = null },
+                    { if (right.cancelLayoutRoleTransition === cancelCallback) right.cancelLayoutRoleTransition = null },
+                    {
+                        if (left.cancelLayoutRoleTransition == null || left.cancelLayoutRoleTransition === cancelCallback) {
+                            left.pauseLayoutRoleContent(false)
+                        }
+                    },
+                    {
+                        if (right.cancelLayoutRoleTransition == null || right.cancelLayoutRoleTransition === cancelCallback) {
+                            right.pauseLayoutRoleContent(false)
+                        }
+                    },
+                    { invalidate() }
+                ),
+                onFailure = { error -> HookLogger.e("IslandSeparatedLyricTransition", "Unable to finish lyric morph", error) }
+            )
         }
     }
 }

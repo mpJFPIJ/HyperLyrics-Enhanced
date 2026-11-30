@@ -1,5 +1,7 @@
 package com.juren233.hyperlyricsenhanced.root.mediacard.notification.background
 
+import com.juren233.hyperlyricsenhanced.root.mediacard.notification.BestEffortCleanup
+import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import java.util.WeakHashMap
 
 internal object MediaBackgroundRendererPool {
@@ -18,6 +20,11 @@ internal object MediaBackgroundRendererPool {
         val snapshot = synchronized(lock) {
             renderers.values.toList().also { renderers.clear() }
         }
-        snapshot.forEach(NotificationMediaBackgroundRenderer::close)
+        BestEffortCleanup.run(
+            actions = snapshot.map { renderer -> { renderer.close() } },
+            onFailure = { error ->
+                HookLogger.e("MediaBackgroundRendererPool", "关闭媒体背景渲染器失败", error)
+            }
+        )
     }
 }

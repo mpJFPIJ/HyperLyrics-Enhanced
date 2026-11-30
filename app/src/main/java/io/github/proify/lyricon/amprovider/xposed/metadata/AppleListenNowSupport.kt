@@ -448,7 +448,7 @@ internal fun AppleListenNowHooks.debugListenNowArtworkTraceIdentity(
     trace: DebugListenNowArtworkTrace,
 ): String =
     "mediaId=${trace.mediaId}, persistentId=${trace.persistentId}, " +
-        "contentType=${trace.contentType}, title=${trace.title ?: "none"}"
+        "contentType=${trace.contentType}, titlePresent=${!trace.title.isNullOrBlank()}"
 
 internal fun AppleListenNowHooks.debugListenNowArtworkUrls(value: Any?): List<String> = when (value) {
     null -> emptyList()

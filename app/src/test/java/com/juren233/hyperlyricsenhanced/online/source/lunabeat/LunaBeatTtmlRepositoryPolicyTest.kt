@@ -7,10 +7,25 @@
 package com.juren233.hyperlyricsenhanced.online.source.lunabeat
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LunaBeatTtmlRepositoryPolicyTest {
+    @Test
+    fun `catalog song IDs are safe single-component cache filenames`() {
+        assertEquals("123-song.ttml", LunaBeatCacheFilePolicy.fileName("123-song"))
+        val unsafe = LunaBeatCacheFilePolicy.fileName("../../elsewhere")
+        assertTrue(unsafe.startsWith("id_") && unsafe.endsWith(".ttml"))
+        assertFalse(unsafe.contains('/'))
+        assertFalse(unsafe.contains('\\'))
+        assertEquals(unsafe, LunaBeatCacheFilePolicy.fileName("../../elsewhere"))
+        assertFalse(unsafe == LunaBeatCacheFilePolicy.fileName("../../different"))
+        assertFalse(unsafe == LunaBeatCacheFilePolicy.fileName(unsafe.removeSuffix(".ttml")))
+        assertTrue(LunaBeatCacheFilePolicy.fileName("한".repeat(200)).length < 100)
+    }
+
     @Test
     fun `cached hit does not force a catalog refresh`() {
         var refreshCalls = 0

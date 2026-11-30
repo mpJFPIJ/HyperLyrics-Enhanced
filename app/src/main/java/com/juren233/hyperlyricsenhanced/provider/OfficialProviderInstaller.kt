@@ -93,10 +93,13 @@ object OfficialProviderInstaller {
             if (service != null) {
                 if (remoteName !in service.listRemoteFiles()) return@runCatching null
                 service.openRemoteFile(remoteName).use { pfd ->
-                    android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use {
+                        ProviderPackReadLimit.read(it)
+                    }
                 }
             } else {
-                File(context.filesDir, remoteName).takeIf(File::isFile)?.readBytes()
+                File(context.filesDir, remoteName).takeIf(File::isFile)
+                    ?.inputStream()?.use { ProviderPackReadLimit.read(it) }
             }
         }.onFailure { error ->
             OfficialProviderAcquisitionLog.warn(
@@ -137,7 +140,9 @@ object OfficialProviderInstaller {
             val existing = service.listRemoteFiles().contains(remoteName)
             if (existing) {
                 val current = service.openRemoteFile(remoteName).use { pfd ->
-                    android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use {
+                        ProviderPackReadLimit.read(it)
+                    }
                 }
                 require(current.contentEquals(packBytes)) {
                     "同一 Provider 版本对应了不同内容"
@@ -158,7 +163,9 @@ object OfficialProviderInstaller {
                 }
             }
             val written = service.openRemoteFile(remoteName).use { pfd ->
-                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use {
+                    ProviderPackReadLimit.read(it)
+                }
             }
             require(written.contentEquals(packBytes)) {
                 "Provider Pack Remote Files 写入校验失败"
@@ -172,11 +179,11 @@ object OfficialProviderInstaller {
         val target = File(context.filesDir, remoteName)
         val temporary = File(context.filesDir, "$remoteName.tmp")
         temporary.outputStream().use { it.write(packBytes) }
-        require(temporary.readBytes().contentEquals(packBytes)) {
+        require(temporary.inputStream().use { ProviderPackReadLimit.read(it) }.contentEquals(packBytes)) {
             "Provider Pack 写入校验失败"
         }
         if (target.exists()) {
-            require(target.readBytes().contentEquals(packBytes)) {
+            require(target.inputStream().use { ProviderPackReadLimit.read(it) }.contentEquals(packBytes)) {
                 "同一 Provider 版本对应了不同内容"
             }
             check(temporary.delete()) { "Provider Pack 临时文件清理失败" }

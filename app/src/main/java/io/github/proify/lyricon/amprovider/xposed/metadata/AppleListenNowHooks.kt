@@ -523,9 +523,11 @@ internal class AppleListenNowHooks(
                         details = "contentId=$mediaId, model=${model.javaClass.name}, " +
                             "binding=${binding.javaClass.name}@" +
                             "${System.identityHashCode(binding)}, " +
-                            "buildAlias=${buildState?.builtAlias?.title}/" +
-                            "${buildState?.builtAlias?.artist}, " +
-                            "effective=${alias.title}/${alias.artist}/${alias.album}",
+                            "buildTitlePresent=${!buildState?.builtAlias?.title.isNullOrBlank()}, " +
+                            "buildArtistPresent=${!buildState?.builtAlias?.artist.isNullOrBlank()}, " +
+                            "effectiveTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                            "effectiveArtistPresent=${!alias.artist.isNullOrBlank()}, " +
+                            "effectiveAlbumPresent=${!alias.album.isNullOrBlank()}",
                     )
                 }
             })
@@ -659,7 +661,9 @@ internal class AppleListenNowHooks(
                         event = "listen_now_binding_text_stale",
                         details = "contentId=$mediaId, binding=${binding.javaClass.name}@" +
                             "${System.identityHashCode(binding)}, " +
-                            "expected=${values.title}/${values.subtitle}, rendered=$renderedTexts",
+                            "expectedTitlePresent=${!values.title.isNullOrBlank()}, " +
+                            "expectedSubtitlePresent=${!values.subtitle.isNullOrBlank()}, " +
+                            "renderedTextCount=${renderedTexts.size}",
                     )
                 }
             }

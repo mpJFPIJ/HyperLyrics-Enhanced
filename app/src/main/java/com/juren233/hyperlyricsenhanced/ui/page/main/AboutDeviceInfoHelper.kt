@@ -7,8 +7,7 @@ package com.juren233.hyperlyricsenhanced.ui.page.main
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import com.juren233.hyperlyricsenhanced.utils.BoundedProcessReader
 
 object AboutDeviceInfoHelper {
 
@@ -28,10 +27,9 @@ object AboutDeviceInfoHelper {
             val value = getMethod.invoke(null, key, "") as? String
             value?.trim()?.takeIf { it.isNotEmpty() }
         }.getOrNull() ?: runCatching {
-            val process = Runtime.getRuntime().exec("getprop $key")
-            BufferedReader(InputStreamReader(process.inputStream)).use {
-                val line = it.readLine()?.trim()
-                line?.takeIf { it.isNotEmpty() }
+            val process = Runtime.getRuntime().exec(arrayOf("getprop", key))
+            BoundedProcessReader.read(process, timeoutMs = 2_000L) { reader ->
+                reader.readLine()?.trim()?.takeIf { it.isNotEmpty() }
             }
         }.getOrNull()
     }
@@ -40,25 +38,11 @@ object AboutDeviceInfoHelper {
      * 以 Root 权限安全执行命令并读取单行输出（带超时保护，避免阻塞）。
      */
     fun executeRootCommand(cmd: String, timeoutMs: Long = 1000L): String? {
+        if (timeoutMs <= 0L) return null
         return runCatching {
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            var output: String? = null
-            val readerThread = Thread {
-                output = runCatching {
-                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                        reader.readLine()?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
-                    }
-                }.getOrNull()
-            }
-            readerThread.start()
-            readerThread.join(timeoutMs)
-            if (readerThread.isAlive) {
-                readerThread.interrupt()
-                process.destroyForcibly()
-                null
-            } else {
-                process.waitFor()
-                output
+            BoundedProcessReader.read(process, timeoutMs) { reader ->
+                reader.readLine()?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             }
         }.getOrNull()
     }

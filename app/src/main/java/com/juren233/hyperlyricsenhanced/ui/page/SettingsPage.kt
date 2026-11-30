@@ -56,6 +56,7 @@ import com.juren233.hyperlyricsenhanced.ui.utils.rememberBlurBackdrop
 import com.juren233.hyperlyricsenhanced.ui.utils.rememberIsWideScreen
 import com.juren233.hyperlyricsenhanced.utils.LOG_EXPORT_LEVEL_DEBUG
 import com.juren233.hyperlyricsenhanced.utils.LogExportEnvironmentCollector
+import com.juren233.hyperlyricsenhanced.utils.LogExportDocument
 import com.juren233.hyperlyricsenhanced.utils.LogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -121,9 +122,14 @@ fun SettingsPage(scrollToFeatureSwitches: Boolean = false) {
             if (uri == null) return@rememberLauncherForActivityResult
             coroutineScope.launch(Dispatchers.IO) {
                 try {
-                    val output = context.contentResolver.openOutputStream(uri, "wt")
-                        ?: throw IOException("Unable to open the selected file")
-                    output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    LogExportDocument.write(
+                        cacheDir = context.cacheDir,
+                        openDestination = {
+                            val output = context.contentResolver.openOutputStream(uri, "wt")
+                                ?: throw IOException("Unable to open the selected file")
+                            output.bufferedWriter(Charsets.UTF_8)
+                        },
+                    ) { writer ->
                         writer.appendLine(exportHeader)
                         writer.appendLine(
                             String.format(
@@ -440,7 +446,12 @@ private fun LazyListScope.settingsSections(
         var themeMode by remember { mutableIntStateOf(prefs.getInt(UIConstants.KEY_THEME_MODE, UIConstants.DEFAULT_THEME_MODE)) }
         val themeOptions = listOf(stringResource(R.string.theme_system), stringResource(R.string.theme_light), stringResource(R.string.theme_dark), stringResource(R.string.theme_system_monet), stringResource(R.string.theme_light_monet), stringResource(R.string.theme_dark_monet))
         var appLanguage by remember { mutableIntStateOf(prefs.getInt(UIConstants.KEY_APP_LANGUAGE, UIConstants.DEFAULT_APP_LANGUAGE)) }
-        val languageOptions = listOf(stringResource(R.string.language_system), stringResource(R.string.language_simplified_chinese), stringResource(R.string.language_english))
+        val languageOptions = listOf(
+            stringResource(R.string.language_system),
+            stringResource(R.string.language_simplified_chinese),
+            stringResource(R.string.language_english),
+            stringResource(R.string.language_korean),
+        )
 
         Card(modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp).fillMaxWidth()) {
             Column {
@@ -610,6 +621,7 @@ private fun LazyListScope.settingsSections(
                     title = stringResource(R.string.export_all_logs),
                     onClick = onExportAllLogs,
                 )
+                DiagnosticGitHubSettingsControls()
             }
         }
     }

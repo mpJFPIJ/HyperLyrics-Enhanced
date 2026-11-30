@@ -94,6 +94,9 @@ internal class EmbeddedIslandAlbumCoverDrawable(
     private var lastDrawUptimeMs = 0L
     private var recycledBitmapLogged = false
 
+    fun hasAdoptedArtwork(artwork: EmbeddedIslandArtwork): Boolean =
+        bitmap === artwork.bitmap && ownsBitmap == artwork.owned
+
     fun updateArtwork(artwork: EmbeddedIslandArtwork) {
         if (bitmap !== artwork.bitmap || ownsBitmap != artwork.owned) {
             if (ownsBitmap && bitmap !== artwork.bitmap && !bitmap.isRecycled) bitmap.recycle()

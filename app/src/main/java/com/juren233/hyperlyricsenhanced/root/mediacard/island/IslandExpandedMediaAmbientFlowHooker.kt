@@ -101,7 +101,9 @@ object IslandExpandedMediaAmbientFlowHooker {
     private val firstArtworkCallbacks = Collections.synchronizedMap(
         WeakHashMap<Any, MutableSet<String>>()
     )
-    internal val themeStates = Collections.synchronizedMap(WeakHashMap<View, ViewThemeState>())
+    internal val themeStates = Collections.synchronizedMap(
+        WeakHashMap<View, WeakReference<ViewThemeState>>()
+    )
     internal val lightBackgroundModes = Collections.synchronizedMap(
         WeakHashMap<View, IslandExpandedMediaLightBackgroundMode>()
     )
@@ -232,28 +234,37 @@ object IslandExpandedMediaAmbientFlowHooker {
     }
 
     fun releaseAll() {
-        IslandExpandedMediaBackgroundController.releaseAll()
+        runCatching { IslandExpandedMediaBackgroundController.releaseAll() }
+            .onFailure { error -> runCatching { HookLogger.e(TAG, "关闭展开态原生媒体背景失败", error) } }
         val binders = synchronized(activeBinders) { activeBinders.toList() }
         val cleanup = Runnable {
+            val cleanupActions = mutableListOf<() -> Unit>()
             binders.forEach { binder ->
-                restoreCardTheme(binder)
-                restoreMediaElements(binder)
-                removeCustomFlow(binder)
+                cleanupActions.add { restoreCardTheme(binder) }
+                cleanupActions.add { restoreMediaElements(binder) }
+                cleanupActions.add { removeCustomFlow(binder) }
             }
             val api = nativeApi
             if (api != null) {
                 val trackedViews = synchronized(themeStates) { themeStates.keys.toList() }
-                trackedViews.forEach { view -> restoreTrackedTheme(view, api) }
+                trackedViews.forEach { view ->
+                    cleanupActions.add { restoreTrackedTheme(view, api) }
+                }
             }
-            IslandExpandedMediaElementController.cleanup()
+            cleanupActions.add { IslandExpandedMediaElementController.cleanup() }
             synchronized(fakeFlowStates) { fakeFlowStates.keys.toList() }
-                .forEach(::removeCustomFakeFlow)
-            activeBinders.clear()
-            themeStates.clear()
-            lightBackgroundModes.clear()
-            fakeFlowStates.clear()
-            seekBarThemeStates.clear()
-            firstArtworkCallbacks.clear()
+                .forEach { view -> cleanupActions.add { removeCustomFakeFlow(view) } }
+            cleanupActions.add { activeBinders.clear() }
+            cleanupActions.add { themeStates.clear() }
+            cleanupActions.add { lightBackgroundModes.clear() }
+            cleanupActions.add { fakeFlowStates.clear() }
+            cleanupActions.add { seekBarThemeStates.clear() }
+            cleanupActions.add { firstArtworkCallbacks.clear() }
+            cleanupActions.add { lastPlaybackBinder = null }
+            cleanupActions.add { playbackBinderFirstSeenAt.clear() }
+            AmbientFlowCleanup.run(cleanupActions) { error ->
+                HookLogger.e(TAG, "关闭展开态媒体流光资源失败", error)
+            }
         }
         releaseAmbientFlowResources(
             dispatchCleanup = { task ->
@@ -272,6 +283,7 @@ object IslandExpandedMediaAmbientFlowHooker {
             cleanupViews = { cleanup.run() },
             clearStates = { binderStates.clear() },
             shutdownWorker = { colorExecutor.shutdown() },
+            onFailure = { error -> HookLogger.e(TAG, "关闭展开态媒体流光生命周期失败", error) },
         )
     }
 

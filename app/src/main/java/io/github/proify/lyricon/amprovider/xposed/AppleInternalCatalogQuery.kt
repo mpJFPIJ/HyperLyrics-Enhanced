@@ -419,7 +419,9 @@ internal fun AppleInternalCatalogResolver.query(
         }.getOrNull()
         ProviderLogger.info(
             "Apple 内部原名候选: $description, storefront=$storefront, " +
-                "language=$language, value=${song?.alias?.title}/${song?.alias?.artist}, " +
+                "language=$language, " +
+                "titlePresent=${!song?.alias?.title.isNullOrBlank()}, " +
+                "artistPresent=${!song?.alias?.artist.isNullOrBlank()}, " +
                 "isrc=${song?.isrc}"
         )
         onResult(song)

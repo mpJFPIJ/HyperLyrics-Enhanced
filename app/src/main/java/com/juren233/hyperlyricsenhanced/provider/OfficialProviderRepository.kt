@@ -61,7 +61,9 @@ data class OfficialProviderUiState(
 
 object OfficialProviderRepository {
     private const val MAX_CATALOG_BYTES = 512 * 1024
-    private const val MAX_PACK_BYTES = 16 * 1024 * 1024
+    /** Signed cache format adds a base64 signature line to the catalog. */
+    private const val MAX_CATALOG_CACHE_BYTES = MAX_CATALOG_BYTES + 512
+    private const val MAX_PACK_BYTES = ProviderPackVerifier.MAX_PACK_BYTES
 
     /** 官方 R2 公开源（Cloudflare 自定义域名）；目录与 Pack 的回退地址都由它推导。 */
     internal const val R2_PUBLIC_BASE = "https://hleplugins.juren233.top/"
@@ -299,7 +301,10 @@ object OfficialProviderRepository {
     private fun readCatalogCache(context: Context?): VerifiedCatalog? {
         if (context == null) return null
         val cached = runCatching {
-            decodeCatalogCache(catalogCacheFile(context).takeIf(File::isFile)?.readBytes())
+            decodeCatalogCache(catalogCacheFile(context).takeIf(File::isFile)
+                ?.inputStream()?.use {
+                    ProviderPackReadLimit.read(it, MAX_CATALOG_CACHE_BYTES)
+                })
         }.getOrNull() ?: return null
         return runCatching {
             require(
@@ -474,8 +479,7 @@ object OfficialProviderRepository {
                     "下载失败: HTTP ${response.code} (${request.url.host})"
                 }
                 val body = requireNotNull(response.body)
-                val bytes = body.bytes()
-                require(bytes.size <= maxBytes) { "下载内容超过大小限制" }
+                val bytes = body.byteStream().use { ProviderPackReadLimit.read(it, maxBytes) }
                 OfficialProviderAcquisitionLog.info(
                     "下载内容就绪: host=${request.url.host} bytes=${bytes.size} limit=$maxBytes " +
                         "elapsed=${(System.nanoTime() - startedAtNanos) / 1_000_000}ms",

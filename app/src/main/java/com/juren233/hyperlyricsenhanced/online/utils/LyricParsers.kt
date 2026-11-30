@@ -66,21 +66,71 @@ internal object LrcParserUtils {
 
         val sortedTransLines = transLines.sortedBy { it.start }
         val used = BooleanArray(sortedTransLines.size)
-        return originalLines.map { original ->
-            val matchIndex = sortedTransLines.indices
-                .asSequence()
-                .filter { index ->
-                    !used[index] &&
-                        kotlin.math.abs(sortedTransLines[index].start - original.start) <=
-                        MAX_ALIGNMENT_OFFSET_MS
-                }
-                .minWithOrNull(
-                    compareBy<Int> { index ->
-                        kotlin.math.abs(sortedTransLines[index].start - original.start)
-                    }.thenBy { index -> sortedTransLines[index].start }
-                )
-            val matchedText = matchIndex?.let { index ->
+        val exactMatches = IntArray(originalLines.size) { -1 }
+        // First reserve every exact timestamp. A sparse annotation at the
+        // second source must never be stolen by the first source at +800 ms.
+        originalLines.forEachIndexed { sourceIndex, original ->
+            val index = sortedTransLines.indices.firstOrNull { candidate ->
+                !used[candidate] && sortedTransLines[candidate].start == original.start
+            }
+            if (index != null) {
+                exactMatches[sourceIndex] = index
                 used[index] = true
+            }
+        }
+        // Approximate matching is globally closest-first. Sort *events*, not
+        // every source/annotation pair: a dense 3k x 3k chorus must not
+        // allocate nine million candidate objects. The closest unmatched
+        // opposite-type pair is always adjacent in timestamp order; after
+        // consuming it, only the newly neighboring pair needs consideration.
+        data class AlignmentNode(val time: Long, val index: Int, val source: Boolean)
+        data class AlignmentPair(
+            val left: AlignmentNode,
+            val right: AlignmentNode,
+            val offset: Long,
+            val sourceIndex: Int,
+            val translationIndex: Int,
+        )
+        val available = java.util.TreeSet<AlignmentNode>(
+            compareBy<AlignmentNode> { it.time }
+                .thenBy { it.index }
+                .thenBy { if (it.source) 0 else 1 },
+        )
+        originalLines.indices.filter { exactMatches[it] < 0 }
+            .forEach { index -> available.add(AlignmentNode(originalLines[index].start, index, true)) }
+        sortedTransLines.indices.filter { !used[it] }
+            .forEach { index -> available.add(AlignmentNode(sortedTransLines[index].start, index, false)) }
+        val fuzzyPairs = java.util.PriorityQueue<AlignmentPair>(
+            compareBy<AlignmentPair> { it.offset }
+                .thenBy { it.sourceIndex }.thenBy { it.translationIndex },
+        )
+        fun enqueueNeighbors(left: AlignmentNode?, right: AlignmentNode?) {
+            if (left == null || right == null || left.source == right.source) return
+            val offset = kotlin.math.abs(left.time - right.time)
+            if (offset > MAX_ALIGNMENT_OFFSET_MS) return
+            fuzzyPairs.add(AlignmentPair(
+                left, right, offset,
+                if (left.source) left.index else right.index,
+                if (left.source) right.index else left.index,
+            ))
+        }
+        available.zipWithNext().forEach { (left, right) -> enqueueNeighbors(left, right) }
+        val assigned = exactMatches.copyOf()
+        while (fuzzyPairs.isNotEmpty()) {
+            val pair = fuzzyPairs.poll()
+            if (!available.contains(pair.left) || !available.contains(pair.right) ||
+                available.higher(pair.left) != pair.right
+            ) continue
+            assigned[pair.sourceIndex] = pair.translationIndex
+            used[pair.translationIndex] = true
+            val before = available.lower(pair.left)
+            val after = available.higher(pair.right)
+            available.remove(pair.left)
+            available.remove(pair.right)
+            enqueueNeighbors(before, after)
+        }
+        return originalLines.mapIndexed { sourceIndex, original ->
+            val matchedText = assigned[sourceIndex].takeIf { it >= 0 }?.let { index ->
                 sortedTransLines[index].words
                     .map { it.text.trim() }
                     .filter(String::isNotEmpty)

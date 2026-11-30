@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 object ShellUtils {
 
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+    private const val ROOT_SCRIPT_TIMEOUT_SECONDS = 30L
     private val PACKAGE_NAME_PATTERN = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")
 
     suspend fun restartSystemUI(): Boolean {
@@ -65,43 +66,10 @@ object ShellUtils {
         return execRootScriptSilent("nsenter --mount=/proc/1/ns/mnt -- sh", script)
     }
 
-    /**
-     * 移植HyperCeiler的功能
-     */
+    /** Legacy wrapper: force-stop only the exact validated package, never a process-name match. */
     suspend fun killAppProcess(packageName: String, signal: Int = 15): Boolean {
-        val script = $$"""
-            pid=$(pgrep -f "$$packageName" | grep -v $$)
-            if [ -z "$pid" ]; then
-                pids=""
-                pid=$(ps -A -o PID,ARGS=CMD | grep "$$packageName" | grep -v "grep")
-                for i in $pid; do
-                    case "$i" in
-                        ''|*[!0-9]*) ;;
-                        *) pids="$pids $i" ;;
-                    esac
-                done
-                pid=$pids
-            fi
-            
-            killed=0
-            if [ -n "$pid" ]; then
-                for i in $pid; do
-                    kill -s $$signal "$i" >/dev/null 2>&1
-                    kill -s 9 "$i" >/dev/null 2>&1
-                    if [ $? -eq 0 ]; then
-                        killed=1
-                    fi
-                done
-            fi
-            
-            if [ $killed -eq 1 ]; then
-                exit 0
-            else
-                exit 1
-            fi
-        """.trimIndent()
-        
-        return execRootScriptSilent("nsenter --mount=/proc/1/ns/mnt -- sh", script)
+        if (!PACKAGE_NAME_PATTERN.matches(packageName) || signal !in setOf(9, 15)) return false
+        return killAppProcesses(listOf(packageName))
     }
 
     suspend fun execRootScriptSilent(cmd: String, inputScript: String? = null): Boolean {
@@ -116,7 +84,11 @@ object ShellUtils {
                     os.writeBytes("\nexit\n")
                     os.flush()
                 }
-                val exitCode = process.waitFor()
+                if (!process.waitFor(ROOT_SCRIPT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    return@withContext false
+                }
+                val exitCode = process.exitValue()
                 return@withContext exitCode == 0
             } catch (_: Exception) {
                 return@withContext false

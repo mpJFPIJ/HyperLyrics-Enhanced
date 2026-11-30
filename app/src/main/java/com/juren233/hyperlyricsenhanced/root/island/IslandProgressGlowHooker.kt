@@ -13,6 +13,7 @@ import android.view.View
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import com.juren233.hyperlyricsenhanced.root.utils.RuntimeResourceCleanup
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
@@ -94,7 +95,9 @@ internal object IslandProgressGlowHooker {
         val views = synchronized(stateByBackgroundView) {
             stateByBackgroundView.keys.toList().also { stateByBackgroundView.clear() }
         }
-        views.forEach(View::invalidate)
+        val retirement = RuntimeResourceCleanup()
+        views.forEach { view -> retirement.attempt("island progress glow invalidate") { view.invalidate() } }
+        retirement.throwIfFailed()
     }
 
     class BackgroundDrawHook : Hooker {

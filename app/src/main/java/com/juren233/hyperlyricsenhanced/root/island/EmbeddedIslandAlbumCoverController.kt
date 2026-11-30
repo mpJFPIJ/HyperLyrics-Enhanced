@@ -32,6 +32,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import com.juren233.hyperlyricsenhanced.BuildConfig
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import com.juren233.hyperlyricsenhanced.root.utils.RuntimeResourceCleanup
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import kotlin.math.max
@@ -53,18 +54,22 @@ internal object EmbeddedIslandAlbumCoverController {
     private const val BUFFERING_BLUR_GRACE_MS = 8_000L
 
     private data class SmallState(
-        val host: FrameLayout,
-        val cover: EmbeddedIslandAlbumCoverView,
+        // The installed child points strongly back to its FrameLayout parent.
+        // A strong child value would therefore pin WeakHashMap's host key.
+        val coverRef: WeakReference<EmbeddedIslandAlbumCoverView>,
         var source: WeakReference<ImageView>? = null,
         var fingerprint: Int = Int.MIN_VALUE,
+        var retirementPending: Boolean = false,
+        @Volatile var installationInProgress: Boolean = false,
     )
 
     private data class BigState(
-        val target: View,
         val originalBackground: Drawable?,
         val cover: EmbeddedIslandAlbumCoverDrawable,
         var source: WeakReference<ImageView>? = null,
         var fingerprint: Int,
+        var retirementPending: Boolean = false,
+        @Volatile var installationInProgress: Boolean = false,
     )
 
     private val smallStates = WeakHashMap<FrameLayout, SmallState>()
@@ -80,6 +85,20 @@ internal object EmbeddedIslandAlbumCoverController {
         fun detach() {
             runCatching { registeredObserver.removeOnPreDrawListener(listener) }
         }
+    }
+
+    /** An observer lives in a WeakHashMap keyed by its target: its callback
+     * cannot strongly retain the target, its source or an ancestor host. */
+    private class DiagnosticOwners(
+        target: View,
+        source: ImageView,
+        host: ViewGroup,
+        expected: EmbeddedIslandAlbumCoverDrawable,
+    ) {
+        val target = WeakReference(target)
+        val source = WeakReference(source)
+        val host = WeakReference(host)
+        val expected = WeakReference(expected)
     }
     @Volatile
     private var playbackActive = true
@@ -129,11 +148,21 @@ internal object EmbeddedIslandAlbumCoverController {
         if (inactiveSinceMs > 0L) SystemClock.elapsedRealtime() - inactiveSinceMs else -1L
 
     private fun invalidateAllCovers() {
-        synchronized(smallStates) {
-            smallStates.values.forEach { it.cover.invalidate() }
+        val smallViews = synchronized(smallStates) {
+            smallStates.values.mapNotNull { it.coverRef.get() }
         }
-        synchronized(bigStates) {
-            bigStates.values.forEach { it.target.invalidate() }
+        val bigViews = synchronized(bigStates) { bigStates.keys.toList() }
+        val retirement = RuntimeResourceCleanup()
+        smallViews.forEach { view ->
+            retirement.attempt("embedded small cover invalidate") { view.invalidate() }
+        }
+        bigViews.forEach { view ->
+            retirement.attempt("embedded big cover invalidate") { view.invalidate() }
+        }
+        retirement.failureOrNull()?.let { failure ->
+            // This is also an 8-second Handler callback; log best-effort rather
+            // than crashing the host's main queue after attempting every View.
+            runCatching { HookLogger.w(TAG, "嵌入封面刷新失败", failure) }
         }
     }
 
@@ -149,67 +178,239 @@ internal object EmbeddedIslandAlbumCoverController {
             return false
         }
 
-        synchronized(originalVisibility) {
-            originalVisibility.putIfAbsent(source, source.visibility)
-        }
-        source.visibility = View.INVISIBLE
+        try {
+            synchronized(originalVisibility) {
+                originalVisibility.putIfAbsent(source, source.visibility)
+            }
+            source.visibility = View.INVISIBLE
+        } finally { reconcileUnusedSourceVisibility(source) }
         return true
     }
 
     fun restoreForSource(source: ImageView) {
-        synchronized(smallStates) {
-            val iterator = smallStates.entries.iterator()
-            while (iterator.hasNext()) {
-                val state = iterator.next().value
-                if (state.source?.get() === source) {
-                    state.host.removeView(state.cover)
-                    state.cover.release()
-                    iterator.remove()
-                }
-            }
-        }
-        synchronized(bigStates) {
-            val iterator = bigStates.entries.iterator()
-            while (iterator.hasNext()) {
-                val state = iterator.next().value
-                if (state.source?.get() === source) {
-                    state.target.background = state.originalBackground
-                    state.cover.release()
-                    iterator.remove()
-                }
-            }
-        }
-        synchronized(originalVisibility) {
-            originalVisibility.remove(source)?.let { source.visibility = it }
-        }
+        val retirement = RuntimeResourceCleanup()
+        releaseMatchingCoverStates(
+            retirement,
+            matchesSmall = { _, state -> state.source?.get() === source },
+            matchesBig = { _, state -> state.source?.get() === source },
+        )
+        retirement.attempt("embedded source visibility") { restoreSourceVisibilityIfUnowned(source) }
+        retirement.throwIfFailed()
     }
 
     fun cleanup() {
-        synchronized(smallStates) {
-            smallStates.values.forEach { state ->
-                state.host.removeView(state.cover)
-                state.cover.release()
+        val retirement = RuntimeResourceCleanup()
+        releaseMatchingCoverStates(
+            retirement,
+            matchesSmall = { _, _ -> true },
+            matchesBig = { _, _ -> true },
+        )
+        retirement.attempt("embedded diagnostics") {
+            synchronized(backgroundDiagnosticListeners) {
+                backgroundDiagnosticListeners.values.forEach { it.detach() }
+                backgroundDiagnosticListeners.clear()
             }
-            smallStates.clear()
         }
-        synchronized(bigStates) {
-            bigStates.values.forEach { state ->
-                state.target.background = state.originalBackground
-                state.cover.release()
+        val visibilityOwners = synchronized(originalVisibility) { originalVisibility.keys.toList() }
+        visibilityOwners.forEach { view ->
+            retirement.attempt("embedded source visibility") {
+                restoreSourceVisibilityIfUnowned(view)
             }
-            bigStates.clear()
         }
-        synchronized(backgroundDiagnosticListeners) {
-            backgroundDiagnosticListeners.values.forEach { it.detach() }
-            backgroundDiagnosticListeners.clear()
+        retirement.attempt("embedded buffering grace timer") {
+            mainHandler.removeCallbacks(bufferingGraceExpiry)
         }
-        synchronized(originalVisibility) {
-            originalVisibility.forEach { (view, visibility) -> view.visibility = visibility }
-            originalVisibility.clear()
-        }
-        mainHandler.removeCallbacks(bufferingGraceExpiry)
         inactiveSinceMs = 0L
         playbackActive = true
+        retirement.throwIfFailed()
+    }
+
+    private fun hasCoverForSource(source: ImageView): Boolean {
+        val smallOwners = synchronized(smallStates) {
+            smallStates.entries.filter { (_, state) -> state.source?.get() === source }
+                .map { (frame, state) -> frame to state }
+        }
+        smallOwners.forEach { (frame, state) ->
+            // An in-flight addView can still attach after a reentrant callback.
+            if (state.installationInProgress) return true
+            val cover = state.coverRef.get() ?: return@forEach
+            val parent = try { cover.parent } catch (_: Throwable) { return true }
+            if (parent === frame) return true
+        }
+        val bigOwners = synchronized(bigStates) {
+            bigStates.entries.filter { (_, state) -> state.source?.get() === source }
+                .map { (target, state) -> target to state }
+        }
+        bigOwners.forEach { (target, state) ->
+            if (state.installationInProgress) return true
+            val installed = try { target.background === state.cover } catch (_: Throwable) {
+                return true
+            }
+            if (installed) return true
+        }
+        // Failed bitmap disposal may retain a weak state after its visual
+        // cover is already detached. That state still needs release retry,
+        // but must not keep the native source icon hidden indefinitely.
+        return false
+    }
+
+    private fun restoreSourceVisibilityIfUnowned(source: ImageView) {
+        synchronized(originalVisibility) {
+            val visibility = originalVisibility[source] ?: return
+            // Native detach can reenter apply() and install a fresh owner for
+            // the same source. Do not reveal that owner's hidden native icon.
+            if (hasCoverForSource(source)) return
+            source.visibility = visibility
+            if (!hasCoverForSource(source)) originalVisibility.remove(source)
+        }
+    }
+
+    private fun reconcileUnusedSourceVisibility(activeSource: ImageView) {
+        val oldSources = synchronized(originalVisibility) {
+            originalVisibility.keys.filter { it !== activeSource }.toList()
+        }
+        val retirement = RuntimeResourceCleanup()
+        oldSources.forEach { oldSource ->
+            retirement.attempt("embedded previous source visibility") {
+                restoreSourceVisibilityIfUnowned(oldSource)
+            }
+        }
+        // Hiding the new icon can reenter native removal before its setter
+        // returns. Recheck it too: normal live ownership leaves it hidden.
+        retirement.attempt("embedded current source visibility") {
+            restoreSourceVisibilityIfUnowned(activeSource)
+        }
+        retirement.failureOrNull()?.let { failure ->
+            // A native setter may fail while restoring a former icon; retain
+            // that weak snapshot for the next reconciliation and continue.
+            runCatching { HookLogger.w(TAG, "嵌入封面旧图标可见性恢复失败", failure) }
+        }
+    }
+
+    private fun releaseMatchingCoverStates(
+        retirement: RuntimeResourceCleanup,
+        matchesSmall: (FrameLayout, SmallState) -> Boolean,
+        matchesBig: (View, BigState) -> Boolean,
+    ) {
+        val smallOwners = synchronized(smallStates) {
+            smallStates.entries.filter { (frame, state) -> matchesSmall(frame, state) }
+                .map { (frame, state) -> frame to state }
+        }
+        // Snapshot both owner groups before a native removeView/background setter
+        // can reenter apply() and register a brand-new cover in either map.
+        val bigOwners = synchronized(bigStates) {
+            bigStates.entries.filter { (target, state) -> matchesBig(target, state) }
+                .map { (target, state) -> target to state }
+        }
+        smallOwners.forEach { (frame, state) ->
+            retirement.attempt("embedded small cover") { retireSmallState(frame, state) }
+        }
+        bigOwners.forEach { (target, state) ->
+            retirement.attempt("embedded big cover") { retireBigState(target, state) }
+        }
+    }
+
+    private fun retireSmallState(frame: FrameLayout, state: SmallState) {
+        synchronized(smallStates) {
+            state.retirementPending = true
+            check(!state.installationInProgress) {
+                "Embedded small child installation still in progress"
+            }
+        }
+        state.coverRef.get()?.let { cover ->
+            check(cover.parent == null || cover.parent === frame) {
+                "Embedded small cover reparented before release"
+            }
+            if (cover.parent === frame) frame.removeView(cover)
+            check(cover.parent == null) { "Embedded small cover still attached after removal" }
+            // Never recycle a bitmap still drawable by a native parent.
+            cover.release()
+        }
+        synchronized(smallStates) {
+            if (smallStates[frame] === state) smallStates.remove(frame)
+        }
+    }
+
+    private fun retireBigState(target: View, state: BigState) {
+        // A later bitmap recycle can fail after the main image was recycled.
+        // Such a retained record must never be reattached as a live drawable.
+        synchronized(bigStates) {
+            state.retirementPending = true
+            check(!state.installationInProgress) {
+                "Embedded big background installation still in progress"
+            }
+        }
+        if (target.background === state.cover) {
+            target.background = state.originalBackground
+        }
+        check(target.background !== state.cover) {
+            "Embedded big cover still installed after background restoration"
+        }
+        state.cover.release()
+        synchronized(bigStates) {
+            if (bigStates[target] === state) bigStates.remove(target)
+        }
+    }
+
+    /** The new bitmap is not owned by any cover until the old host is retired. */
+    private fun retireBeforeArtworkTransfer(
+        source: ImageView,
+        keepSmall: FrameLayout?,
+        keepBig: View?,
+        artwork: EmbeddedIslandArtwork,
+    ) {
+        try {
+            removeOtherStatesForSource(source, keepSmall, keepBig)
+        } catch (failure: Throwable) {
+            discardUntransferredArtwork(artwork, failure)
+        }
+    }
+
+    private fun discardUntransferredArtwork(
+        artwork: EmbeddedIslandArtwork,
+        failure: Throwable,
+    ): Nothing {
+        if (artwork.owned && !artwork.bitmap.isRecycled) {
+            try {
+                artwork.bitmap.recycle()
+            } catch (recycleFailure: Throwable) {
+                if (recycleFailure !== failure) failure.addSuppressed(recycleFailure)
+            }
+        }
+        throw failure
+    }
+
+    private fun ensureCurrentBigOwner(
+        target: View,
+        state: BigState,
+        created: Boolean,
+        artwork: EmbeddedIslandArtwork,
+    ) {
+        val stillOwned = synchronized(bigStates) {
+            bigStates[target] === state && !state.retirementPending
+        }
+        if (!stillOwned) {
+            val failure = IllegalStateException("Embedded big cover retired during native callback")
+            if (!created) discardUntransferredArtwork(artwork, failure)
+            throw failure
+        }
+    }
+
+    private fun ensureCurrentSmallOwner(
+        frame: FrameLayout,
+        state: SmallState,
+        cover: EmbeddedIslandAlbumCoverView,
+        artwork: EmbeddedIslandArtwork,
+    ) {
+        val stillOwned = synchronized(smallStates) {
+            smallStates[frame] === state && !state.retirementPending && cover.parent === frame
+        }
+        if (!stillOwned) {
+            discardUntransferredArtwork(
+                artwork,
+                IllegalStateException("Embedded small child retired during native addView")
+            )
+        }
     }
 
     private fun applySmall(
@@ -218,15 +419,53 @@ internal object EmbeddedIslandAlbumCoverController {
         artwork: EmbeddedIslandArtwork,
     ): Boolean {
         val frame = host as? FrameLayout ?: return false
-        removeOtherStatesForSource(source, keepSmall = frame, keepBig = null)
-        val state = synchronized(smallStates) {
-            smallStates[frame] ?: run {
-                val cover = EmbeddedIslandAlbumCoverView(frame.context).apply {
-                    tag = VIEW_TAG
-                    isClickable = false
-                    isFocusable = false
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        retireBeforeArtworkTransfer(source, keepSmall = frame, keepBig = null, artwork)
+        synchronized(smallStates) {
+            smallStates[frame]?.takeIf {
+                it.retirementPending || it.installationInProgress || it.coverRef.get()?.parent !== frame
+            }
+        }?.let { stale ->
+            try {
+                retireSmallState(frame, stale)
+            } catch (failure: Throwable) {
+                discardUntransferredArtwork(artwork, failure)
+            }
+        }
+        val (state, cover, created) = try {
+            synchronized(smallStates) {
+                val previous = smallStates[frame]
+                val installedCover = previous?.let { existing ->
+                    existing.coverRef.get()?.takeIf { candidate ->
+                        !existing.retirementPending && !existing.installationInProgress &&
+                            candidate.parent === frame
+                    }
                 }
+                if (previous != null && installedCover != null) {
+                    Triple(previous, installedCover, false)
+                } else {
+                    // A stale record must be retired safely before a new child is
+                    // installed; never recycle a View adopted by another parent.
+                    check(previous == null) { "Unretired embedded small cover during apply" }
+                    val cover = EmbeddedIslandAlbumCoverView(frame.context).apply {
+                        tag = VIEW_TAG
+                        isClickable = false
+                        isFocusable = false
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
+                    val created = SmallState(
+                        coverRef = WeakReference(cover),
+                        source = WeakReference(source),
+                        installationInProgress = true,
+                    )
+                    smallStates[frame] = created
+                    Triple(created, cover, true)
+                }
+            }
+        } catch (failure: Throwable) {
+            discardUntransferredArtwork(artwork, failure)
+        }
+        if (created) {
+            try {
                 frame.addView(
                     cover,
                     FrameLayout.LayoutParams(
@@ -234,20 +473,28 @@ internal object EmbeddedIslandAlbumCoverController {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     ),
                 )
-                SmallState(frame, cover).also { smallStates[frame] = it }
+            } catch (failure: Throwable) {
+                discardUntransferredArtwork(artwork, failure)
+            } finally {
+                synchronized(smallStates) { state.installationInProgress = false }
             }
         }
+        ensureCurrentSmallOwner(frame, state, cover, artwork)
         state.source = WeakReference(source)
         if (state.fingerprint != artwork.fingerprint) {
-            state.cover.updateArtwork(artwork)
+            transferArtworkOrDiscardIfUnadopted(
+                transfer = { cover.updateArtwork(artwork) },
+                adopted = { cover.hasAdoptedArtwork(artwork) },
+                discard = { if (artwork.owned && !artwork.bitmap.isRecycled) artwork.bitmap.recycle() },
+            )
             state.fingerprint = artwork.fingerprint
         } else if (artwork.owned && !artwork.bitmap.isRecycled) {
             artwork.bitmap.recycle()
         }
-        if (frame.indexOfChild(state.cover) != frame.childCount - 1) {
-            state.cover.bringToFront()
+        if (frame.indexOfChild(cover) != frame.childCount - 1) {
+            cover.bringToFront()
         }
-        logSmallState(state, source, artwork)
+        logSmallState(frame, cover, source, artwork)
         return true
     }
 
@@ -257,31 +504,96 @@ internal object EmbeddedIslandAlbumCoverController {
         artwork: EmbeddedIslandArtwork,
     ): Boolean {
         val target = findAreaLeft(host) ?: return false
-        removeOtherStatesForSource(source, keepSmall = null, keepBig = target)
+        retireBeforeArtworkTransfer(source, keepSmall = null, keepBig = target, artwork)
+        // A failed previous teardown may have recycled the old main image but
+        // failed to release a transition texture. Retry that release before
+        // installing any drawable; fail closed if it is still incomplete.
+        synchronized(bigStates) { bigStates[target]?.takeIf { it.retirementPending } }
+            ?.let { retiring ->
+                try {
+                    retireBigState(target, retiring)
+                } catch (failure: Throwable) {
+                    discardUntransferredArtwork(artwork, failure)
+                }
+            }
         var created = false
         val state = synchronized(bigStates) {
             bigStates[target] ?: run {
                 created = true
-                val original = target.background
-                val cover = EmbeddedIslandAlbumCoverDrawable(
-                    originalBackground = original,
-                    artwork = artwork,
-                    density = target.resources.displayMetrics.density,
-                )
-                target.background = cover
-                BigState(
-                    target = target,
+                val original = try {
+                    target.background
+                } catch (failure: Throwable) {
+                    discardUntransferredArtwork(artwork, failure)
+                }
+                val cover = try {
+                    EmbeddedIslandAlbumCoverDrawable(
+                        originalBackground = original,
+                        artwork = artwork,
+                        density = target.resources.displayMetrics.density,
+                    )
+                } catch (failure: Throwable) {
+                    discardUntransferredArtwork(artwork, failure)
+                }
+                // Native background assignment may succeed and still throw.
+                // Register the owner first, including its source, so either
+                // a same-source switch or terminal cleanup can retire it.
+                val state = BigState(
                     originalBackground = original,
                     cover = cover,
+                    source = WeakReference(source),
                     fingerprint = artwork.fingerprint,
-                ).also { bigStates[target] = it }
+                )
+                bigStates[target] = state
+                state
             }
         }
+        ensureCurrentBigOwner(target, state, created, artwork)
+        val needsBind = try {
+            state.cover !== target.background
+        } catch (failure: Throwable) {
+            if (!created) discardUntransferredArtwork(artwork, failure)
+            throw failure
+        }
+        if (needsBind) {
+            // An OEM background setter may call the source retirement hook
+            // before assigning its Drawable. Never recycle that in-flight
+            // bitmap; fail closed and retain ownership for a later retry.
+            val acquired = synchronized(bigStates) {
+                if (bigStates[target] !== state || state.retirementPending) false
+                else {
+                    state.installationInProgress = true
+                    true
+                }
+            }
+            if (!acquired) {
+                val failure = IllegalStateException("Embedded big cover retired before native bind")
+                if (!created) discardUntransferredArtwork(artwork, failure)
+                throw failure
+            }
+            try {
+                target.background = state.cover
+            } catch (failure: Throwable) {
+                if (!created) discardUntransferredArtwork(artwork, failure)
+                throw failure
+            } finally {
+                synchronized(bigStates) { state.installationInProgress = false }
+            }
+        }
+        ensureCurrentBigOwner(target, state, created, artwork)
         state.source = WeakReference(source)
-        if (state.cover !== target.background) target.background = state.cover
-        monitorBackgroundOwnership(target, state.cover, source, host)
+        try {
+            monitorBackgroundOwnership(target, state.cover, source, host)
+        } catch (failure: Throwable) {
+            if (!created) discardUntransferredArtwork(artwork, failure)
+            throw failure
+        }
+        ensureCurrentBigOwner(target, state, created, artwork)
         if (!created && state.fingerprint != artwork.fingerprint) {
-            state.cover.updateArtwork(artwork)
+            transferArtworkOrDiscardIfUnadopted(
+                transfer = { state.cover.updateArtwork(artwork) },
+                adopted = { state.cover.hasAdoptedArtwork(artwork) },
+                discard = { if (artwork.owned && !artwork.bitmap.isRecycled) artwork.bitmap.recycle() },
+            )
             state.fingerprint = artwork.fingerprint
         } else if (!created && artwork.owned && !artwork.bitmap.isRecycled) {
             artwork.bitmap.recycle()
@@ -329,7 +641,23 @@ internal object EmbeddedIslandAlbumCoverController {
             // 回收（真机：死宿主泵到 frame=24872、lastDrawAgeMs≈48min）。摘除必须用
             // 注册时的那个 observer。
             val registeredObserver = target.viewTreeObserver
+            val owners = DiagnosticOwners(target, source, host, expected)
             listener = ViewTreeObserver.OnPreDrawListener {
+                val target = owners.target.get()
+                val host = owners.host.get()
+                val source = owners.source.get()
+                val expected = owners.expected.get()
+                if (target == null || host == null || source == null || expected == null) {
+                    runCatching { registeredObserver.removeOnPreDrawListener(listener) }
+                    target?.let { liveTarget ->
+                        synchronized(backgroundDiagnosticListeners) {
+                            if (backgroundDiagnosticListeners[liveTarget]?.listener === listener) {
+                                backgroundDiagnosticListeners.remove(liveTarget)
+                            }
+                        }
+                    }
+                    return@OnPreDrawListener true
+                }
                 frames += 1
                 val current = target.background
                 val replaced = current !== expected
@@ -448,28 +776,17 @@ internal object EmbeddedIslandAlbumCoverController {
         keepSmall: FrameLayout?,
         keepBig: View?,
     ) {
-        synchronized(smallStates) {
-            val iterator = smallStates.entries.iterator()
-            while (iterator.hasNext()) {
-                val state = iterator.next().value
-                if (state.host !== keepSmall && state.source?.get() === source) {
-                    state.host.removeView(state.cover)
-                    state.cover.release()
-                    iterator.remove()
-                }
-            }
-        }
-        synchronized(bigStates) {
-            val iterator = bigStates.entries.iterator()
-            while (iterator.hasNext()) {
-                val state = iterator.next().value
-                if (state.target !== keepBig && state.source?.get() === source) {
-                    state.target.background = state.originalBackground
-                    state.cover.release()
-                    iterator.remove()
-                }
-            }
-        }
+        val retirement = RuntimeResourceCleanup()
+        releaseMatchingCoverStates(
+            retirement,
+            matchesSmall = { frame, state ->
+                frame !== keepSmall && state.source?.get() === source
+            },
+            matchesBig = { target, state ->
+                target !== keepBig && state.source?.get() === source
+            },
+        )
+        retirement.throwIfFailed()
     }
 
     private fun findViewByNames(root: ViewGroup, vararg names: String): View? {
@@ -485,18 +802,19 @@ internal object EmbeddedIslandAlbumCoverController {
     }
 
     private fun logSmallState(
-        state: SmallState,
+        frame: FrameLayout,
+        cover: EmbeddedIslandAlbumCoverView,
         source: ImageView,
         artwork: EmbeddedIslandArtwork,
     ) {
         if (!BuildConfig.DEBUG) return
         HookLogger.i(
             TAG,
-            "小岛封面嵌入诊断: host=${resourceName(state.host) ?: state.host.javaClass.simpleName}, " +
-                "hostSize=${state.host.width}x${state.host.height}, " +
+            "小岛封面嵌入诊断: host=${resourceName(frame) ?: frame.javaClass.simpleName}, " +
+                "hostSize=${frame.width}x${frame.height}, " +
                 "source=${System.identityHashCode(source)}, sourceSize=${source.width}x${source.height}, " +
                 "bitmap=${artwork.bitmap.width}x${artwork.bitmap.height}, " +
-                "index=${state.host.indexOfChild(state.cover)}, children=${state.host.childCount}",
+                "index=${frame.indexOfChild(cover)}, children=${frame.childCount}",
         )
     }
 
@@ -524,20 +842,26 @@ internal object EmbeddedIslandAlbumCoverController {
         val scale = min(1f, 512f / max(sourceWidth, sourceHeight).toFloat())
         val width = (sourceWidth * scale).roundToInt().coerceAtLeast(1)
         val height = (sourceHeight * scale).roundToInt().coerceAtLeast(1)
+        // A native Drawable can throw while exposing its bounds. Do this
+        // before allocating the temporary owned Bitmap so no allocation is lost.
+        val oldBounds = runCatching { Rect(drawable.bounds) }.getOrNull() ?: return null
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val oldBounds = Rect(drawable.bounds)
-        return runCatching {
-            drawable.setBounds(0, 0, width, height)
-            drawable.draw(Canvas(bitmap))
-            EmbeddedIslandArtwork(
-                bitmap = bitmap,
-                owned = true,
-                fingerprint = artworkFingerprint(bitmap),
-            )
-        }.getOrNull().also {
-            drawable.bounds = oldBounds
-            if (it == null && !bitmap.isRecycled) bitmap.recycle()
-        }
+        return captureRestoringSource(
+            capture = {
+                drawable.setBounds(0, 0, width, height)
+                drawable.draw(Canvas(bitmap))
+                EmbeddedIslandArtwork(
+                    bitmap = bitmap,
+                    owned = true,
+                    fingerprint = artworkFingerprint(bitmap),
+                )
+            },
+            restore = { drawable.bounds = oldBounds },
+            discard = { if (!bitmap.isRecycled) bitmap.recycle() },
+            reportCleanupFailure = { failure ->
+                HookLogger.w(TAG, "嵌入封面临时位图/源边界恢复失败", failure)
+            },
+        )
     }
 
     private fun artworkFingerprint(bitmap: Bitmap): Int {

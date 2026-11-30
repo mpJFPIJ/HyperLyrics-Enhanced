@@ -163,7 +163,9 @@ internal class AppleInAppMetadataApplier(
         ) {
             ProviderLogger.info(
                 "Apple Music App 内元数据已覆盖: id=$mediaId, " +
-                    "title=${alias.title}, artist=${alias.artist}, album=${alias.album}, " +
+                    "titlePresent=${!alias.title.isNullOrBlank()}, " +
+                    "artistPresent=${!alias.artist.isNullOrBlank()}, " +
+                    "albumPresent=${!alias.album.isNullOrBlank()}, " +
                     "metadata=$metadataApplied, items=$playbackItemApplied, " +
                     "containers=$containerItemApplied, libraryEntities=$libraryEntitiesApplied, " +
                     "playlistRows=$playlistRowsApplied, libraryControllers=$libraryControllers, " +
@@ -234,8 +236,12 @@ internal class AppleInAppMetadataApplier(
             ProviderLogger.info(
                 "Apple Music 元数据链路: seq=${traceSequence.incrementAndGet()}, " +
                     "event=data_binding_values, contentId=$mediaId, " +
-                    "entityType=$entityType, alias=${alias.title}/${alias.artist}/${alias.album}, " +
-                    "title=$title, subtitle=$subtitle"
+                    "entityType=$entityType, " +
+                    "aliasTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                    "aliasArtistPresent=${!alias.artist.isNullOrBlank()}, " +
+                    "aliasAlbumPresent=${!alias.album.isNullOrBlank()}, " +
+                    "titlePresent=${!title.isNullOrBlank()}, " +
+                    "subtitlePresent=${!subtitle.isNullOrBlank()}"
             )
         }
         return DataBindingAliasValues(title = title, subtitle = subtitle)

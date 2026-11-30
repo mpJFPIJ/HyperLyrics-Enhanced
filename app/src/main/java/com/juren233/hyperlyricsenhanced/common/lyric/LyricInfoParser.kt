@@ -8,7 +8,20 @@ import java.util.regex.Pattern
 
 object LyricInfoParser {
 
-    private val LRC_TIME_RE = Pattern.compile("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})]")
+    private const val LRC_TIME_PATTERN = "\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?]"
+    private val LRC_TIME_RE = Pattern.compile(LRC_TIME_PATTERN)
+    private val LRC_LINE_RE = Pattern.compile("$LRC_TIME_PATTERN(.*)")
+
+    private fun timestampMs(minutes: String, seconds: String, rawFraction: String?): Long {
+        val fraction = rawFraction.orEmpty()
+        val millis = when {
+            fraction.isEmpty() -> 0L
+            fraction.length == 1 -> fraction.toLong() * 100L
+            fraction.length == 2 -> fraction.toLong() * 10L
+            else -> fraction.toLong()
+        }
+        return minutes.toLong() * 60_000L + seconds.toLong() * 1_000L + millis
+    }
 
     fun parse(json: String, songName: String, artist: String): Song? {
         return try {
@@ -117,9 +130,7 @@ object LyricInfoParser {
     private fun extractTimeMs(raw: String): Long {
         val m = LRC_TIME_RE.matcher(raw)
         if (!m.find()) return -1
-        return m.group(1)!!.toLong() * 60000 +
-                m.group(2)!!.toLong() * 1000 +
-                (if (m.group(3)!!.length == 2) m.group(3)!!.toLong() * 10 else m.group(3)!!.toLong())
+        return timestampMs(m.group(1)!!, m.group(2)!!, m.group(3))
     }
 
     /**
@@ -168,11 +179,9 @@ object LyricInfoParser {
      * 解析 LRC 单行：[mm:ss.xx]文本
      */
     private fun parseLrcLine(raw: String): RichLyricLine? {
-        val re = Pattern.compile("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})](.*)")
-        val m = re.matcher(raw.trim())
+        val m = LRC_LINE_RE.matcher(raw.trim())
         if (!m.matches()) return null
-        val ms = m.group(1)!!.toLong() * 60000 + m.group(2)!!.toLong() * 1000 +
-                (if (m.group(3)!!.length == 2) m.group(3)!!.toLong() * 10 else m.group(3)!!.toLong())
+        val ms = timestampMs(m.group(1)!!, m.group(2)!!, m.group(3))
         val text = m.group(4)!!.trim()
         if (text.isBlank()) return null
         return RichLyricLine(begin = ms, text = text)

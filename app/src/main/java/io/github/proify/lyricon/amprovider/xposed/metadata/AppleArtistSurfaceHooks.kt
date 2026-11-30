@@ -188,9 +188,9 @@ internal class AppleArtistSurfaceHooks(
                                 "relationshipKey=${chain.args.getOrNull(0)}, " +
                                 "entity=${entity.javaClass.name}@${System.identityHashCode(entity)}, " +
                                 "model=${model.javaClass.name}@${System.identityHashCode(model)}, " +
-                                "modelTitle=${reflectiveField(model, titleField)}, " +
-                                "modelSubtitle=${reflectiveField(model, subtitleField)}, " +
-                                "modelCaption=${reflectiveField(model, captionField)}, " +
+                                "modelTitlePresent=${reflectiveField(model, titleField) != null}, " +
+                                "modelSubtitlePresent=${reflectiveField(model, subtitleField) != null}, " +
+                                "modelCaptionPresent=${reflectiveField(model, captionField) != null}, " +
                                 "profileArtistId=${profileMediaIds[chain.thisObject]}, " +
                                 "artistIds=${metadataStore.associatedArtistIds(mediaId)}"
                         )
@@ -211,13 +211,13 @@ internal class AppleArtistSurfaceHooks(
                                 "event=artist_top_songs_visible, contentId=${snapshot.mediaId}, " +
                                 "position=${chain.args.getOrNull(0)}, " +
                                 "model=${model.javaClass.name}@${System.identityHashCode(model)}, " +
-                                "modelTitle=${reflectiveField(model, titleField)}, " +
-                                "modelSubtitle=${reflectiveField(model, subtitleField)}, " +
+                                "modelTitlePresent=${reflectiveField(model, titleField) != null}, " +
+                                "modelSubtitlePresent=${reflectiveField(model, subtitleField) != null}, " +
                                 "binding=${binding?.javaClass?.name}@" +
                                 "${binding?.let(System::identityHashCode)}, " +
                                 "bindingMediaId=${binding?.let(dataBindingHooks::mediaId)}, " +
                                 "rootVisible=${root?.let(dataBindingHooks::isRootVisible) == true}, " +
-                                "texts=${root?.let(dataBindingHooks::renderedTexts)}"
+                                "renderedTextCount=${root?.let(dataBindingHooks::renderedTexts)?.size ?: 0}"
                         )
                     }
                 },
@@ -300,11 +300,9 @@ internal class AppleArtistSurfaceHooks(
                             "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
                                 "event=artist_profile_build, contentId=$mediaId, " +
                                 "entity=${entity.javaClass.name}@${System.identityHashCode(entity)}, " +
-                                "attributeName=${host.mediaApiAttribute(attributes, AppleMediaApiTextAttribute.NAME)}, " +
+                                "attributeNamePresent=${!host.mediaApiAttribute(attributes, AppleMediaApiTextAttribute.NAME).isNullOrBlank()}, " +
                                 "artistIds=${metadataStore.associatedArtistIds(mediaId)}, " +
-                                "effective=${host.effectiveAlias(mediaId)?.let {
-                                    "${it.title}/${it.artist}/${it.album}"
-                                }}"
+                                "effectiveAliasFound=${host.effectiveAlias(mediaId) != null}"
                         )
                     }
                 },
@@ -355,12 +353,12 @@ internal class AppleArtistSurfaceHooks(
                                 "event=artist_profile_header_visible, contentId=$mediaId, " +
                                 "position=${chain.args.getOrNull(0)}, " +
                                 "model=${model.javaClass.name}@${System.identityHashCode(model)}, " +
-                                "modelTitle=${reflectiveField(model, headerTitleField)}, " +
+                                "modelTitlePresent=${reflectiveField(model, headerTitleField) != null}, " +
                                 "binding=${binding?.javaClass?.name}@" +
                                 "${binding?.let(System::identityHashCode)}, " +
                                 "bindingMediaId=${binding?.let(dataBindingHooks::mediaId)}, " +
                                 "rootVisible=${root?.let(dataBindingHooks::isRootVisible) == true}, " +
-                                "texts=${root?.let(dataBindingHooks::renderedTexts)}"
+                                "renderedTextCount=${root?.let(dataBindingHooks::renderedTexts)?.size ?: 0}"
                         )
                     }
                 },
@@ -670,7 +668,9 @@ internal class AppleArtistSurfaceHooks(
                         "binding=${binding?.javaClass?.name}@" +
                         "${binding?.let(System::identityHashCode)}, " +
                         "rootVisible=${root?.let(dataBindingHooks::isRootVisible) == true}, " +
-                        "effective=${alias?.title}/${alias?.artist}/${alias?.album}, " +
+                        "effectiveTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                        "effectiveArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                        "effectiveAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
                         "request=$shouldRequest"
                 )
             }

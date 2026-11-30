@@ -49,9 +49,7 @@ class NotificationPresenter(
     private val pauseDebounceMs = 150L
 
     private var networkCutJob: Job? = null
-    private val networkCutMutex = kotlinx.coroutines.sync.Mutex()
     private val networkCutDurationMs = 100L
-    private var networkCutSeq = 0L
     private var lastClassicAodSongInfo = ""
     private var activeClassicAodNotificationId: Int? = null
     private var cachedSourceIconPackage = ""
@@ -114,6 +112,7 @@ class NotificationPresenter(
         pauseDebounceJob?.cancel()
         screenTransitionJob?.cancel()
         classicAodVerificationJob?.cancel()
+        networkCutJob?.cancel()
         NotificationBuilder.cancelClassicAodSongInfoNotification(notificationManager)
     }
 
@@ -232,6 +231,7 @@ class NotificationPresenter(
         when (notificationType) {
             0 -> {
                 // 实时通知
+                networkCutJob?.cancel()
                 val notification = NotificationBuilder.buildNormalNotification(context, uiState, duration, actualShowProgress)
                 notifyWrapper(NotificationBuilder.NORMAL_NOTIFICATION_ID, notification)
                 NotificationBuilder.cancelFocusNotification(notificationManager)
@@ -241,34 +241,21 @@ class NotificationPresenter(
                 val focusNotification = NotificationBuilder.buildFocusNotification(context, uiState, actualShowProgress)
                 if (isBypassFocusLimitEnabled) {
                     networkCutJob?.cancel()
-                    val seq = ++networkCutSeq
                     networkCutJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                        networkCutMutex.lock()
-                        try {
-                            // 1. 闪断 XMSF 联网
-                            ShizukuManager.setXmsfNetworkingEnabled(context, false)
-                            
-                            // 2. 极速在主线程发射通知
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                notifyWrapper(NotificationBuilder.FOCUS_NOTIFICATION_ID, focusNotification)
-                            }
-                            
-                            // 3. 保持盲区防抖窗口 (100ms)
-                            try {
-                                kotlinx.coroutines.delay(networkCutDurationMs)
-                            } catch (_: kotlinx.coroutines.CancellationException) {
-                                // 被新发生的发送任务 cancel，自动延续断网状态
-                            }
-                            
-                            // 4. 到期安全自动恢复网络
-                            if (seq == networkCutSeq) {
-                                ShizukuManager.setXmsfNetworkingEnabled(context, true)
-                            }
-                        } finally {
-                            networkCutMutex.unlock()
-                        }
+                        NotificationFocusNetworkingTransaction.run(
+                            setNetworkingEnabled = { enabled ->
+                                ShizukuManager.setXmsfNetworkingEnabled(context, enabled)
+                            },
+                            publish = {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    notifyWrapper(NotificationBuilder.FOCUS_NOTIFICATION_ID, focusNotification)
+                                }
+                            },
+                            holdMs = networkCutDurationMs,
+                        )
                     }
                 } else {
+                    networkCutJob?.cancel()
                     notifyWrapper(NotificationBuilder.FOCUS_NOTIFICATION_ID, focusNotification)
                 }
                 NotificationBuilder.cancelNormalNotification(notificationManager)
@@ -289,12 +276,10 @@ class NotificationPresenter(
         NotificationBuilder.cancelNormalNotification(notificationManager)
         lastUiState = null
 
-        if (isBypassFocusLimitEnabled) {
-            networkCutJob?.cancel()
-            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                ShizukuManager.setXmsfNetworkingEnabled(context, true)
-            }
-        }
+        // A preference change or Service.onDestroy can cancel this task
+        // after XMSF was disabled. Its NonCancellable finally owns restore;
+        // a new cancellable task here would race and be canceled on teardown.
+        networkCutJob?.cancel()
     }
 
     fun refreshClassicAodSongInfo() {
@@ -345,7 +330,8 @@ class NotificationPresenter(
             6 -> "${data.identityArtist} - ${data.identityAlbum}"
             else -> ""
         }
-        LogManager.d("NotificationPresenter", "分发歌词: islandLeft=$finalIslandLeft, islandRight=$finalIslandRight, songInfo=$songInfo")
+        LogManager.d("NotificationPresenter", "分发歌词: leftPresent=${finalIslandLeft.isNotEmpty()}, " +
+            "rightPresent=${finalIslandRight.isNotEmpty()}, songInfoPresent=${songInfo.isNotEmpty()}")
 
         val shouldUpdateBitmap = data.isNewSong ||
                                 finalIslandLeft != lastDispatchedIslandLeft ||
@@ -403,7 +389,7 @@ class NotificationPresenter(
         LogManager.i(
             "NotificationPresenter",
             "经典AOD歌曲信息: displayStyle=$displayStyle, format=$format, " +
-                "title=$title, artist=$artist, " +
+                "titlePresent=${title.isNotEmpty()}, artistPresent=${artist.isNotEmpty()}, " +
                 "pkg=${state.targetPackageName}, lyricPackage=$lyricPackage, " +
                 "interactive=${isScreenInteractive()}, fullscreenAod=$fullScreenAodActive, " +
                 "shouldShow=$shouldShow"
@@ -463,7 +449,7 @@ class NotificationPresenter(
         )
         LogManager.i(
             "NotificationPresenter",
-            "经典AOD歌曲信息焦点通知已重新发布: id=$notificationId, song=$songInfo"
+            "经典AOD歌曲信息焦点通知已重新发布: id=$notificationId, songInfoPresent=${songInfo.isNotEmpty()}"
         )
     }
 
@@ -505,7 +491,7 @@ class NotificationPresenter(
             if (stillActive) {
                 LogManager.i(
                     "NotificationPresenter",
-                    "经典AOD焦点通知状态确认正常: id=$notificationId, song=$songInfo"
+                    "经典AOD焦点通知状态确认正常: id=$notificationId, songInfoPresent=${songInfo.isNotEmpty()}"
                 )
                 return@launch
             }
@@ -523,7 +509,7 @@ class NotificationPresenter(
             LogManager.w(
                 "NotificationPresenter",
                 "经典AOD焦点通知被系统移除，已自动重发: oldId=$notificationId, " +
-                    "newId=$retryId, song=$songInfo"
+                    "newId=$retryId, songInfoPresent=${songInfo.isNotEmpty()}"
             )
         }
     }

@@ -126,6 +126,7 @@ class LyriconSource : LyricSource {
     internal val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val fallbackRequestMutex = Mutex()
     internal val publication = LyriconPublication()
+    internal val acceptedOnlinePublication = AppleAcceptedOnlinePublication()
     internal val currentAppleSong get() = publication.currentAppleSong
     internal val currentAppleNativeSong get() = publication.currentAppleNativeSong
     internal val currentAppleHasNativeLyrics get() = publication.currentAppleHasNativeLyrics
@@ -354,7 +355,7 @@ class LyriconSource : LyricSource {
             )
         ) {
             publication.acceptThirdPartyInput(song)
-            debug("忽略同一首歌的三方回调（保留在线结果）: title=${song?.name}")
+            debug("忽略同一首歌的三方回调（保留在线结果）: titlePresent=${!song?.name.isNullOrBlank()}")
             return
         }
         cancelThirdPartyFallback(reason = "third_party_song_updated")
@@ -400,9 +401,9 @@ class LyriconSource : LyricSource {
         if (BuildConfig.DEBUG) {
             HookLogger.i(
                 TAG,
-                "[debug] Timing publish: songId=${song?.id}, restorePosition=$restorePosition, " +
-                    "title=${song?.name}, artist=${song?.artist}, origin=$origin, " +
-                    "currentInputTitle=${currentAppleSong?.name}, " +
+                "[debug] Timing publish: songIdPresent=${!song?.id.isNullOrBlank()}, restorePosition=$restorePosition, " +
+                    "titlePresent=${!song?.name.isNullOrBlank()}, artistPresent=${!song?.artist.isNullOrBlank()}, origin=$origin, " +
+                    "currentInputTitlePresent=${!currentAppleSong?.name.isNullOrBlank()}, " +
                     "lastAdjustedPosition=$lastAdjustedPosition, " +
                     "onlineTranslationMatched=$onlineTranslationMatched, " +
                     "centralPlayer=$activeCentralPlayerPackageName, fallback=$fallbackSongActive"
@@ -586,7 +587,8 @@ class LyriconSource : LyricSource {
         return song.lyrics?.any {
             !it.text.isNullOrBlank() &&
                 (
-                    (!fullyChinese && !OnlineTranslationContentPolicy.isMeaningful(it.translation)) ||
+                    (ChineseLyricsPolicy.permitsOnlineTranslation(it.text, fullyChinese) &&
+                        !OnlineTranslationContentPolicy.isMeaningful(it.translation)) ||
                         (completeOnlinePronunciation && it.roma.isNullOrBlank())
                     )
         } == true
@@ -739,13 +741,13 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
         if (playerPackageName == null && currentAppleSong != null) {
             centralAppleProviderActive = false
             diagnostic(
-                "忽略 Central 空提供者状态: directTitle=${currentAppleSong?.name}"
+                "忽略 Central 空提供者状态: directSongPresent=${currentAppleSong != null}"
             )
             MediaCardDiagnosticLogger.log(
                 stage = "central",
                 event = "active_provider_dropped",
                 reason = "empty_player_preserved_direct_song",
-                details = "directTitle=${MediaCardDiagnosticLogger.sanitize(currentAppleSong?.name)}",
+                details = "directTitlePresent=${!currentAppleSong?.name.isNullOrBlank()}",
             )
             return@dispatchCentralCallback
         }
@@ -786,7 +788,8 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
             currentAppleSong?.let { directSong ->
                 diagnostic(
                     "stage=direct_song_preserved_until_central_snapshot, " +
-                        "id=${directSong.id}, title=${directSong.name}"
+                        "idPresent=${!directSong.id.isNullOrBlank()}, " +
+                        "titlePresent=${!directSong.name.isNullOrBlank()}"
                 )
                 publishAppleSong(directSong, restorePosition = true)
             }
@@ -803,10 +806,15 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
         MediaCardDiagnosticLogger.log(
             stage = "central",
             event = "song_callback_begin",
-            details = "incomingId=${MediaCardDiagnosticLogger.sanitize(localSong?.id)},incomingTitle=${MediaCardDiagnosticLogger.sanitize(localSong?.name)},incomingLines=${localSong?.lyrics.orEmpty().size},activePlayer=${MediaCardDiagnosticLogger.sanitize(activeCentralPlayerPackageName)},provider=${MediaCardDiagnosticLogger.sanitize(activeProviderPackageName)}",
+            details = "incomingIdPresent=${!localSong?.id.isNullOrBlank()}," +
+                "incomingTitlePresent=${!localSong?.name.isNullOrBlank()}," +
+                "incomingLines=${localSong?.lyrics.orEmpty().size}," +
+                "activePlayer=${MediaCardDiagnosticLogger.sanitize(activeCentralPlayerPackageName)}," +
+                "provider=${MediaCardDiagnosticLogger.sanitize(activeProviderPackageName)}",
         )
         diagnostic(
-            "stage=central_song_callback, id=${localSong?.id}, title=${localSong?.name}, " +
+            "stage=central_song_callback, idPresent=${!localSong?.id.isNullOrBlank()}, " +
+                "titlePresent=${!localSong?.name.isNullOrBlank()}, " +
                 "lyrics=${localSong?.lyrics.orEmpty().size}, " +
                 "translated=${localSong?.lyrics.orEmpty().count { !it.translation.isNullOrBlank() }}, " +
                 "activePlayer=$activeCentralPlayerPackageName, " +
@@ -818,13 +826,14 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
             }
             diagnostic(
                 "stage=central_song_dropped, reason=no_active_media_session, " +
-                    "title=${localSong?.name}",
+                    "titlePresent=${!localSong?.name.isNullOrBlank()}",
             )
             MediaCardDiagnosticLogger.log(
                 stage = "central",
                 event = "song_callback_dropped",
                 reason = "no_active_media_session",
-                details = "incomingId=${MediaCardDiagnosticLogger.sanitize(localSong?.id)},incomingTitle=${MediaCardDiagnosticLogger.sanitize(localSong?.name)}",
+                details = "incomingIdPresent=${!localSong?.id.isNullOrBlank()}," +
+                    "incomingTitlePresent=${!localSong?.name.isNullOrBlank()}",
             )
             return@dispatchCentralCallback
         }
@@ -836,7 +845,8 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
             if (activeCentralPlayerPackageName == null) {
                 diagnostic(
                     "忽略无活动提供者的 Central 歌曲回调: " +
-                        "title=${localSong?.name}, directTitle=${currentAppleSong?.name}"
+                        "titlePresent=${!localSong?.name.isNullOrBlank()}, " +
+                        "directTitlePresent=${!currentAppleSong?.name.isNullOrBlank()}"
                 )
                 return@dispatchCentralCallback
             }
@@ -851,7 +861,9 @@ private fun createActivePlayerListener(generation: Long): ActivePlayerListener =
         MediaCardDiagnosticLogger.log(
             stage = "central",
             event = "song_callback_complete",
-            details = "incomingId=${MediaCardDiagnosticLogger.sanitize(localSong?.id)},publishedId=${MediaCardDiagnosticLogger.sanitize(localSong?.id)},apple=$centralAppleProviderActive,sink=${sink != null}",
+            details = "incomingIdPresent=${!localSong?.id.isNullOrBlank()}," +
+                "publishedIdPresent=${!localSong?.id.isNullOrBlank()}," +
+                "apple=$centralAppleProviderActive,sink=${sink != null}",
         )
     }
 

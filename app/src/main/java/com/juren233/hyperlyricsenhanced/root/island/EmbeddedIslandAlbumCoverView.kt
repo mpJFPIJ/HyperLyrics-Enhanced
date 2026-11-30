@@ -40,6 +40,9 @@ internal class EmbeddedIslandAlbumCoverView(
     private var ownsBitmap = false
     private var lastDrawDiagnostic: String? = null
 
+    fun hasAdoptedArtwork(artwork: EmbeddedIslandArtwork): Boolean =
+        bitmap === artwork.bitmap && ownsBitmap == artwork.owned
+
     fun updateArtwork(artwork: EmbeddedIslandArtwork) {
         if (bitmap !== artwork.bitmap || ownsBitmap != artwork.owned) {
             releaseOwnedBitmap(except = artwork.bitmap)

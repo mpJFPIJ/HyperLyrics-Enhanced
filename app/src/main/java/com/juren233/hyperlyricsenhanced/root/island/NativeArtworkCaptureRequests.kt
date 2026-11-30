@@ -37,10 +37,21 @@ internal class NativeArtworkCaptureRequests<K : Any> {
      * Acquire the host only when the queued attempt executes. The action must use its
      * parameter, not capture the original host. No owner lock is held while it runs.
      */
-    fun callback(host: WeakReference<K>, request: Request, action: (K) -> Unit): Runnable =
+    fun callback(
+        host: WeakReference<K>,
+        request: Request,
+        onFailure: (Throwable) -> Unit = {},
+        action: (K) -> Unit,
+    ): Runnable =
         Runnable {
-            val target = host.get() ?: return@Runnable
-            if (isCurrent(target, request)) action(target)
+            runCatching {
+                val target = host.get() ?: return@Runnable
+                if (isCurrent(target, request)) action(target)
+            }.onFailure { failure ->
+                // A transient OEM getter or weak-key lookup failure must not
+                // crash SystemUI's Handler or suppress later queued retries.
+                runCatching { onFailure(failure) }
+            }
         }
 
     @Synchronized

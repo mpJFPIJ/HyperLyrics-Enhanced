@@ -4,12 +4,14 @@ import android.content.Context
 import android.util.Base64
 import com.juren233.hyperlyricsenhanced.utils.LogManager
 import androidx.core.content.edit
+import com.juren233.hyperlyricsenhanced.online.OnlineBytePayloadLimit
 import com.juren233.hyperlyricsenhanced.online.model.LyricsResult
 import com.juren233.hyperlyricsenhanced.online.model.SearchSource
 import com.juren233.hyperlyricsenhanced.online.model.SongSearchResult
 import com.juren233.hyperlyricsenhanced.online.model.Source
 import com.juren233.hyperlyricsenhanced.online.utils.NeCryptoUtils
 import com.juren233.hyperlyricsenhanced.online.utils.YrcParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,6 +20,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -33,6 +37,16 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
+internal object NeSessionInvalidationPolicy {
+    fun isSessionRejected(decrypted: String): Boolean = runCatching {
+        // Only the TOP-LEVEL API status invalidates a login. A nested lyric
+        // payload containing {"code":301} must not clear valid cookies.
+        val code = Json.parseToJsonElement(decrypted).jsonObject["code"]
+            ?.jsonPrimitive?.intOrNull
+        code == 301 || code == 401
+    }.getOrDefault(false)
+}
+
 class NeSource(
     private val api: NeApi,
     private val json: Json,
@@ -40,12 +54,17 @@ class NeSource(
 ): SearchSource {
     override val sourceType = Source.NE
 
+    private companion object {
+        const val MAX_ENCRYPTED_RESPONSE_BYTES = 4 * 1024 * 1024
+    }
+
 
     private val cookieMap = ConcurrentHashMap<String, String>()
     private val DEVICEID_XOR_KEY = "3go8&$8*3*3h0k(2)2"
 
 
     private val initMutex = Mutex()
+    @Volatile
     private var isInitialized = false
     private var userId: Long = 0
 
@@ -180,7 +199,9 @@ class NeSource(
                     val wnmcid = "${(1..6).map { ('a'..'z').random() }.joinToString("")}.${System.currentTimeMillis()}.01.0"
                     cookieMap["WNMCID"] = wnmcid
 
-                    val responseBodyBytes = response.body()?.bytes() ?: byteArrayOf()
+                    val responseBodyBytes = response.body()?.byteStream()?.use {
+                        OnlineBytePayloadLimit.read(it, MAX_ENCRYPTED_RESPONSE_BYTES)
+                    } ?: byteArrayOf()
                     if (responseBodyBytes.isNotEmpty()) {
                         val decrypted = NeCryptoUtils.aesDecrypt(responseBodyBytes)
                         val jsonRes = json.decodeFromString<JsonObject>(decrypted)
@@ -237,7 +258,7 @@ class NeSource(
         path: String,
         params: JsonObject,
         encryptPath: String? = null
-    ): String = withContext(Dispatchers.Default) {
+    ): String = withContext(Dispatchers.IO) {
 
         val headerParam = buildJsonObject {
             put("clientSign", clientSign)
@@ -264,27 +285,45 @@ class NeSource(
         val formBody = "params=$encryptedHexString"
         val requestBody = formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType())
 
+        val sentCookies = cookieMap.toMap()
         val headers = mutableMapOf(
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/$APP_VER",
             "Referer" to "https://music.163.com/",
-            "Cookie" to cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            "Cookie" to sentCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         )
 
         val fullUrl = "https://interface.music.163.com$path"
 
         val responseBody = api.request(fullUrl, headers, requestBody).execute()
-        val responseBytes = responseBody.body()?.bytes() ?: return@withContext ""
+        val responseBytes = responseBody.body()?.byteStream()?.use {
+            OnlineBytePayloadLimit.read(it, MAX_ENCRYPTED_RESPONSE_BYTES)
+        } ?: return@withContext ""
         if (responseBytes.isEmpty()) return@withContext ""
 
         try {
             val decrypted = NeCryptoUtils.aesDecrypt(responseBytes)
 
-            if (decrypted.contains("\"code\":301") || decrypted.contains("\"code\":401")) {
-                LogManager.w("NeSource", "Session invalid (code 301/401), clearing cache...")
-                isInitialized = false
+            if (NeSessionInvalidationPolicy.isSessionRejected(decrypted)) {
+                initMutex.withLock {
+                    // A slow rejection from an OLD request must not erase a
+                    // newer anonymous login that replaced its cookie map.
+                    if (cookieMap.toMap() == sentCookies) {
+                        LogManager.w("NeSource", "Session invalid (301/401), clearing persisted login")
+                        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit {
+                            remove(KEY_COOKIES)
+                            remove(KEY_USER_ID)
+                            remove(KEY_INIT_TIME)
+                        }
+                        cookieMap.clear()
+                        userId = 0L
+                        isInitialized = false
+                    }
+                }
             }
 
             return@withContext decrypted
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             ""
         }
@@ -313,12 +352,11 @@ class NeSource(
 
         try {
             val rawJson = doRequest(path, params)
-            LogManager.d("NeSource", "Search raw: $rawJson")
 
             val resp = json.decodeFromString<NeSearchResponse>(rawJson)
 
             if (resp.code != 200) return@withContext emptyList()
-            LogManager.d("NeSource", "Search result: $resp")
+            LogManager.d("NeSource", "Search completed: results=${resp.data?.resources?.size ?: 0}")
             return@withContext resp.data?.resources?.map { res ->
                 val song = res.baseInfo.simpleSongData
                 SongSearchResult(
@@ -334,6 +372,8 @@ class NeSource(
                 )
             } ?: emptyList()
 
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             LogManager.e("NeSource", "Search exception", e)
             return@withContext emptyList()
@@ -350,14 +390,24 @@ class NeSource(
             put("rv", "-1")
             put("yv", "-1")
         }
-        val rawJson = doRequest(path, params)
+        val rawJson = try {
+            doRequest(path, params)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            LogManager.w("NeSource", "Lyric request failed: ${error.javaClass.simpleName}")
+            return@withContext null
+        }
         val resp = try {
             json.decodeFromString<NeLyricResponse>(rawJson)
         } catch (_: Exception) { return@withContext null }
-        LogManager.d("NeSource", "Lyric lrc result: ${resp.lrc}")
-        LogManager.d("NeSource", "Lyric yrc result: ${resp.yrc}")
-        LogManager.d("NeSource", "Lyric translation result: ${resp.tlyric}")
-        LogManager.d("NeSource", "Lyric romanization result: ${resp.romalrc}")
+        LogManager.d(
+            "NeSource",
+            "Lyric formats: lrc=${!resp.lrc?.lyric.isNullOrEmpty()}, " +
+                "yrc=${!resp.yrc?.lyric.isNullOrEmpty()}, " +
+                "translation=${!resp.tlyric?.lyric.isNullOrEmpty()}, " +
+                "romanization=${!resp.romalrc?.lyric.isNullOrEmpty()}",
+        )
         return@withContext YrcParser.parse(
             yrc = resp.yrc?.lyric,
             lrc = resp.lrc?.lyric,

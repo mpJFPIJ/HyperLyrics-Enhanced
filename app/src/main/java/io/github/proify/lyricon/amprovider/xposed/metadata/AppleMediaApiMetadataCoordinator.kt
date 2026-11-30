@@ -416,7 +416,9 @@ internal class AppleMediaApiMetadataCoordinator(
                         "event=recent_search_bound, contentId=$mediaId, kind=$kind, " +
                         "controller=${controller.javaClass.name}, " +
                         "entity=${entity.javaClass.name}, " +
-                        "effective=${alias?.title}/${alias?.artist}/${alias?.album}, " +
+                        "effectiveTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                        "effectiveArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                        "effectiveAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
                         "request=${host.shouldRequestOverride(mediaId)}"
                 )
             }

@@ -2,9 +2,7 @@
 
 import android.annotation.SuppressLint
 import com.juren233.hyperlyricsenhanced.utils.LogManager
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
-import java.util.zip.Inflater
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
@@ -54,11 +52,14 @@ object NeCryptoUtils {
 object QmCryptoUtils {
     private const val TAG = "QmCryptoUtils"
     private const val QRC_KEY_STR = "!@#)(*$%123ZXC!@!@#)(NHL"
+    private const val MAX_QRC_HEX_CHARS = 4 * 1024 * 1024
+    private const val MAX_INFLATED_QRC_BYTES = 4 * 1024 * 1024
 
     fun decryptQrc(rawHexString: String): String {
         try {
+            if (rawHexString.length > MAX_QRC_HEX_CHARS) return ""
             val hexString = rawHexString.replace(Regex("[^0-9A-Fa-f]"), "")
-            if (hexString.isEmpty()) return ""
+            if (hexString.isEmpty() || hexString.length % 2 != 0) return ""
 
             val encryptedBytes = hexStringToByteArray(hexString)
             if (encryptedBytes.size % 8 != 0) {
@@ -76,7 +77,7 @@ object QmCryptoUtils {
                 LogManager.d(TAG, "Decrypted Header: %02X %02X".format(decryptedBytes[0], decryptedBytes[1]))
             }
 
-            return decompress(decryptedBytes)
+            return QmInflateLimit.decode(decryptedBytes, MAX_INFLATED_QRC_BYTES)
 
         } catch (e: Exception) {
             LogManager.e(TAG, "Decrypt Error", e)
@@ -98,27 +99,4 @@ object QmCryptoUtils {
         return data
     }
 
-    private fun decompress(data: ByteArray): String {
-        val inflater = Inflater(false)
-        inflater.setInput(data)
-        val outputStream = ByteArrayOutputStream(data.size * 2)
-        try {
-            val buffer = ByteArray(4096)
-            while (!inflater.finished()) {
-                val count = inflater.inflate(buffer)
-                if (count == 0) {
-                    if (inflater.needsInput()) break
-                    if (inflater.needsDictionary()) break
-                }
-                outputStream.write(buffer, 0, count)
-            }
-        } catch (e: Exception) {
-            LogManager.e(TAG, "Zlib Decompress failed: ${e.message}")
-            return ""
-        } finally {
-            outputStream.close()
-            inflater.end()
-        }
-        return outputStream.toString("UTF-8")
-    }
 }

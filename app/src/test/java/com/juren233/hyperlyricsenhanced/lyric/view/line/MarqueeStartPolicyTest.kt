@@ -50,4 +50,29 @@ class MarqueeStartPolicyTest {
         assertFalse(canStart(isStaticPreview = true))
         assertFalse(canStart(isPlainText = false))
     }
+
+    @Test
+    fun `posted marquee start cannot mutate rebound or paused line`() {
+        val original = Any()
+        val replacement = Any()
+        fun canDispatch(
+            model: Any = original,
+            generation: Long = 5L,
+            contentPaused: Boolean = false,
+            layoutPaused: Boolean = false,
+            playing: Boolean = true,
+        ) = MarqueeStartPolicy.canDispatchQueuedStart(
+            queuedModel = original, currentModel = model,
+            queuedGeneration = 5L, currentGeneration = generation,
+            contentSwitchPaused = contentPaused, layoutRolePaused = layoutPaused,
+            playbackActive = playing, scrollStarted = true,
+            attached = true, shown = true,
+        )
+        assertTrue(canDispatch())
+        assertFalse(canDispatch(model = replacement))
+        assertFalse(canDispatch(generation = 6L))
+        assertFalse(canDispatch(contentPaused = true))
+        assertFalse(canDispatch(layoutPaused = true))
+        assertFalse(canDispatch(playing = false))
+    }
 }

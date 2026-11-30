@@ -96,8 +96,8 @@ object MediaCardDiagnosticLogger {
     private fun bridgeSnapshot(): String {
         val song = LyriconDataBridge.currentSong
         val line = LyriconDataBridge.currentLyricLine
-        return "songId=${sanitize(song?.id)}" +
-            ",title=${sanitize(song?.name)}" +
+        return "songIdPresent=${!song?.id.isNullOrBlank()}" +
+            ",titlePresent=${!song?.name.isNullOrBlank()}" +
             ",pkg=${sanitize(LyriconDataBridge.currentLyricPackageName ?: LyriconDataBridge.activePackageName)}" +
             ",playing=${LyriconDataBridge.currentPlaybackState}" +
             ",position=${LyriconDataBridge.currentPosition}" +

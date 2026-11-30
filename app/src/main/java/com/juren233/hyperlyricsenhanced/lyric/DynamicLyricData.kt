@@ -109,6 +109,16 @@ object DynamicLyricData {
         ) }
     }
 
+    /** Explicit track teardown. updateBitmaps(null) means 'retain optional
+     * variants' for partial updates, so it must not be used to clear a song. */
+    fun clearBitmaps() {
+        _musicState.update { it.copy(
+            albumBitmap = null,
+            notificationAlbumBitmap = null,
+            notificationAlbumBitmapCircular = null,
+        ) }
+    }
+
     fun updateIslandLeftIconStyle(style: Int) {
         _musicState.update { it.copy(islandLeftIconStyle = style) }
     }

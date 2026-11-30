@@ -135,7 +135,7 @@ private object KuwoNetwork {
             check(connection.responseCode == HttpURLConnection.HTTP_OK) {
                 "Kuwo HTTP ${connection.responseCode}"
             }
-            connection.inputStream.use { it.readBytes() }
+            connection.inputStream.use { KuwoPayloadReadLimit.read(it, 2 * 1024 * 1024) }
         } finally {
             connection.disconnect()
         }
@@ -169,7 +169,7 @@ internal object KuwoResponseDecoder {
         val inflated = runCatching {
             InflaterInputStream(
                 ByteArrayInputStream(response, offset, response.size - offset)
-            ).use { it.readBytes() }
+            ).use { KuwoPayloadReadLimit.read(it, 4 * 1024 * 1024) }
         }.getOrNull() ?: return null
         val encrypted = runCatching {
             Base64.getMimeDecoder().decode(inflated.toString(StandardCharsets.US_ASCII).trim())
@@ -194,13 +194,16 @@ internal object KuwoLyricsParser {
     private val wordMarker = Regex("<(-?\\d+),(-?\\d+)>([^<]*)")
     private val timingScale = Regex("\\[kuwo:([0-7]+)]", RegexOption.IGNORE_CASE)
 
-    fun hasLyrics(raw: String): Boolean = timestamp.containsMatchIn(raw)
+    fun hasLyrics(raw: String): Boolean = raw.lineSequence().any {
+        timestamp.containsMatchIn(it.trimStart())
+    }
 
     fun toLyricsResult(raw: String): LyricsResult? {
         val scale = parseScale(raw)
         val parsed = raw.lineSequence().mapNotNull { parseRawLine(it, scale) }.toList()
         if (parsed.isEmpty()) return null
         val lines = mutableListOf<MutableLine>()
+        val pendingPlainTranslation = mutableMapOf<Int, PlainAnnotations>()
         parsed.forEachIndexed { index, line ->
             when (line.kind) {
                 LineKind.AUXILIARY -> lines.lastOrNull()?.let { previous ->
@@ -209,10 +212,23 @@ internal object KuwoLyricsParser {
                 }
                 LineKind.PLAIN -> {
                     val next = parsed.getOrNull(index + 1)
-                    if (lines.isNotEmpty() && next?.kind == LineKind.PLAIN && next.begin == line.begin) {
-                        if (lines.last().translation == null) lines.last().translation = line.text
+                    if (next?.kind == LineKind.PLAIN && next.begin == line.begin) {
+                        // Kuwo emits a plain translation immediately BEFORE
+                        // its source at the same timestamp. The prior source
+                        // belongs to a different time window. Three adjacent
+                        // plain rows may include translation + romanization.
+                        val carried = pendingPlainTranslation.remove(index)
+                        pendingPlainTranslation[index + 1] = PlainAnnotations(
+                            translation = carried?.translation ?: line.text,
+                            roma = carried?.roma ?: if (carried != null) line.text else null,
+                        )
                     } else if (line.text.isNotBlank()) {
-                        lines += MutableLine(line.begin, line.text, line.words)
+                        val annotations = pendingPlainTranslation.remove(index)
+                        lines += MutableLine(
+                            line.begin, line.text, line.words,
+                            translation = annotations?.translation,
+                            roma = annotations?.roma,
+                        )
                     }
                 }
                 LineKind.TIMED -> if (line.text.isNotBlank()) {
@@ -254,9 +270,10 @@ internal object KuwoLyricsParser {
     }
 
     private fun parseRawLine(raw: String, scale: Scale): RawLine? {
-        val match = timestamp.find(raw) ?: return null
+        val normalized = raw.trimStart()
+        val match = timestamp.find(normalized) ?: return null
         val begin = match.toMillis()
-        val payload = raw.substring(match.range.last + 1)
+        val payload = normalized.substring(match.range.last + 1)
         val markers = wordMarker.findAll(payload).toList()
         if (markers.isEmpty()) return RawLine(begin, payload.trim(), emptyList(), LineKind.PLAIN)
         val text = markers.joinToString("") { it.groupValues[3] }.trim()
@@ -310,6 +327,8 @@ internal object KuwoLyricsParser {
         var translation: String? = null,
         var roma: String? = null,
     )
+
+    private data class PlainAnnotations(val translation: String, val roma: String? = null)
 
     private enum class LineKind { TIMED, AUXILIARY, PLAIN }
     private data class Scale(val beginDivisor: Long, val durationDivisor: Long) {

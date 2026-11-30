@@ -7,6 +7,7 @@ import retrofit2.Call
 import retrofit2.http.Body
 import retrofit2.http.HeaderMap
 import retrofit2.http.POST
+import retrofit2.http.Streaming
 import retrofit2.http.Url
 
 @Serializable
@@ -71,6 +72,7 @@ data class NeUser(
 )
 
 interface NeApi {
+    @Streaming
     @POST
     fun request(
         @Url url: String,

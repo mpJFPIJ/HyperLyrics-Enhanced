@@ -295,7 +295,7 @@ internal fun OnlineLyricTargeter.calculateScore(
     score += delta
     LogManager.d(
         "OnlineTargeter",
-        "专辑比对: 本地=\"$cleanLocalAlbum\", 候选=\"$remoteAlbum\", " +
+        "专辑比对: 本地有效=${cleanLocalAlbum.isNotEmpty()}, 候选有效=${remoteAlbum.isNotEmpty()}, " +
             "源=${song.source}, 得分=$delta"
     )
 

@@ -36,10 +36,12 @@ class LyricScheduler(
      * 更新当前歌曲的歌词行列表，并标记是否是新歌
      */
     fun updateLyrics(lines: List<LrcLine>?, isNewSong: Boolean) {
+        val contentChanged = lines != currentLyricLines
         currentLyricLines = lines
-        if (isNewSong) {
+        if (isNewSong || contentChanged) {
             lastDispatchedLrc = ""
         }
+        if (lines == null) tickerRegistry.clear()
     }
 
     /**
@@ -59,7 +61,7 @@ class LyricScheduler(
         if (lines != null) {
             // 有滚动歌词
             if (isSongChanged || playStateChanged || tickerRegistry.needsLaunch()) {
-                launchLyricScheduler(lines)
+                launchLyricScheduler()
             }
             if (isSongChanged || playStateChanged || progressRegistry.needsLaunch()) {
                 launchProgressScheduler()
@@ -83,14 +85,17 @@ class LyricScheduler(
         lastDispatchedLrc = ""
     }
 
-    private fun launchLyricScheduler(lines: List<LrcLine>) {
-        LogManager.d("LyricScheduler", "启动歌词滚动调度器: 行数=${lines.size}")
+    private fun launchLyricScheduler() {
+        LogManager.d("LyricScheduler", "启动歌词滚动调度器")
 
         tickerRegistry.launchReplacing(scope) {
             val self = coroutineContext[Job]
             while (true) {
                 // 孤儿自愈：被更新的启动或 stop() 取代后立即退出，防止双 ticker 交替分发。
                 if (!tickerRegistry.isCurrent(self)) break
+                // Read the live content at each tick: same-song source refreshes
+                // may replace the list without a playback-state change.
+                val lines = currentLyricLines ?: break
                 val data = currentSyncData ?: break
                 val currentPos = with(DynamicLyricData) { musicState.value.getCurrentPosition() }
 

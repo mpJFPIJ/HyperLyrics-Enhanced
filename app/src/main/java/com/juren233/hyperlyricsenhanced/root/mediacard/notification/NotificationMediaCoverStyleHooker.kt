@@ -12,6 +12,7 @@ import android.widget.ImageView
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.root.HookEntry
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
+import com.juren233.hyperlyricsenhanced.root.WeakClassLoaderValueCache
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaCoverRotationController
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import com.juren233.hyperlyricsenhanced.root.utils.MediaCardDiagnosticLogger
@@ -22,6 +23,7 @@ import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
@@ -50,7 +52,7 @@ object NotificationMediaCoverStyleHooker {
         Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     )
     private val viewStates = Collections.synchronizedMap(WeakHashMap<View, CoverViewState>())
-    private val nativeApis = Collections.synchronizedMap(WeakHashMap<ClassLoader, NativeApi>())
+    private val nativeApis = WeakClassLoaderValueCache(NativeApi::create)
     private val restoringNativeLayout = ThreadLocal<Boolean>()
     private val circleOutlineProvider = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
@@ -189,22 +191,28 @@ object NotificationMediaCoverStyleHooker {
         val layouts = synchronized(layoutControllers) { layoutControllers.toList() }
         val controllers = synchronized(activeControllers) { activeControllers.toList() }
         val cleanup = Runnable {
+            val cleanupActions = mutableListOf<() -> Unit>()
             layouts.forEach { controller ->
-                try {
+                cleanupActions.add {
                     restoringNativeLayout.set(true)
-                    resolveApi(controller.javaClass.classLoader)?.reloadAndApplyLayout(controller)
-                } catch (error: Throwable) {
-                HookLogger.e(TAG, "恢复通知中心原生媒体封面布局失败", error)
-                } finally {
-                    restoringNativeLayout.remove()
+                    try {
+                        resolveApi(controller.javaClass.classLoader)?.reloadAndApplyLayout(controller)
+                    } finally {
+                        restoringNativeLayout.remove()
+                    }
                 }
             }
-            controllers.forEach(::restoreStyle)
-            MediaCoverRotationController.cleanup()
-            layoutControllers.clear()
-            activeControllers.clear()
-            viewStates.clear()
-            nativeApis.clear()
+            controllers.forEach { controller ->
+                cleanupActions.add { restoreStyle(controller) }
+            }
+            cleanupActions.add { MediaCoverRotationController.cleanup() }
+            cleanupActions.add { layoutControllers.clear() }
+            cleanupActions.add { activeControllers.clear() }
+            cleanupActions.add { viewStates.clear() }
+            cleanupActions.add { nativeApis.clear() }
+            BestEffortCleanup.run(cleanupActions) { error ->
+                HookLogger.e(TAG, "关闭时恢复通知媒体封面资源失败", error)
+            }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run()
         else Handler(Looper.getMainLooper()).post(cleanup)
@@ -330,30 +338,35 @@ object NotificationMediaCoverStyleHooker {
             restoreStyle(controller)
             return
         }
-        val state = viewStates.getOrPut(albumView) {
+        val previous = viewStates[albumView]
+        val state = previous?.takeIf { it.albumImageRef.get() === albumImage } ?: run {
+            // The native holder may reuse its album container with a new
+            // ImageView. Restore/detach the old child's ownership before
+            // capturing the replacement's outline defaults.
+            previous?.albumImageRef?.get()?.let(MediaCoverRotationController::detach)
+            previous?.restoreOutlines(albumView)
             CoverViewState(
-                albumView = albumView,
-                albumImage = albumImage,
+                albumImageRef = WeakReference(albumImage),
                 albumOutlineProvider = albumView.outlineProvider,
                 albumClipToOutline = albumView.clipToOutline,
                 imageOutlineProvider = albumImage.outlineProvider,
                 imageClipToOutline = albumImage.clipToOutline
-            )
+            ).also { viewStates[albumView] = it }
         }
         val isPlaying = api.isPlaying(mediaData ?: api.getMediaData(controller))
 
         when (style) {
             RootConstants.NOTIFICATION_MEDIA_COVER_STYLE_CIRCLE -> {
                 MediaCoverRotationController.detach(albumImage)
-                state.applyCircle()
+                state.applyCircle(albumView, albumImage)
             }
             RootConstants.NOTIFICATION_MEDIA_COVER_STYLE_ROTATING_CIRCLE -> {
-                state.applyCircle()
+                state.applyCircle(albumView, albumImage)
                 MediaCoverRotationController.attach(albumImage, isPlaying)
             }
             RootConstants.NOTIFICATION_MEDIA_COVER_STYLE_HIDDEN -> {
                 MediaCoverRotationController.detach(albumImage)
-                state.restoreOutlines()
+                state.restoreOutlines(albumView)
                 if (albumView.visibility != View.GONE) albumView.visibility = View.GONE
             }
             else -> restoreStyle(controller)
@@ -370,9 +383,9 @@ object NotificationMediaCoverStyleHooker {
         val holder = api.getHolder(controller) ?: return
         val albumView = api.getAlbumView(holder)
         val state = viewStates.remove(albumView) ?: return
-        MediaCoverRotationController.detach(state.albumImage)
-        state.restoreOutlines()
-        state.albumView.visibility = View.VISIBLE
+        state.albumImageRef.get()?.let(MediaCoverRotationController::detach)
+        state.restoreOutlines(albumView)
+        albumView.visibility = View.VISIBLE
     }
 
     private fun currentStyle(): Int {
@@ -406,23 +419,22 @@ object NotificationMediaCoverStyleHooker {
 
     private fun resolveApi(classLoader: ClassLoader?): NativeApi? {
         classLoader ?: return null
-        nativeApis[classLoader]?.let { return it }
-        return runCatching { NativeApi.create(classLoader) }
-            .onSuccess { nativeApis[classLoader] = it }
+        return runCatching { nativeApis.valueFor(classLoader) }
             .onFailure { HookLogger.w(TAG, "通知中心媒体封面接口不可用: reason=${it.message}") }
             .getOrNull()
     }
 
     private data class CoverViewState(
-        val albumView: View,
-        val albumImage: ImageView,
+        // A native child ImageView points at its parent albumView. Retaining
+        // either strongly would pin viewStates' WeakHashMap albumView key.
+        val albumImageRef: WeakReference<ImageView>,
         val albumOutlineProvider: ViewOutlineProvider?,
         val albumClipToOutline: Boolean,
         val imageOutlineProvider: ViewOutlineProvider?,
         val imageClipToOutline: Boolean,
         var coverOutlined: Boolean = false
     ) {
-        fun applyCircle() {
+        fun applyCircle(albumView: View, albumImage: ImageView) {
             if (albumView.visibility != View.VISIBLE) albumView.visibility = View.VISIBLE
             if (
                 coverOutlined &&
@@ -442,14 +454,16 @@ object NotificationMediaCoverStyleHooker {
             coverOutlined = true
         }
 
-        fun restoreOutlines() {
+        fun restoreOutlines(albumView: View) {
             if (!coverOutlined) return
             albumView.outlineProvider = albumOutlineProvider
             albumView.clipToOutline = albumClipToOutline
-            albumImage.outlineProvider = imageOutlineProvider
-            albumImage.clipToOutline = imageClipToOutline
             albumView.invalidateOutline()
-            albumImage.invalidateOutline()
+            albumImageRef.get()?.let { image ->
+                image.outlineProvider = imageOutlineProvider
+                image.clipToOutline = imageClipToOutline
+                image.invalidateOutline()
+            }
             coverOutlined = false
         }
     }

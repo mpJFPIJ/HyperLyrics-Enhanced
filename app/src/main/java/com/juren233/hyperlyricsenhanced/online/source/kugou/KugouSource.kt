@@ -143,7 +143,9 @@ private object KugouNetwork {
             check(connection.responseCode == HttpURLConnection.HTTP_OK) {
                 "Kugou HTTP ${connection.responseCode}"
             }
-            JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+            JSONObject(connection.inputStream.bufferedReader().use {
+                KugouPayloadTextReader.readBounded(it, 512 * 1024)
+            })
         } finally {
             connection.disconnect()
         }
@@ -210,7 +212,9 @@ internal object KugouLyricsParser {
         val decoded = ByteArray(input.size - 4) { index ->
             (input[index + 4].toInt() xor krcKey[index % krcKey.size].toInt()).toByte()
         }
-        InflaterInputStream(decoded.inputStream()).bufferedReader().use { it.readText() }
+        InflaterInputStream(decoded.inputStream()).bufferedReader().use {
+            KugouPayloadTextReader.readBounded(it, 2 * 1024 * 1024)
+        }
     }.getOrDefault("")
 
     private fun parseKrc(content: String): List<LyricsLine> = content.lineSequence()

@@ -2,8 +2,8 @@ package com.juren233.hyperlyricsenhanced.lyric
 
 import android.content.Context
 import com.juren233.hyperlyricsenhanced.common.UIConstants
-import com.juren233.hyperlyricsenhanced.common.lyric.LrcParser
 import com.juren233.hyperlyricsenhanced.online.LrcCacheManager
+import com.juren233.hyperlyricsenhanced.online.LrcCacheAnnotationReusePolicy
 import com.juren233.hyperlyricsenhanced.online.OnlineLyricTargeter
 import com.juren233.hyperlyricsenhanced.online.OnlineTranslationSourcePreferences
 import com.juren233.hyperlyricsenhanced.utils.LogManager
@@ -24,12 +24,18 @@ class LyricProviderImpl(private val context: Context) : ILyricProvider {
                 LogManager.d("LyricProvider", "在线歌词受启用App开关限制: pkg=${params.packageName}")
                 return@withContext null
             }
-            LogManager.d("LyricProvider", "正在获取歌词: 标题=${params.title}, 艺术家=${params.artist}, 专辑=${params.album}, pkg=${params.packageName}, 时长=${params.duration}ms")
+            LogManager.d(
+                "LyricProvider",
+                "正在获取歌词: 标题有效=${params.title.isNotBlank()}, " +
+                    "艺术家有效=${params.artist.isNotBlank()}, " +
+                    "专辑有效=${params.album.isNotBlank()}, " +
+                    "pkg=${params.packageName}, 时长=${params.duration}ms",
+            )
 
             // 1. 尝试从缓存获取
-            var lines = LrcCacheManager.getLyricFromCache(context, params.title, params.artist)?.let {
-                LrcParser.parse(it)
-            }
+            var lines = LrcCacheManager.getLyricFromCache(
+                context, params.title, params.artist, params.album, params.duration,
+            )
 
             if (!lines.isNullOrEmpty()) {
                 LogManager.d("LyricProvider", "缓存命中: 行数=${lines.size}")
@@ -46,12 +52,25 @@ class LyricProviderImpl(private val context: Context) : ILyricProvider {
                 )
 
                 // 3. 搜索成功，存入缓存
-                if (!lines.isNullOrEmpty()) {
+                val fetched = lines
+                if (!fetched.isNullOrEmpty()) {
+                    // Legacy title-only cache cannot identify a recording.
+                    // Reuse annotations only after the freshly fetched timeline
+                    // proves every original line and millisecond identical.
+                    val legacy = if (params.album.isNotBlank() || params.duration > 0L) {
+                        LrcCacheManager.getLyricFromCache(
+                            context, params.title, params.artist, "", 0L,
+                        )
+                    } else null
+                    val enriched = LrcCacheAnnotationReusePolicy.enrich(fetched, legacy)
+                    lines = enriched
                     LrcCacheManager.saveLyricToCache(
                         context,
                         params.title,
                         params.artist,
-                        buildLrcString(lines)
+                        params.album,
+                        params.duration,
+                        enriched
                     )
                 }
             }
@@ -60,13 +79,4 @@ class LyricProviderImpl(private val context: Context) : ILyricProvider {
         }
     }
 
-    private fun buildLrcString(lines: List<LrcLine>): String {
-        return lines.joinToString("\n") { line ->
-            val totalMs = line.startTimeMs
-            val min = totalMs / 60000
-            val sec = (totalMs % 60000) / 1000
-            val ms = (totalMs % 1000) / 10
-            String.format("[%02d:%02d.%02d]%s", min, sec, ms, line.content)
-        }
-    }
 }

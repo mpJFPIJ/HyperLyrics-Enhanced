@@ -66,8 +66,8 @@ internal class AppleFrameworkMetadataHooks(
                         "framework_capture_unresolved",
                         checkNotNull(identityBefore),
                         "explicitId=$explicitId, " +
-                            "title=${metadata.getString(MediaMetadata.METADATA_KEY_TITLE)}, " +
-                            "artist=${metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)}",
+                            "titlePresent=${!metadata.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()}, " +
+                            "artistPresent=${!metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).isNullOrBlank()}",
                     )
                     return@installArgumentRewriteHook null
                 }
@@ -93,15 +93,16 @@ internal class AppleFrameworkMetadataHooks(
                     activePlaybackIdentity(),
                     "explicitId=$explicitId, resolvedId=$mediaId, " +
                         "aliasHit=${alias != null}, " +
-                        "title=${metadata.getString(MediaMetadata.METADATA_KEY_TITLE)}, " +
-                        "artist=${metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)}",
+                        "titlePresent=${!metadata.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()}, " +
+                        "artistPresent=${!metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).isNullOrBlank()}",
                 )
                 if (alias == null) return@installArgumentRewriteHook null
                 val rewritten = rewriteMediaMetadata(metadata, alias)
                     ?: return@installArgumentRewriteHook null
                 ProviderLogger.info(
                     "Apple MediaSession 元数据已覆盖: " +
-                        "id=$mediaId, title=${alias.title}, artist=${alias.artist}"
+                        "id=$mediaId, titlePresent=${!alias.title.isNullOrBlank()}, " +
+                        "artistPresent=${!alias.artist.isNullOrBlank()}"
                 )
                 arrayOf(rewritten)
             }
@@ -358,7 +359,8 @@ internal class AppleFrameworkMetadataHooks(
             if (BuildConfig.DEBUG) logMetadataIdentity(
                 "notification_unresolved",
                 identity,
-                "field=${if (title) "title" else "artist"}, value=$value",
+                "field=${if (title) "title" else "artist"}, " +
+                    "valuePresent=${value.isNotBlank()}",
             )
             return value
         }
@@ -367,7 +369,8 @@ internal class AppleFrameworkMetadataHooks(
             if (BuildConfig.DEBUG) logMetadataIdentity(
                 "notification_alias_miss",
                 identity,
-                "field=${if (title) "title" else "artist"}, value=$value",
+                "field=${if (title) "title" else "artist"}, " +
+                    "valuePresent=${value.isNotBlank()}",
             )
             return value
         }
@@ -390,8 +393,8 @@ internal class AppleFrameworkMetadataHooks(
             if (BuildConfig.DEBUG) logMetadataIdentity(
                 "notification_value_miss",
                 identity,
-                "field=${if (title) "title" else "artist"}, value=$value, " +
-                    "expected=$originalValues",
+                "field=${if (title) "title" else "artist"}, " +
+                    "valuePresent=${value.isNotBlank()}, expectedCount=${originalValues.size}",
             )
             return value
         }
@@ -403,7 +406,9 @@ internal class AppleFrameworkMetadataHooks(
         if (BuildConfig.DEBUG) logMetadataIdentity(
             "notification_rewrite",
             identity,
-            "field=${if (title) "title" else "artist"}, value=$value, after=$rewritten",
+            "field=${if (title) "title" else "artist"}, " +
+                "valuePresent=${value.isNotBlank()}, " +
+                "afterPresent=${rewritten.isNotBlank()}, changed=${rewritten.toString() != value.toString()}",
         )
         return rewritten
     }

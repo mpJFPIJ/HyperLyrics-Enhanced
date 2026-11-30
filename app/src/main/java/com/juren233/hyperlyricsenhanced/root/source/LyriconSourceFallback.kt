@@ -99,6 +99,7 @@ internal fun LyriconSource.scheduleFallback(
     if (configuredSources.isEmpty() && !lunaBeatRequested) return
     val previousSnapshot = appleFallbackRequest.snapshot()
     val generation = appleFallbackRequest.invalidate(mainHandler::removeCallbacks)
+    directBridge?.rememberMissingRequestOrigin(generation, baseSong.id)
     sourceSwitchCoreStage(
         request = sourceSwitchRequest,
         stage = "fallback_scheduled",
@@ -135,7 +136,7 @@ internal fun LyriconSource.scheduleFallback(
             )
             diagnostic(
                 "Apple Music 在线兜底无法启动: reason=application_unavailable, " +
-                    "title=${baseSong.name}"
+                    "titlePresent=${!baseSong.name.isNullOrBlank()}"
             )
             return@Runnable
         }
@@ -165,8 +166,8 @@ internal fun LyriconSource.scheduleFallback(
                         return@withLock
                     }
                     diagnostic(
-                        "Apple Music 在线兜底开始: title=${baseSong.name}, " +
-                            "artist=${baseSong.artist}, order=${configuredSources.joinToString("+")}"
+                        "Apple Music 在线兜底开始: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
+                            "artistPresent=${!baseSong.artist.isNullOrBlank()}, order=${configuredSources.joinToString("+")}"
                     )
                     val searchStartedAtNanos = SystemClock.elapsedRealtimeNanos()
                     sourceSwitchCoreStage(
@@ -239,14 +240,14 @@ internal fun LyriconSource.scheduleFallback(
                     stage = "fallback_worker_failed",
                     details = "generation=$generation,error=${e.javaClass.simpleName}",
                 )
-                debugError("Apple Music 在线兜底失败: title=${baseSong.name}", e)
+                debugError("Apple Music 在线兜底失败: titlePresent=${!baseSong.name.isNullOrBlank()}", e)
             }
         }
         appleFallbackRequest.attachJob(worker)
     }
     appleFallbackRequest.registerDelay(delayedSearch)
     diagnostic(
-        "Apple Music 在线兜底已调度: title=${baseSong.name}, " +
+        "Apple Music 在线兜底已调度: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
             "delayMs=$delayMs, generation=$generation"
     )
     sourceSwitchCoreStage(
@@ -331,7 +332,7 @@ internal suspend fun LyriconSource.fetchAppleLyricsOutcome(
         // 「启用App」关闭时不做纯文本在线补充；也不得落到无歌词补充通道，
         // 否则 untimed 歌曲仍会经 supplement 发布改投在线词。
         diagnostic(
-            "Apple Music 纯文本原生歌词兜底被启用App开关关闭: title=${baseSong.name}"
+            "Apple Music 纯文本原生歌词兜底被启用App开关关闭: titlePresent=${!baseSong.name.isNullOrBlank()}"
         )
         OnlineLyricTargeter.FetchOutcome()
     } else if (untimedNative) {
@@ -439,7 +440,10 @@ internal fun LunaBeatLookupResult.toSourceStatus(): AppleMissingLyricsSourceStat
 /** 全中文歌词不携带在线翻译：正文若全为中文，在线载荷的翻译列整体剔除。 */
 internal fun stripFullyChineseTranslations(lines: List<LrcLine>): List<LrcLine> {
     if (!ChineseLyricsPolicy.isFullyChineseLrc(lines)) return lines
-    return lines.map { it.copy(translation = null) }
+    return lines.map { line ->
+        if (ChineseLyricsPolicy.permitsOnlineTranslation(line.content, chineseDominant = true)) line
+        else line.copy(translation = null)
+    }
 }
 
 internal fun OnlineLyricTargeter.FetchOutcome.stripFullyChineseTranslations():
@@ -506,7 +510,7 @@ internal fun LyriconSource.applyFallbackResult(
                 "manual=$manualLyricsSourceSwitch",
         )
         diagnostic(
-            "Apple Music 在线兜底结果已过期: title=${baseSong.name}, " +
+            "Apple Music 在线兜底结果已过期: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
                 "generation=$generation, currentGeneration=${appleFallbackRequest.generation()}, " +
                 "sameTrack=$sameTrack, currentNative=$currentAppleHasNativeLyrics, " +
                 "currentSongHasNative=$nativeSongHasNativeLyrics, " +
@@ -572,7 +576,7 @@ internal fun LyriconSource.applyFallbackResult(
             }
             val publishStartedAtNanos = SystemClock.elapsedRealtimeNanos()
             val published = !untimedNativeFallback &&
-                directBridge?.publishMissingLyricsSupplement(supplementSong) == true
+                directBridge?.publishMissingLyricsSupplement(supplementSong, generation) == true
             sourceSwitchCoreStage(
                 request = sourceSwitchRequest,
                 stage = "supplement_binder_published",
@@ -594,11 +598,11 @@ internal fun LyriconSource.applyFallbackResult(
             }
         } else if (requestedSource == null) {
             directBridge?.clearMissingLyricsSupplement(baseSong.id)
-            diagnostic("Apple Music 无歌词补充未命中: title=${baseSong.name}")
+            diagnostic("Apple Music 无歌词补充未命中: titlePresent=${!baseSong.name.isNullOrBlank()}")
         } else {
             diagnostic(
                 "Apple Music 歌词来源未命中，保留当前补充歌词: " +
-                    "id=${baseSong.id}, requested=$requestedSource"
+                    "idPresent=${!baseSong.id.isNullOrBlank()}, requested=$requestedSource"
             )
         }
         completePendingLyricsSourceRequest(
@@ -615,7 +619,7 @@ internal fun LyriconSource.applyFallbackResult(
 
     if (!fallbackEnabled && !untimedNativeFallback && supplementSong == null) {
         if (outcome.lines == null) {
-            diagnostic("Apple Music 在线兜底未命中: title=${baseSong.name}")
+            diagnostic("Apple Music 在线兜底未命中: titlePresent=${!baseSong.name.isNullOrBlank()}")
             requestOriginalMetadata(baseSong, "lyrics_fallback_miss")
         }
         return
@@ -625,7 +629,7 @@ internal fun LyriconSource.applyFallbackResult(
         OnlineFallbackSongMapper.map(baseSong, it)
     }
     if (fallbackSong == null && supplementSong == null) {
-        diagnostic("Apple Music 在线兜底未命中: title=${baseSong.name}")
+        diagnostic("Apple Music 在线兜底未命中: titlePresent=${!baseSong.name.isNullOrBlank()}")
         requestOriginalMetadata(baseSong, "lyrics_fallback_miss")
         return
     }
@@ -637,7 +641,7 @@ internal fun LyriconSource.applyFallbackResult(
     val displayFallbackSong = supplementSong ?: requireNotNull(fallbackSong)
     HookLogger.i(
         LyriconSource.TAG,
-        "Apple Music 在线兜底命中: title=${baseSong.name}, " +
+        "Apple Music 在线兜底命中: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
             "lines=${displayFallbackSong.lyrics.orEmpty().size}, " +
             "translations=${displayFallbackSong.lyrics.orEmpty().count {
                 OnlineTranslationContentPolicy.isMeaningful(it.translation)
@@ -700,7 +704,7 @@ internal fun LyriconSource.cancelFallback(clearAppleSong: Boolean, reason: Strin
     if (appleFallbackRequest.snapshot().pending || fallbackSongActive) {
         diagnostic(
             "Apple Music 在线兜底取消: reason=$reason, " +
-                "clearAppleSong=$clearAppleSong, title=${currentAppleSong?.name}"
+                "clearAppleSong=$clearAppleSong, titlePresent=${!currentAppleSong?.name.isNullOrBlank()}"
         )
     }
     appleFallbackRequest.invalidate(mainHandler::removeCallbacks)
@@ -745,14 +749,14 @@ internal fun LyriconSource.scheduleThirdPartyFallback(baseSong: LocalSong, delay
             if (application == null) {
                 diagnostic(
                     "椒盐音乐在线兜底无法启动: reason=application_unavailable, " +
-                        "title=${baseSong.name}"
+                        "titlePresent=${!baseSong.name.isNullOrBlank()}"
                 )
                 null
             } else {
                 fallbackRequestMutex.withLock {
                     diagnostic(
-                        "椒盐音乐在线兜底开始: title=${baseSong.name}, " +
-                            "artist=${baseSong.artist}, " +
+                        "椒盐音乐在线兜底开始: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
+                            "artistPresent=${!baseSong.artist.isNullOrBlank()}, " +
                             "preferOnline=${isSaltPreferOnlineEnabled()}"
                     )
                     val lines = OnlineLyricTargeter.fetchBestLyric(
@@ -776,11 +780,11 @@ internal fun LyriconSource.scheduleThirdPartyFallback(baseSong: LocalSong, delay
             applyThirdPartyFallbackResult(requestGeneration, baseSong, fallbackSong)
         },
         failed = { error ->
-            debugError("椒盐音乐在线兜底失败: title=${baseSong.name}", error)
+            debugError("椒盐音乐在线兜底失败: titlePresent=${!baseSong.name.isNullOrBlank()}", error)
         },
     )
     diagnostic(
-        "椒盐音乐在线兜底已调度: title=${baseSong.name}, delayMs=$delayMs, " +
+        "椒盐音乐在线兜底已调度: titlePresent=${!baseSong.name.isNullOrBlank()}, delayMs=$delayMs, " +
             "generation=$generation"
     )
 }
@@ -799,20 +803,20 @@ private fun LyriconSource.applyThirdPartyFallbackResult(
         (isSaltPreferOnlineEnabled() || song.lyrics.isNullOrEmpty())
     if (!requestStillCurrent) {
         diagnostic(
-            "椒盐音乐在线兜底结果已过期: title=${baseSong.name}, " +
+            "椒盐音乐在线兜底结果已过期: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
                 "generation=$generation, currentGeneration=${thirdPartyFallbackRequest.snapshot().generation}"
         )
         return
     }
     if (fallbackSong == null) {
         publication.cancelThirdPartyFallback()
-        diagnostic("椒盐音乐在线兜底未命中: title=${baseSong.name}")
+        diagnostic("椒盐音乐在线兜底未命中: titlePresent=${!baseSong.name.isNullOrBlank()}")
         return
     }
     publication.selectThirdPartyFallback()
     HookLogger.i(
         LyriconSource.TAG,
-        "椒盐音乐在线兜底命中: title=${baseSong.name}, " +
+        "椒盐音乐在线兜底命中: titlePresent=${!baseSong.name.isNullOrBlank()}, " +
             "lines=${fallbackSong.lyrics.orEmpty().size}, " +
             "translations=${fallbackSong.lyrics.orEmpty().count {
                 OnlineTranslationContentPolicy.isMeaningful(it.translation)
@@ -827,7 +831,7 @@ internal fun LyriconSource.cancelThirdPartyFallback(reason: String) {
     ) {
         diagnostic(
             "椒盐音乐在线兜底取消: reason=$reason, " +
-                "title=${currentThirdPartySong?.name}"
+                "titlePresent=${!currentThirdPartySong?.name.isNullOrBlank()}"
         )
     }
     thirdPartyFallbackRequest.cancel()

@@ -311,8 +311,11 @@ internal fun NotificationMediaAodLyricHooker.createConstraintLayoutParams(
 
 internal fun NotificationMediaAodLyricHooker.restoreActions(state: ControllerState) {
     if (state.actionVisibilities.isEmpty()) return
-    state.actionVisibilities.forEach { (view, visibility) -> view.visibility = visibility }
-    state.actionVisibilities.clear()
+    BestEffortStateRestore.restoreAndClear(
+        entries = state.actionVisibilities,
+        restore = { view, visibility -> view.visibility = visibility },
+        onFailure = { error -> HookLogger.e(TAG, "恢复息屏媒体操作按钮失败", error) }
+    )
 }
 
 internal fun NotificationMediaAodLyricHooker.safeApply(controller: Any, state: ControllerState) {

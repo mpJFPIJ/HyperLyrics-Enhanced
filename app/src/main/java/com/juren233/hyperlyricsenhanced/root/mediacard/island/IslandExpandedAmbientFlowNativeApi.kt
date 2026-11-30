@@ -51,10 +51,10 @@ import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.HookHandle
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
-import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -85,7 +85,19 @@ internal data class ViewThemeState(
     val miniBar: View?,
     val originalMiniBarTint: ColorStateList?,
     var notificationLightContext: Context
-)
+) : View.OnAttachStateChangeListener {
+    /** The native owner, not a singleton weak-key map, holds its live restore state. */
+    fun attachToOwner() {
+        target.owner.addOnAttachStateChangeListener(this)
+    }
+
+    fun detachFromOwner() {
+        target.owner.removeOnAttachStateChangeListener(this)
+    }
+
+    override fun onViewAttachedToWindow(view: View) = Unit
+    override fun onViewDetachedFromWindow(view: View) = Unit
+}
 
 internal data class SeekBarThemeState(
     val originalColorFilter: ColorFilter?,
@@ -158,9 +170,8 @@ internal class NativeApi private constructor(
     private val setGradientColorMethod: Method,
     private val getPaletteColorMethod: Method
 ) : IslandExpandedMediaBackgroundApi {
-    private val expandedBackgroundMethods = Collections.synchronizedMap(
-        WeakHashMap<ClassLoader, ExpandedBackgroundMethods>()
-    )
+    private val expandedBackgroundMethods =
+        WeakHashMap<ClassLoader, WeakReference<ExpandedBackgroundMethods>>()
 
     fun getHolders(binder: Any): List<Any> {
         return listOfNotNull(holderField.get(binder), dummyHolderField.get(binder)).distinct()
@@ -500,9 +511,10 @@ internal class NativeApi private constructor(
             "Expanded island view has no ClassLoader"
         }
         return synchronized(expandedBackgroundMethods) {
-            expandedBackgroundMethods.getOrPut(classLoader) {
-                ExpandedBackgroundMethods.create(ownerClass, classLoader, hostClassLoader)
-            }
+            expandedBackgroundMethods[classLoader]?.get()
+                ?: ExpandedBackgroundMethods.create(ownerClass, classLoader, hostClassLoader).also { resolved ->
+                    expandedBackgroundMethods[classLoader] = WeakReference(resolved)
+                }
         }
     }
 

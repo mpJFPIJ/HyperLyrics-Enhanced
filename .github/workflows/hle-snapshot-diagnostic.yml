@@ -32,7 +32,22 @@ jobs:
       - name: Setup diagnostic Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: platform-tools platforms;android-37 build-tools;34.0.0
+          packages: platform-tools build-tools;34.0.0
+
+      - name: Install Android 17 platform from preview SDK channel
+        run: |
+          set -euo pipefail
+          sdkmanager --list --channel=3 > "$RUNNER_TEMP/android-sdk-packages.txt"
+          echo "Android 17 SDK candidates:"
+          grep -iE 'platforms;android-(37|CinnamonBun)|Android 17|Cinnamon Bun' "$RUNNER_TEMP/android-sdk-packages.txt" || true
+          if grep -Eq '^[[:space:]]*platforms;android-37[[:space:]]*\\|' "$RUNNER_TEMP/android-sdk-packages.txt"; then
+            sdkmanager --channel=3 'platforms;android-37'
+          elif grep -Eq '^[[:space:]]*platforms;android-CinnamonBun[[:space:]]*\\|' "$RUNNER_TEMP/android-sdk-packages.txt"; then
+            sdkmanager --channel=3 'platforms;android-CinnamonBun'
+          else
+            echo "::error::Android 17 platform not available in the Android SDK channels"
+            exit 1
+          fi
 
       - name: Setup diagnostic Gradle wrapper
         uses: gradle/actions/setup-gradle@v6

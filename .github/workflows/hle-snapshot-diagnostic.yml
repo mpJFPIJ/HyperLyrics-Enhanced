@@ -1,0 +1,161 @@
+name: HyperLyrics source snapshot diagnostic (no release)
+
+on:
+  push:
+    branches:
+      - diagnostic/hle-snapshot-20261130
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnostic:
+    if: github.ref == 'refs/heads/diagnostic/hle-snapshot-20261130'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout diagnostic revision
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup diagnostic Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup diagnostic Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-37 build-tools;34.0.0
+
+      - name: Setup diagnostic Gradle wrapper
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: wrapper
+          cache-read-only: true
+
+      - name: Offline source contract tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+
+      - name: JVM tests and both Android lint variants
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --max-workers=2 \
+            :app:testDebugUnitTest :app:lintDebug :app:lintRelease \
+            -PciBuildCommit="$GITHUB_SHA" -PciBuildRun="$GITHUB_RUN_ID"
+
+      - name: Keep diagnostic tests and lint evidence on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-test-lint-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            app/build/test-results/testDebugUnitTest/**/*.xml
+            app/build/reports/tests/testDebugUnitTest/**
+            app/build/reports/lint-results-*.html
+            app/build/reports/lint-results-*.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build diagnostic DEBUG and RELEASE artifacts
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --max-workers=2 \
+            :app:assembleDebug :app:assembleRelease \
+            -PciBuildCommit="$GITHUB_SHA" -PciBuildRun="$GITHUB_RUN_ID"
+
+      - name: Verify diagnostic release provider ABI
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          releases=(app/build/outputs/apk/release/*.apk)
+          test "${#releases[@]}" -eq 1
+          RELEASE_APK="${releases[0]}"
+          python3 scripts/verify_official_provider_abi.py "$RELEASE_APK"
+
+      - name: Validate and name temporary debug APK
+        id: diagnostic_apk
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/debug/*-debug.apk)
+          test "${#candidates[@]}" -eq 1
+          destination="$RUNNER_TEMP/hle-diagnostic"
+          mkdir -p "$destination"
+          filename="HyperLyrics-Enhanced-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}-temporary-key.apk"
+          apk="$destination/$filename"
+          cp -- "${candidates[0]}" "$apk"
+          cmp -- "${candidates[0]}" "$apk"
+          test -s "$apk"
+          unzip -tqq "$apk"
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$apk"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "name=$filename" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$apk" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload diagnostic APK directly without ZIP wrapping
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.diagnostic_apk.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Wait for direct diagnostic APK indexing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_NAME: ${{ steps.diagnostic_apk.outputs.name }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            if gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+              | jq -e --arg name "$APK_NAME" \
+                  'any(.artifacts[]?; .name == $name and .expired == false)' >/dev/null; then
+              echo "Hosted diagnostic APK indexed (attempt $attempt)."
+              exit 0
+            fi
+            echo "Waiting for diagnostic APK indexing (attempt $attempt/12)..."
+            sleep 5
+          done
+          echo "::error::Uploaded diagnostic APK not indexed: $APK_NAME"
+          exit 1
+
+      - name: Download hosted diagnostic APK for integrity check
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.diagnostic_apk.outputs.name }}
+          path: ${{ runner.temp }}/hle-diagnostic-roundtrip
+
+      - name: Compare hosted diagnostic APK with exact built artifact
+        env:
+          APK_NAME: ${{ steps.diagnostic_apk.outputs.name }}
+          EXPECTED_SHA256: ${{ steps.diagnostic_apk.outputs.sha256 }}
+          ORIGINAL_APK: ${{ steps.diagnostic_apk.outputs.path }}
+        run: |
+          set -euo pipefail
+          downloaded="$RUNNER_TEMP/hle-diagnostic-roundtrip/$APK_NAME"
+          test -s "$downloaded"
+          cmp -- "$ORIGINAL_APK" "$downloaded"
+          test "$(sha256sum "$downloaded" | awk '{print $1}')" = "$EXPECTED_SHA256"
+          unzip -tqq "$downloaded"
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$downloaded"
+
+      - name: Summarize diagnostic-only result
+        env:
+          ARTIFACT_NAME: ${{ steps.diagnostic_apk.outputs.name }}
+          SHA256: ${{ steps.diagnostic_apk.outputs.sha256 }}
+        run: |
+          echo "### A–K Android source/build diagnostic" >> "$GITHUB_STEP_SUMMARY"
+          echo "Revision: \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "APK: \`$ARTIFACT_NAME\`, SHA-256: \`$SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Temporary debug signature: not updatable over an existing personal-signed installation." >> "$GITHUB_STEP_SUMMARY"
+          echo "No release/tag/push was performed. Native Apple Music/NPatch frame verification is still required." >> "$GITHUB_STEP_SUMMARY"

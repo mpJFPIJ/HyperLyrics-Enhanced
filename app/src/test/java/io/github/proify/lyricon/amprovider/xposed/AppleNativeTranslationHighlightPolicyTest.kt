@@ -510,8 +510,13 @@ class AppleNativeTranslationHighlightPolicyTest {
         assertNull(AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4, 5), null))
         assertEquals(0, AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4), null))
         assertNull(AppleTranslationFocusPolicy.select(onlyMeaning, emptySet(), null))
-        // Valid timing still arbitrates despite an ambiguous host active set.
-        assertEquals(0, AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4, 5), 1_500L))
+        // The clock proves that row 4's translation is timed, but cannot
+        // rule out the second native source row whose meaning is absent.
+        assertNull(AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4, 5), 1_500L))
+        // Independently verified source-row ownership resolves that ambiguity.
+        assertEquals(0, AppleTranslationFocusPolicy.select(
+            onlyMeaning, setOf(4, 5), 1_500L, verifiedNativeActiveRow = 4,
+        ))
     }
 
     @Test fun seekImmediatelyMovesMeaningEvenBeforeHostActiveSetRefreshes() {

@@ -9,6 +9,29 @@ package io.github.proify.lyricon.amprovider.xposed
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
+/** Observed immutable Apple Music 6.5.3 Flexbox/mask layout identifiers.
+ * Keep obfuscated member names version-local; native draw diagnostics must
+ * never guess at renamed host fields or mutate the host's cached masks. */
+internal object AppleNativeMaskReflectionProfile {
+    const val FLEX_LINE_CLASS = "Cc.c"
+    const val MASK_CLASS = "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout\$a"
+    const val LINE_KEY = "o"
+    const val LINE_ADVANCE = "g"
+    const val LINE_SPAN = "h"
+    const val MASK_OWNER = "k"
+    const val MASK_START = "a"
+    const val MASK_END = "b"
+    const val MASK_BOTTOM = "c"
+    const val MASK_EXTENT = "d"
+    const val MASK_DIRTY = "j"
+    const val MASK_RECT = "e"
+    const val MASK_PAINT = "f"
+    const val MASK_COLORS = "g"
+    const val MASK_STOPS = "h"
+    const val TOP_MASK_CACHE = "O"
+    const val BOTTOM_MASK_CACHE = "P"
+}
+
 /** Apple Music 安装包版本，用于选择对应的混淆 Hook 档案。 */
 internal data class AppleMusicVersion(
     val versionName: String?,

@@ -39,7 +39,7 @@ class WaveBitmapLivenessTest {
     fun `actual wave artwork ingress uses safe getter with existing fallbacks`() {
         val relative = "src/main/java/com/juren233/hyperlyricsenhanced/root/island/IslandMusicWaveColorHooker.kt"
         val source = listOf(File(relative), File("app/$relative")).first { it.isFile }.readText()
-        assertTrue(source.contains("lastBitmap != null && isWaveBitmapNotRecycled("))
+        assertTrue(Regex("lastBitmap != null &&\\s*isWaveBitmapNotRecycled\\(").containsMatchIn(source))
         assertTrue(source.contains("artwork == null || !isWaveBitmapNotRecycled("))
         assertTrue(source.contains("if (artwork == null || !isWaveBitmapNotRecycled("))
         assertTrue(source.contains("return deferredRetryFailure(allowDeferredRetry)"))

@@ -19,7 +19,9 @@ class NotificationMediaProgressDrawLivenessEvidenceTest {
             .substringBefore("fun refreshCardTheme()")
         assertTrue(hook.contains("runCatching { NotificationMediaBackgroundController.applySeekBarColor(owner) }"))
         assertTrue(hook.contains("return chain.proceed()"))
-        assertTrue(hook.indexOf("runCatching {") < hook.indexOf("return chain.proceed()"))
+        // An early retired-hook bypass is valid; the guarded setter must
+        // precede the normal native callback at the end of intercept().
+        assertTrue(hook.indexOf("runCatching {") < hook.lastIndexOf("return chain.proceed()"))
         assertTrue(hook.contains("progressColorFailures.add(owner)"))
         assertTrue(hook.contains("ProgressColorRetryPolicy.canAttempt("))
     }

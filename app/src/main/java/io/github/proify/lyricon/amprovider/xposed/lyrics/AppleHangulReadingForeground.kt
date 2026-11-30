@@ -720,11 +720,12 @@ internal class AppleHangulReadingForeground(
                 List(limit + 1) { AppleNativeMaskFlexLine(0, 0, 0) }
             } else {
                 source.map { native ->
-                    if (native == null || native.javaClass.name != "Cc.c") null else
+                    if (native == null || native.javaClass.name !=
+                        AppleNativeMaskReflectionProfile.FLEX_LINE_CLASS) null else
                         runCatching {
-                            val key = AppleReflection.field(native, "o") as? Int
-                            val advance = AppleReflection.field(native, "g") as? Int
-                            val span = AppleReflection.field(native, "h") as? Int
+                            val key = AppleReflection.field(native, AppleNativeMaskReflectionProfile.LINE_KEY) as? Int
+                            val advance = AppleReflection.field(native, AppleNativeMaskReflectionProfile.LINE_ADVANCE) as? Int
+                            val span = AppleReflection.field(native, AppleNativeMaskReflectionProfile.LINE_SPAN) as? Int
                             if (key != null && advance != null && span != null)
                                 AppleNativeMaskFlexLine(key, advance, span)
                             else null
@@ -743,17 +744,17 @@ internal class AppleHangulReadingForeground(
                 runCatching {
                     val mask = sparse.valueAt(index)
                     if (mask == null || mask.javaClass.name !=
-                        "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout\$a"
+                        AppleNativeMaskReflectionProfile.MASK_CLASS
                     ) return@runCatching null
                     // The same cached key can be encountered after a host
                     // recycle. Never compare another Flexbox's immutable
                     // constructor coordinates to THIS host's live rows.
-                    if (AppleReflection.field(mask, "k") !== flex)
+                    if (AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_OWNER) !== flex)
                         return@runCatching null
-                    val a = AppleReflection.field(mask, "a") as? Int
-                    val b = AppleReflection.field(mask, "b") as? Int
-                    val c = AppleReflection.field(mask, "c") as? Int
-                    val d = AppleReflection.field(mask, "d") as? Int
+                    val a = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_START) as? Int
+                    val b = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_END) as? Int
+                    val c = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_BOTTOM) as? Int
+                    val d = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_EXTENT) as? Int
                     if (a != null && b != null && c != null && d != null) {
                         AppleNativeCachedMask(sparse.keyAt(index), a, b, c, d)
                     } else null
@@ -764,8 +765,8 @@ internal class AppleHangulReadingForeground(
         }
         return AppleNativeMaskImmutableGeometryPolicy.compare(
             lines = lines,
-            topMasks = cached("O"),
-            bottomMasks = cached("P"),
+            topMasks = cached(AppleNativeMaskReflectionProfile.TOP_MASK_CACHE),
+            bottomMasks = cached(AppleNativeMaskReflectionProfile.BOTTOM_MASK_CACHE),
         ).details()
     }
 
@@ -786,16 +787,16 @@ internal class AppleHangulReadingForeground(
                 runCatching {
                     val mask = sparse.valueAt(index)
                     if (mask == null || mask.javaClass.name !=
-                        "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout\$a"
+                        AppleNativeMaskReflectionProfile.MASK_CLASS
                     ) return@runCatching null
                     // A mask's immutable `k` owner must be this exact host;
                     // another view's padding/size cannot be used to judge it.
-                    if (AppleReflection.field(mask, "k") !== flex)
+                    if (AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_OWNER) !== flex)
                         return@runCatching null
-                    val a = AppleReflection.field(mask, "a") as? Int
-                    val b = AppleReflection.field(mask, "b") as? Int
-                    val dirty = AppleReflection.field(mask, "j") as? Boolean
-                    val rect = AppleReflection.field(mask, "e") as? Rect
+                    val a = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_START) as? Int
+                    val b = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_END) as? Int
+                    val dirty = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_DIRTY) as? Boolean
+                    val rect = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_RECT) as? Rect
                     if (a != null && b != null && dirty != null && rect != null) {
                         AppleNativeDrawMask(
                             a = a, b = b, dirty = dirty,
@@ -810,8 +811,8 @@ internal class AppleHangulReadingForeground(
                 ?.filterNotNull()
         }
         return AppleNativeMaskDrawRectPolicy.compare(
-            topMasks = cached("O"),
-            bottomMasks = cached("P"),
+            topMasks = cached(AppleNativeMaskReflectionProfile.TOP_MASK_CACHE),
+            bottomMasks = cached(AppleNativeMaskReflectionProfile.BOTTOM_MASK_CACHE),
             width = flex.width,
             height = flex.height,
             paddingTop = flex.paddingTop,
@@ -842,15 +843,15 @@ internal class AppleHangulReadingForeground(
                 runCatching {
                     val mask = sparse.valueAt(index)
                     if (mask == null || mask.javaClass.name !=
-                        "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout\$a"
+                        AppleNativeMaskReflectionProfile.MASK_CLASS
                     ) return@runCatching null
-                    if (AppleReflection.field(mask, "k") !== flex)
+                    if (AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_OWNER) !== flex)
                         return@runCatching null
-                    val dirty = AppleReflection.field(mask, "j") as? Boolean
-                    val rect = AppleReflection.field(mask, "e") as? Rect
-                    val paint = AppleReflection.field(mask, "f") as? Paint
-                    val colors = AppleReflection.field(mask, "g") as? IntArray
-                    val rawStops = AppleReflection.field(mask, "h")
+                    val dirty = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_DIRTY) as? Boolean
+                    val rect = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_RECT) as? Rect
+                    val paint = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_PAINT) as? Paint
+                    val colors = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_COLORS) as? IntArray
+                    val rawStops = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_STOPS)
                     if (dirty == null || rect == null || paint == null || colors == null ||
                         colors.size > maxStops ||
                         (rawStops != null && rawStops !is FloatArray)
@@ -873,8 +874,8 @@ internal class AppleHangulReadingForeground(
                 ?.filterNotNull()
         }
         return AppleNativeMaskLayerCompositionPolicy.compare(
-            topMasks = cached("O"),
-            bottomMasks = cached("P"),
+            topMasks = cached(AppleNativeMaskReflectionProfile.TOP_MASK_CACHE),
+            bottomMasks = cached(AppleNativeMaskReflectionProfile.BOTTOM_MASK_CACHE),
             notGone = flex.visibility != View.GONE,
             width = flex.width,
             height = flex.height,
@@ -997,7 +998,7 @@ internal class AppleHangulReadingForeground(
                 // empty. The original E-4 raw-list intersection could report
                 // an edge for a mask that was not even eligible for drawing.
                 val topCache = runCatching {
-                    AppleReflection.field(flex, "O") as? android.util.SparseArray<*>
+                    AppleReflection.field(flex, AppleNativeMaskReflectionProfile.TOP_MASK_CACHE) as? android.util.SparseArray<*>
                 }.getOrNull()
                 val drawLayerEligible = AppleNativeMaskLayerDrawGatePolicy.eligible(
                     notGone = flex.visibility != View.GONE,
@@ -1017,14 +1018,14 @@ internal class AppleHangulReadingForeground(
                 val rawMaskCandidates = (masks as? Collection<*>)?.asSequence()
                     ?.take(AppleNativeMaskGeometryCoverage.MAX_SAMPLED)?.mapNotNull { mask ->
                         if (mask?.javaClass?.name !=
-                            "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout\$a"
+                            AppleNativeMaskReflectionProfile.MASK_CLASS
                         ) return@mapNotNull null
                         runCatching {
-                            if (AppleReflection.field(mask, "k") !== flex)
+                            if (AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_OWNER) !== flex)
                                 return@runCatching null
-                            val dirty = AppleReflection.field(mask, "j") as? Boolean
+                            val dirty = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_DIRTY) as? Boolean
                                 ?: return@runCatching null
-                            val rect = AppleReflection.field(mask, "e") as? Rect
+                            val rect = AppleReflection.field(mask, AppleNativeMaskReflectionProfile.MASK_RECT) as? Rect
                                 ?: return@runCatching null
                             AppleNativeMaskEdgeCandidate(
                                 AppleNativeGradientRect(
@@ -1194,17 +1195,20 @@ internal class AppleHangulReadingForeground(
                         List(AppleNativeMaskGeometryCoverage.MAX_SAMPLED + 1) { 0 }
                     } else {
                         current.map { row ->
-                            if (row == null || row.javaClass.name != "Cc.c") null else
-                                runCatching { AppleReflection.field(row, "o") as? Int }
+                            if (row == null || row.javaClass.name !=
+                                AppleNativeMaskReflectionProfile.FLEX_LINE_CLASS) null else
+                                runCatching {
+                                    AppleReflection.field(row, AppleNativeMaskReflectionProfile.LINE_KEY) as? Int
+                                }
                                     .getOrNull()
                         }.takeIf { keys -> keys.all { it != null } }?.filterNotNull()
                     }
                 }
                 val top = runCatching {
-                    AppleReflection.field(flex, "O") as? android.util.SparseArray<*>
+                    AppleReflection.field(flex, AppleNativeMaskReflectionProfile.TOP_MASK_CACHE) as? android.util.SparseArray<*>
                 }.getOrNull()
                 val bottom = runCatching {
-                    AppleReflection.field(flex, "P") as? android.util.SparseArray<*>
+                    AppleReflection.field(flex, AppleNativeMaskReflectionProfile.BOTTOM_MASK_CACHE) as? android.util.SparseArray<*>
                 }.getOrNull()
                 AppleNativeMaskCacheKeyPolicy.compare(
                     currentRows = rowKeys,

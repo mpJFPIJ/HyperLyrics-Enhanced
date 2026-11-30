@@ -215,7 +215,7 @@ class AppleTimedPronunciationHighlightPolicyTest {
         assertEquals(1_800L, units.single().endMs)
     }
 
-    @Test fun verifiedWholeMorphemeCrossingNativeCellsRetainsItsOneSoundGroup() {
+    @Test fun verifiedWholeMorphemeCrossingNativeCellsUsesIndependentlyAnchoredClocks() {
         val units = AppleTimedPronunciationHighlightPolicy.units(
             sourceText = "溺れ",
             pronunciation = "오보레",
@@ -225,11 +225,15 @@ class AppleTimedPronunciationHighlightPolicyTest {
             ),
             phoneticSpans = listOf(ApplePronunciationSourceToken(0, 2, "오보레", "溺れ")),
         )
-        assertEquals(1, units.size)
-        assertEquals("오보레", "오보레".substring(units.single().start, units.single().end))
-        assertEquals(1_000L, units.single().beginMs)
-        assertEquals(1_800L, units.single().endMs)
-        assertEquals(-1, units.single().sourceWordIndex)
+        // Source-authenticated 溺れ and literal れ independently anchor the
+        // residual 오보 to 溺; sharing a dictionary token does not erase
+        // Apple's two distinct native word clocks.
+        assertEquals(listOf("오보", "레"), units.map {
+            "오보레".substring(it.start, it.end)
+        })
+        assertEquals(listOf(1_000L, 1_400L), units.map { it.beginMs })
+        assertEquals(listOf(1_400L, 1_800L), units.map { it.endMs })
+        assertEquals(listOf(0, 1), units.map { it.sourceWordIndex })
     }
 
     @Test fun `verified kanji kana native words keep their individual clocks through a real rest`() {

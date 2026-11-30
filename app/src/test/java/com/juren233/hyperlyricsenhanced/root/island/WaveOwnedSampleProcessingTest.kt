@@ -82,10 +82,13 @@ class WaveOwnedSampleProcessingTest {
         val relative = "src/main/java/com/juren233/hyperlyricsenhanced/root/island/IslandMusicWaveColorHooker.kt"
         val source = listOf(File(relative), File("app/$relative")).first { it.isFile }.readText()
         val worker = source.substringAfter("colorExecutor.execute {")
-            .substringBefore("}.onFailure { e ->")
+            .substringBefore("}.getOrElse { e ->")
         assertTrue(worker.contains("processOwnedWaveSample("))
         assertTrue(worker.contains("postWaveResultOrRecord("))
-        assertTrue(worker.indexOf("processOwnedWaveSample(") < worker.indexOf("postWaveResultOrRecord("))
+        // The stale-request early exit has its own post BEFORE extraction.
+        // Only the successfully extracted palette's post must follow it.
+        val extraction = worker.indexOf("processOwnedWaveSample(")
+        assertTrue(extraction < worker.indexOf("postWaveResultOrRecord(", extraction))
         assertTrue(worker.contains("runCatching { if (!sample.isRecycled) sample.recycle() }"))
     }
 }

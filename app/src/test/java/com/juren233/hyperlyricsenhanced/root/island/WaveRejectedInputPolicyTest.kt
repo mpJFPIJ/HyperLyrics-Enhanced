@@ -64,6 +64,6 @@ class WaveRejectedInputPolicyTest {
         assertTrue(queue.contains("shouldRetryRejectedWaveInput("))
         assertTrue(queue.contains("inputToken = null"))
         assertTrue(queue.contains("pendingToken = null"))
-        assertTrue(queue.contains("}.onFailure { e ->"))
+        assertTrue(queue.contains("}.getOrElse { e ->"))
     }
 }

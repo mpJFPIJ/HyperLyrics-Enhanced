@@ -313,13 +313,18 @@ class AppleInterleavedReadingPolicyTest {
             "愛して", "아이시테", twoRows,
             listOf(ApplePronunciationSourceToken(2, 3, "테", "て")),
         ))
-        assertNull(AppleInterleavedReadingPolicy.plan(
+        // Each unknown Han is independently confined to one measured row;
+        // the verified の token separates their sounds without guessing a
+        // per-word clock. This is now a valid multi-gap recovery.
+        val separatedHanRows = requireNotNull(AppleInterleavedReadingPolicy.plan(
             "愛の恋", "아이노코이", listOf(
                 AppleVisualSourceCell("愛", 0, 40),
                 AppleVisualSourceCell("の", 52, 92),
                 AppleVisualSourceCell("恋", 104, 144),
             ), listOf(ApplePronunciationSourceToken(1, 2, "노", "の")),
         ))
+        assertEquals(listOf(0, 1, 2), separatedHanRows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "노", "코이"), separatedHanRows.map { it.text })
         assertEquals(false, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
             "あい", "나이", listOf(ApplePronunciationSourceToken(1, 2, "이", "い")),
         ))

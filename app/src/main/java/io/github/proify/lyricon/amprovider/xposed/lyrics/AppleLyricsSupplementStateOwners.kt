@@ -8,6 +8,7 @@ package io.github.proify.lyricon.amprovider.xposed
 import io.github.proify.lyricon.amprovider.xposed.internal.ThreadLocalStack
 import io.github.proify.lyricon.amprovider.xposed.internal.WeakIdentityMap
 import java.lang.reflect.Executable
+import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -29,12 +30,15 @@ internal class AppleLyricsMethodInstallDedup {
  * Owns the pronunciation language, per-lyric-object context, one-shot render plan and
  * render-scope state.
  *
- * Container kinds are preserved verbatim: concurrent song map, weak identity map,
- * identity-keyed synchronized map (with its 256-entry reset) and a nested thread-local
- * stack. No operation blocks or joins; every callback stays outside the monitors.
+ * Container kinds are preserved: bounded concurrent song map, weak identity map,
+ * identity-keyed synchronized map (with its 256-entry eviction) and a nested
+ * thread-local stack. No operation waits for asynchronous work or joins; every
+ * callback stays outside the monitors.
  */
 internal class AppleLyricsPronunciationState {
     private val languagesBySongId = ConcurrentHashMap<String, List<String>>()
+    private val languageWriteLock = Any()
+    private val recentLanguageSongIds = ArrayDeque<String>()
     private val contextByLyricObject = WeakIdentityMap<Any, ApplePronunciationContext>()
     private val pendingRenderPlans = Collections.synchronizedMap(
         IdentityHashMap<Any, ApplePronunciationRenderPlan>()
@@ -48,7 +52,18 @@ internal class AppleLyricsPronunciationState {
     private var lineWideRevision: Long = -1L
 
     fun rememberLanguages(songId: String, languages: List<String>) {
-        languagesBySongId[songId] = languages
+        synchronized(languageWriteLock) {
+            // A prior song may still be referenced by a late native row bind.
+            // Keep recent songs without retaining every ID for the host process lifetime.
+            recentLanguageSongIds.remove(songId)
+            // Evict before publishing a new ID so lock-free readers never
+            // observe more than MAX_LANGUAGE_SONGS stored mappings.
+            while (recentLanguageSongIds.size >= MAX_LANGUAGE_SONGS) {
+                languagesBySongId.remove(recentLanguageSongIds.removeFirst())
+            }
+            recentLanguageSongIds.addLast(songId)
+            languagesBySongId[songId] = languages
+        }
     }
 
     fun languages(songId: String): List<String>? = languagesBySongId[songId]
@@ -257,6 +272,9 @@ internal class AppleLyricsPronunciationState {
     }
 
     internal companion object {
+        /** Retain a bounded recent history for late row binds and song revisits. */
+        const val MAX_LANGUAGE_SONGS = 256
+
         /** Kept equal to the pre-migration inline cap in registerApplePronunciationRenderPlan. */
         const val MAX_RENDER_PLANS = 256
     }

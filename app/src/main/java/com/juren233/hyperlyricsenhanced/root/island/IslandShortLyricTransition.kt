@@ -6,6 +6,8 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Picture
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.core.view.OneShotPreDrawListener
@@ -16,11 +18,11 @@ import com.juren233.hyperlyricsenhanced.lyric.view.line.SpaceGatePromotionRender
 import com.juren233.hyperlyricsenhanced.lyric.view.line.SpaceGatePromotionGeometry
 import com.juren233.hyperlyricsenhanced.lyric.view.line.SpaceGatePromotionSnapshot
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
-import java.util.WeakHashMap
 
 /** One visible glyph trajectory through two fixed camera viewports, including role changes. */
 internal object IslandShortLyricTransition {
-    private val running = WeakHashMap<SpaceGateRichLyricLineView, Transition>()
+    private val running = WeakTransitionRegistry<SpaceGateRichLyricLineView, Transition>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     enum class UpdateResult(val contentChanged: Boolean) {
         NOT_HANDLED(false), CONTENT_APPLIED(true), GEOMETRY_ONLY(false),
@@ -28,7 +30,7 @@ internal object IslandShortLyricTransition {
 
     fun isApplying(view: View): Boolean = pair(view)?.second?.let { running[it]?.applying } == true
 
-    fun isRunning(view: View): Boolean = pair(view)?.second?.let { running.containsKey(it) } == true
+    fun isRunning(view: View): Boolean = pair(view)?.second?.let { running.contains(it) } == true
 
     fun cancel(view: View) {
         pair(view)?.second?.let { running[it]?.finish() }
@@ -113,10 +115,10 @@ internal object IslandShortLyricTransition {
             rightHandoff, outgoing, preserveLeftMetadata,
         )
         running[right] = transition
-        left.cancelLayoutRoleTransition = transition::finish
-        right.cancelLayoutRoleTransition = transition::finish
-        if (!preserveLeftMetadata) left.layoutRoleDrawing = { transition.draw(it, left) }
-        right.layoutRoleDrawing = { transition.draw(it, right) }
+        left.cancelLayoutRoleTransition = transition.cancelCallback
+        right.cancelLayoutRoleTransition = transition.cancelCallback
+        if (!preserveLeftMetadata) left.layoutRoleDrawing = transition.leftDrawCallback
+        right.layoutRoleDrawing = transition.rightDrawCallback
         transition.bind(apply)
         return UpdateResult.CONTENT_APPLIED
     }
@@ -145,6 +147,9 @@ internal object IslandShortLyricTransition {
         val outgoingSource: SpaceGatePromotionSnapshot?,
         val preserveLeftMetadata: Boolean,
     ) {
+        val cancelCallback: () -> Unit = ::finish
+        val leftDrawCallback: (Canvas) -> Unit = { canvas -> draw(canvas, left) }
+        val rightDrawCallback: (Canvas) -> Unit = { canvas -> draw(canvas, right) }
         var applying = false
         var renderer: SpaceGatePromotionRenderer? = SpaceGatePromotionRenderer(
             source, source, 0, 0, right.layoutRoleMain(incoming), sourceAlpha,
@@ -176,7 +181,7 @@ internal object IslandShortLyricTransition {
                 right.pauseLayoutRoleContent(true)
                 // The incoming view's actual layout supplies both endpoints, including row tops.
                 preDraw = OneShotPreDrawListener.add(right) { begin() }
-                right.postDelayed(watchdog, duration + 250L)
+                mainHandler.postDelayed(watchdog, duration + 250L)
                 invalidate()
             } catch (error: Exception) {
                 finish()
@@ -342,31 +347,56 @@ internal object IslandShortLyricTransition {
         fun finish() {
             if (closed) return
             closed = true
-            animator?.removeAllListeners()
-            animator?.removeAllUpdateListeners()
-            animator?.cancel()
+            val closingAnimator = animator
             animator = null
-            preDraw?.removeListener()
+            val closingPreDraw = preDraw
             preDraw = null
-            geometryPreDraw?.let { listener ->
-                geometryObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
-            }
+            val closingGeometryListener = geometryPreDraw
+            val closingGeometryObserver = geometryObserver
             geometryPreDraw = null
             geometryObserver = null
-            right.removeCallbacks(watchdog)
-            if (BuildConfig.DEBUG && renderer != null) HookLogger.d("SwitchTrace",
-                "role morph end completed=${fraction >= 1f} full=$targetFull rightHandoff=$rightHandoff " +
-                    "leftLive=$preserveLeftMetadata " +
-                    "same=${renderer?.geometry?.target == right.layoutRoleSnapshot()?.geometry} $timing")
-            left.layoutRoleDrawing = null
-            right.layoutRoleDrawing = null
-            left.cancelLayoutRoleTransition = null
-            right.cancelLayoutRoleTransition = null
-            running.remove(right)
-            if (!preserveLeftMetadata) left.pauseLayoutRoleContent(false)
-            right.pauseLayoutRoleContent(false)
-            IslandShortLyricLayout.onMorphFinished(right)
-            invalidate()
+            IslandTransitionCleanup.run(
+                actions = listOf(
+                    { running.removeIfSame(right, this) },
+                    { closingAnimator?.removeAllListeners() },
+                    { closingAnimator?.removeAllUpdateListeners() },
+                    { closingAnimator?.cancel() },
+                    { closingPreDraw?.removeListener() },
+                    {
+                        if (closingGeometryListener != null && closingGeometryObserver?.isAlive == true) {
+                            closingGeometryObserver.removeOnPreDrawListener(closingGeometryListener)
+                        }
+                    },
+                    { mainHandler.removeCallbacks(watchdog) },
+                    {
+                        if (BuildConfig.DEBUG && renderer != null) HookLogger.d("SwitchTrace",
+                            "role morph end completed=${fraction >= 1f} full=$targetFull rightHandoff=$rightHandoff " +
+                                "leftLive=$preserveLeftMetadata " +
+                                "same=${renderer?.geometry?.target == right.layoutRoleSnapshot()?.geometry} $timing")
+                    },
+                    { if (left.layoutRoleDrawing === leftDrawCallback) left.layoutRoleDrawing = null },
+                    { if (right.layoutRoleDrawing === rightDrawCallback) right.layoutRoleDrawing = null },
+                    { if (left.cancelLayoutRoleTransition === cancelCallback) left.cancelLayoutRoleTransition = null },
+                    { if (right.cancelLayoutRoleTransition === cancelCallback) right.cancelLayoutRoleTransition = null },
+                    {
+                        if (!preserveLeftMetadata &&
+                            (left.cancelLayoutRoleTransition == null || left.cancelLayoutRoleTransition === cancelCallback)
+                        ) left.pauseLayoutRoleContent(false)
+                    },
+                    {
+                        if (right.cancelLayoutRoleTransition == null || right.cancelLayoutRoleTransition === cancelCallback) {
+                            right.pauseLayoutRoleContent(false)
+                        }
+                    },
+                    {
+                        if (right.cancelLayoutRoleTransition == null || right.cancelLayoutRoleTransition === cancelCallback) {
+                            IslandShortLyricLayout.onMorphFinished(right)
+                        }
+                    },
+                    { invalidate() }
+                ),
+                onFailure = { error -> HookLogger.e("IslandShortLyricTransition", "Unable to finish lyric morph", error) }
+            )
         }
     }
 

@@ -204,7 +204,8 @@ internal class AITranslationCache(
         clearGate.beginClear()
         generation.incrementAndGet()
         memory.clear()
-        scope.launch(Dispatchers.IO) {
+        val finalizer = AiCacheClearFinalizer(clearGate)
+        val job = scope.launch(Dispatchers.IO) {
             var cleared = false
             try {
                 dbMutex.withLock {
@@ -223,13 +224,17 @@ internal class AITranslationCache(
                     }
                 }
             } finally {
-                clearGate.finishClear(cleared)
+                finalizer.finish(cleared)
             }
             if (cleared) {
                 runCatching { withContext(Dispatchers.Main) { callback() } }
                     .onFailure { HookLogger.e(TAG, "翻译缓存清理完成回调失败", it) }
             }
         }
+        // A canceled parent may cause launch() to return an already-canceled
+        // Job without entering its body at all, hence no coroutine finally.
+        // Never leave the cache permanently suspended in clearing state.
+        job.invokeOnCompletion { finalizer.finish(success = false) }
     }
 
     private class DatabaseHelper(context: Context) :

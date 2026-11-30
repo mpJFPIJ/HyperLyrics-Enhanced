@@ -3,6 +3,7 @@ package io.github.proify.lyricon.amprovider.xposed
 import android.os.Build
 import android.os.SystemClock
 import android.annotation.SuppressLint
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.text.Layout
@@ -14,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import android.util.TypedValue
+import com.juren233.hyperlyricsenhanced.BuildConfig
 
 /** Immutable song/revision-scoped request. The Japanese native timestamps are never edited. */
 internal data class AppleLineWidePronunciationPayload(
@@ -128,6 +130,42 @@ internal object AppleLineWideFallbackGatePolicy {
     }
 }
 
+/** A native TextView can acquire extra inner Layout lines without changing
+ * its width or the containing Flex row. That is diagnostic evidence for D,
+ * separate from the key used to invalidate actual interleaved UI geometry. */
+internal data class AppleLineWideFallbackProbeSignature(
+    val sourceMeasure: AppleNativeSourceMeasureKey,
+    /** Layout request state can settle without ANY rectangle dimension changing. */
+    val geometryPending: Boolean,
+    val sourceCellHeights: List<Int>,
+    val nativeWordLayoutLines: List<Int>,
+    val nativeWordWidths: List<Int> = emptyList(),
+    /** First/middle/last line boundaries for at most 64 native words. */
+    val nativeWordLineEnds: List<List<Int>> = emptyList(),
+    val lineEndSamplingTruncated: Boolean = false,
+)
+
+/** The same full-reading view can survive a provisional bind and receive its
+ * first settled native Flex measurements on a later compatible rebind. That
+ * rebind must not hide the *actual* fallback geometry from bounded D traces.
+ * Only a changed source-only/inner-Layout shape warrants a new attempt. */
+internal object AppleLineWideFallbackProbePolicy {
+    /** A 4,000-line host TextView must not allocate 4,000 boxed offsets
+     * every time a RecyclerView holder is bound. Keep the sample bounded. */
+    fun sampledLineIndices(lineCount: Int): List<Int> = when {
+        lineCount <= 0 -> emptyList()
+        lineCount <= 3 -> (0 until lineCount).toList()
+        else -> listOf(0, (lineCount - 1) / 2, lineCount - 1)
+    }
+
+    fun shouldSampleCommittedFallback(
+        lastReported: AppleLineWideFallbackProbeSignature?,
+        current: AppleLineWideFallbackProbeSignature,
+        flexInterleaved: Boolean,
+        inlineSoftWrapVisible: Boolean,
+    ): Boolean = !flexInterleaved && !inlineSoftWrapVisible && lastReported != current
+}
+
 internal object AppleLineWidePronunciationRowPolicy {
     /** Japanese font-source discovery must inspect whole Unicode code points.
      * A supplementary Han glyph is not two ignorable surrogate characters. */
@@ -234,7 +272,8 @@ internal object AppleLineWidePronunciationRowPolicy {
         currentSourcePriority: Int,
     ): Boolean = visible && payload != null && payload.songId == currentSongId &&
         payload.revision == currentRevision && payload.sourcePriority == currentSourcePriority &&
-        readableText(payload.pronunciation) != null
+        readableText(payload.pronunciation) != null &&
+        !ApplePronunciationPolicy.hasOrphanHangulJamo(payload.pronunciation)
 
     /** Native Apple pronunciation is scaled proportionally to its own source. */
     fun readingTextPx(sourcePx: Float): Float = sourcePx * 0.90f
@@ -253,6 +292,33 @@ internal object AppleLineWidePronunciationRowPolicy {
         val (top, bottom) = terminalSourceBounds
         return bottom > top && followingNativeBounds.all { (nextTop, nextBottom) ->
             nextBottom > nextTop && nextTop >= bottom
+        }
+    }
+
+    /** The Japanese source prefix need not contain every native Flex child.
+     * A later translation/host child could overlap an EARLIER wrapped source
+     * row even when the terminal Japanese source cell is single-line. When
+     * a wrapped word SHARES its row, the last peer may extend lower than the
+     * wrapped TextView. Protect the entire measured Flex row's bottom, not
+     * just the wrapped member's bottom, before inserting a ReadingView. */
+    fun wrappedSourceCellsHaveNoFollowingNativePeers(
+        sourceBounds: List<Pair<Int, Int>>,
+        nativeLineCounts: List<Int>,
+        followingNativeBounds: List<Pair<Int, Int>>,
+    ): Boolean {
+        if (sourceBounds.isEmpty() || sourceBounds.size != nativeLineCounts.size ||
+            nativeLineCounts.any { it < 1 }
+        ) return false
+        val visualRows = AppleMeasuredFlexRowPolicy.rows(sourceBounds) ?: return false
+        val rowBottoms = IntArray(visualRows.last() + 1) { Int.MIN_VALUE }
+        for (index in sourceBounds.indices) {
+            val row = visualRows[index]
+            rowBottoms[row] = maxOf(rowBottoms[row], sourceBounds[index].second)
+        }
+        return sourceBounds.indices.all { index ->
+            nativeLineCounts[index] == 1 || followingNativeBounds.all { (top, bottom) ->
+                bottom > top && top >= rowBottoms[visualRows[index]]
+            }
         }
     }
 
@@ -308,6 +374,16 @@ internal object AppleLineWidePronunciationRowPolicy {
         val fitted = currentPx * (availablePx * 0.975f / measuredTextPx)
         return fitted.takeIf { it >= targetPx * 0.78f && it < currentPx - 0.5f }
     }
+
+    /** A holder-only layout can settle without calling a child's onLayout.
+     * Keep a previously discovered small-overflow fit eligible for the next
+     * existing playback pulse, never spin a pending-layout post loop. */
+    fun canRetryDeferredReadingFit(
+        candidatePending: Boolean,
+        attached: Boolean,
+        ownerCurrent: Boolean,
+        layoutPending: Boolean,
+    ): Boolean = candidatePending && attached && ownerCurrent && !layoutPending
 }
 
 /** Pre-wake only the visible upcoming lyric, keeping unrelated rows at low rate. */
@@ -374,6 +450,7 @@ internal object AppleReadingPulsePolicy {
         positionMs: Long?,
         variants: List<List<AppleTimedReadingUnit>>,
         timelineAdvancing: Boolean = true,
+        occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
     ): Long {
         if (!onScreen) return 400L
         val position = positionMs ?: return 400L
@@ -383,7 +460,22 @@ internal object AppleReadingPulsePolicy {
             AppleTimedPronunciationHighlightPolicy.hasSpeakingUnit(position, units)
         }
         val upcoming = if (active) null else nextUpcomingBeginMs(position, variants)
-        return nextDelayMs(onScreen, position, upcoming, active, timelineAdvancing)
+        val ordinary = nextDelayMs(onScreen, position, upcoming, active, timelineAdvancing)
+        if (!timelineAdvancing || active) return ordinary
+        // Only the native line lifetime, not a guessed syllable clock, keeps
+        // completed words lit after the last provable Kana. Wake near its
+        // actual ending so the retained highlight also retires promptly.
+        var nearestEnd = Long.MAX_VALUE
+        for (index in variants.indices) {
+            val window = occurrenceWindows.getOrNull(index) ?: continue
+            if (variants[index].isEmpty() || position < window.beginMs ||
+                position >= window.endMs
+            ) continue
+            nearestEnd = minOf(nearestEnd, window.endMs - position)
+        }
+        return if (nearestEnd in 1L..450L) {
+            minOf(ordinary, maxOf(16L, minOf(60L, nearestEnd)))
+        } else ordinary
     }
 
     /** A successful seek can precede the Exo getter's updated raw sample.
@@ -424,8 +516,184 @@ internal class AppleReadingPulseQueueGate {
  * same stale source as the earlier inline reading fragments. */
 internal object AppleReadingTerminalPaintPolicy {
     fun mayPaint(
-        holderCurrent: Boolean, softWrapPresent: Boolean, softWrapSourceCurrent: Boolean,
-    ): Boolean = holderCurrent && (!softWrapPresent || softWrapSourceCurrent)
+        holderCurrent: Boolean, nativeSourceCurrent: Boolean,
+        softWrapPresent: Boolean, softWrapSourceCurrent: Boolean,
+    ): Boolean = holderCurrent && nativeSourceCurrent &&
+        (!softWrapPresent || softWrapSourceCurrent)
+}
+
+/** Host word TextViews can change their characters without changing identity,
+ * their holder generation, or their measured bounds. The terminal reading
+ * must follow the same live-source ownership discipline as inline soft wraps.
+ * Compare CharSequence characters, not its spans, equals() or object identity. */
+internal object AppleReadingSourceWordPaintPolicy {
+    fun matchesBoundWords(
+        boundWordTexts: List<String>,
+        wordCount: Int,
+        currentTextAt: (Int) -> CharSequence?,
+    ): Boolean {
+        if (boundWordTexts.isEmpty() || boundWordTexts.size != wordCount) return false
+        for (word in boundWordTexts.indices) {
+            val expected = boundWordTexts[word]
+            val actual = currentTextAt(word) ?: return false
+            if (expected.length != actual.length) return false
+            for (character in expected.indices) {
+                if (expected[character] != actual[character]) return false
+            }
+        }
+        return true
+    }
+}
+
+/** Characters alone cannot prove ownership when Apple's native source cell
+ * or a nested word view is replaced with an equal-text View in this holder.
+ * Check actual sibling *identity/order*, immediate row pairing and every
+ * bound word's live ancestry. No hierarchy snapshots are allocated on draw. */
+internal object AppleReadingSourceStructurePaintPolicy {
+    /** Enumerate actual current host word Views in source-cell order, with
+     * no temporary list on a hot pre-draw. A retained *old* word plus an
+     * inserted active replacement must not satisfy the old owner snapshot. */
+    fun <T : Any> matchesNativeWordOrder(
+        sourceCells: List<T>, boundWords: List<T>,
+        childCountOf: (T) -> Int, childAt: (T, Int) -> T?,
+        isNativeWord: (T) -> Boolean,
+    ): Boolean {
+        if (sourceCells.isEmpty() || boundWords.isEmpty()) return false
+        var next = 0
+        for (cell in sourceCells) {
+            next = scanWordTree(
+                cell, depth = 0, expected = boundWords, next = next,
+                childCountOf = childCountOf, childAt = childAt,
+                isNativeWord = isNativeWord,
+            )
+            if (next < 0) return false
+        }
+        return next == boundWords.size
+    }
+
+    private fun <T : Any> scanWordTree(
+        node: T, depth: Int, expected: List<T>, next: Int,
+        childCountOf: (T) -> Int, childAt: (T, Int) -> T?,
+        isNativeWord: (T) -> Boolean,
+    ): Int {
+        // Mirror nativeWordTexts()'s eight-level host traversal bound.
+        if (depth > 8) return next
+        if (isNativeWord(node)) {
+            return if (next < expected.size && node === expected[next]) next + 1 else -1
+        }
+        var cursor = next
+        val count = childCountOf(node)
+        if (count < 0) return -1
+        for (index in 0 until count) {
+            val child = childAt(node, index) ?: return -1
+            cursor = scanWordTree(child, depth + 1, expected, cursor,
+                childCountOf, childAt, isNativeWord)
+            if (cursor < 0) return -1
+        }
+        return cursor
+    }
+
+    fun <T : Any> matches(
+        holder: T?, boundAnchor: T?, anchor: T?, reading: T,
+        precedingSourceCell: T?,
+        boundSourceCells: List<T>, boundSourceWords: List<T>,
+        boundWordSourceCells: List<T>, anchorChildCount: Int,
+        childAt: (Int) -> T?, isInjectedReading: (T) -> Boolean,
+        parentOf: (T) -> T?,
+    ): Boolean {
+        if (holder == null || boundAnchor == null || anchor !== boundAnchor ||
+            parentOf(boundAnchor) !== holder ||
+            parentOf(reading) !== anchor || precedingSourceCell == null ||
+            boundSourceCells.isEmpty() || boundSourceWords.isEmpty() ||
+            boundSourceWords.size != boundWordSourceCells.size || anchorChildCount <= 0 ||
+            boundSourceCells.none { it === precedingSourceCell }
+        ) return false
+
+        var nativeIndex = 0
+        var readingIndex = -1
+        var precedingIndex = -1
+        for (index in 0 until anchorChildCount) {
+            val child = childAt(index) ?: return false
+            if (child === reading) readingIndex = index
+            if (child === precedingSourceCell) precedingIndex = index
+            if (isInjectedReading(child)) continue
+            if (nativeIndex < boundSourceCells.size &&
+                child !== boundSourceCells[nativeIndex]
+            ) return false
+            nativeIndex++
+        }
+        if (nativeIndex < boundSourceCells.size || precedingIndex < 0 ||
+            readingIndex != precedingIndex + 1
+        ) return false
+
+        // Source words were flattened in native-cell order at bind time.
+        // Advance once through their owner cells instead of performing a
+        // cells × words identity scan on every 16-ms redraw.
+        var ownerCellIndex = 0
+        for (wordIndex in boundSourceWords.indices) {
+            val word = boundSourceWords[wordIndex]
+            val sourceCell = boundWordSourceCells[wordIndex]
+            while (ownerCellIndex < boundSourceCells.size &&
+                boundSourceCells[ownerCellIndex] !== sourceCell
+            ) ownerCellIndex++
+            if (ownerCellIndex == boundSourceCells.size) return false
+            var parent: T? = word
+            var depth = 0
+            while (parent != null && parent !== sourceCell && depth < 12) {
+                parent = parentOf(parent)
+                depth++
+            }
+            if (parent !== sourceCell) return false
+        }
+        return true
+    }
+}
+
+/** One live gate shared by the native ReadingView and its holder foreground.
+ * The same bound snapshots must govern both paint paths; a test can exercise
+ * this exact gate with changing TextView-like CharSequences without a UI. */
+internal class AppleReadingTerminalPaintGate(
+    private val holderCurrent: () -> Boolean,
+    private val sourceStructureCurrent: () -> Boolean,
+    private val boundWordTexts: () -> List<String>,
+    private val currentWordCount: () -> Int,
+    private val currentWordText: (Int) -> CharSequence?,
+    // null: no internal soft wrap; false: obsolete source; true: current.
+    private val softWrapState: () -> Boolean?,
+) {
+    /** Core holder/source identity shared by terminal and internal-soft-wrap
+     * owners. Do not call the soft-wrap source's own geometry check here:
+     * that check invokes the inline owner's callback and would recurse. */
+    fun sourceOwnerCurrent(): Boolean {
+        if (!runCatching { holderCurrent() }.getOrDefault(false)) return false
+        if (!runCatching { sourceStructureCurrent() }.getOrDefault(false)) return false
+        return runCatching {
+            AppleReadingSourceWordPaintPolicy.matchesBoundWords(
+                boundWordTexts(), currentWordCount(), currentWordText,
+            )
+        }.getOrDefault(false)
+    }
+
+    fun isCurrent(): Boolean {
+        if (!sourceOwnerCurrent()) return false
+        val wrap = runCatching { softWrapState() }.getOrElse { false }
+        return AppleReadingTerminalPaintPolicy.mayPaint(
+            holderCurrent = true, nativeSourceCurrent = true,
+            softWrapPresent = wrap != null, softWrapSourceCurrent = wrap == true,
+        )
+    }
+}
+
+/** In native-only fallback mode there is no foreground Drawable watcher.
+ * Track its previously recorded TextView only while those pixels are visible. */
+internal object AppleReadingNativeFallbackWatchPolicy {
+    fun shouldTrack(nativeAlpha: Float, foregroundAttached: Boolean): Boolean =
+        nativeAlpha.isFinite() && nativeAlpha > 0.01f && !foregroundAttached
+
+    fun mustReRecordOnTakeover(
+        previousAlpha: Float, currentAlpha: Float, foregroundAttached: Boolean,
+    ): Boolean = previousAlpha.isFinite() && previousAlpha <= 0.01f &&
+        shouldTrack(currentAlpha, foregroundAttached)
 }
 
 /** An accepted native Exo seek may jump past the slow off-interval poll.
@@ -586,6 +854,29 @@ internal class AppleNativeWordOpacityBuffer {
     ) values[index] else maxOrDefault()
 }
 
+/** Native word timing indexes and flattened TextView indexes are distinct
+ * until their actual word contents agree one by one. Joined line text alone
+ * cannot prove the correspondence (愛/の/花/見 vs 愛の/花見). */
+internal object AppleNativeWordOpacityOwnershipPolicy {
+    fun hasExactWordOrder(
+        nativeWords: List<AppleTimedSourceWord>,
+        visibleWords: List<String>,
+        displayTransformed: Boolean,
+    ): Boolean = !displayTransformed && nativeWords.isNotEmpty() &&
+        nativeWords.size == visibleWords.size &&
+        nativeWords.any { appleLyricSourceKey(it.text).isNotEmpty() } &&
+        nativeWords.indices.all { index ->
+            val expected = appleLyricSourceKey(nativeWords[index].text)
+            if (expected.isEmpty()) {
+                // Native punctuation still occupies a timing slot. Matching
+                // that slot verbatim preserves each real word's alpha index.
+                nativeWords[index].text.isNotBlank() &&
+                    nativeWords[index].text == visibleWords[index] &&
+                    appleLyricSourceKey(visibleWords[index]).isEmpty()
+            } else expected == appleLyricSourceKey(visibleWords[index])
+        }
+}
+
 /**
  * Attached to Apple's measured karaoke_line_flexbox, not to any timed native word.
  * The flexbox wraps this full-width child below the intact native Japanese line.
@@ -612,12 +903,21 @@ internal class AppleLineWidePronunciationRow {
         var playbackPositionMs: (() -> Long?)? = null
         var timelineAdvancing: () -> Boolean = { true }
         var sourceWords: List<TextView> = emptyList()
+        var boundSourceWordTexts: List<String> = emptyList()
+        var boundSourceAnchor: ViewGroup? = null
+        var boundSourceCells: List<View> = emptyList()
+        var boundWordSourceCells: List<View> = emptyList()
+        var boundSourceWordIds: IntArray = intArrayOf()
+        var nativeWordOpacityAligned = false
         var boundPayload: AppleLineWidePronunciationPayload? = null
         var sourceCellAbove: View? = null
         var readingStart = 0
         var readingEnd = 0
         var measuredSourceWidth = 0
         var sourceMeasureKey: AppleNativeSourceMeasureKey? = null
+        /** Bounded D diagnostic owner, separate from geometry used to decide
+         * whether the host must remove previously inserted reading rows. */
+        var lastReportedFallbackGeometry: AppleLineWideFallbackProbeSignature? = null
         var targetReadingTextPx = 0f
         var inlineWrapOverlay: AppleNativeSoftWrapReadingOverlay? = null
         var inlineVisualRows: List<AppleInterleavedReadingRow>? = null
@@ -629,17 +929,70 @@ internal class AppleLineWidePronunciationRow {
         private val pulseQueue = AppleReadingPulseQueueGate()
         private var paintRoot: ViewGroup? = null
         private var outerForeground: AppleHangulReadingForeground? = null
+        private val foregroundTransform = AppleOverlayTranslationOffset()
+        private var nativeFallbackWatcher: AppleOverlayMotionFrameWatcher? = null
+        private val parentOfSourceNode: (View) -> View? = { it.parent as? View }
+        private val readingNodeCheck: (View) -> Boolean = { it is ReadingView }
+        private val sourceAnchorChildAt: (Int) -> View? = {
+            (parent as? ViewGroup)?.getChildAt(it)
+        }
+        private val sourceNodeChildCount: (View) -> Int = {
+            (it as? ViewGroup)?.childCount ?: 0
+        }
+        private val sourceNodeChildAt: (View, Int) -> View? = { node, index ->
+            (node as? ViewGroup)?.getChildAt(index)
+        }
+        private val sourceNativeWordCheck: (View) -> Boolean = { node ->
+            node is TextView && boundSourceWordIds.any { id -> id == node.id }
+        }
+        private val terminalPaintGate = AppleReadingTerminalPaintGate(
+            holderCurrent = { bindingCurrent() },
+            sourceStructureCurrent = { sourceStructureCurrent() },
+            boundWordTexts = { boundSourceWordTexts },
+            currentWordCount = { sourceWords.size },
+            currentWordText = { index -> sourceWords[index].text },
+            softWrapState = { inlineWrapOverlay?.sourceGeometryCurrentForPaint() },
+        )
         private val updatePaintLayer = Runnable { syncPaintLayer() }
+        private var pendingFitCheck = false
+        private val fitReadingAfterLayout = Runnable {
+            // TextView.setTextSize() inside onLayout may have its layout
+            // request swallowed by View.layout() at the traversal boundary.
+            // Recompute the candidate against the *current* attached Layout
+            // after that traversal, with no extra host-requestLayout call.
+            if (!isAttachedToWindow || paintRoot?.isAttachedToWindow != true ||
+                isLayoutRequested || paintRoot?.isLayoutRequested != false ||
+                !bindingCurrent()
+            ) return@Runnable
+            pendingFitCheck = false
+            val native = layout ?: return@Runnable
+            if (native.lineCount <= 1 || width <= 0) return@Runnable
+            val available = (width - compoundPaddingLeft - compoundPaddingRight).toFloat()
+            val fitted = AppleLineWidePronunciationRowPolicy.fitReadingTextPx(
+                targetPx = targetReadingTextPx,
+                currentPx = textSize,
+                availablePx = available,
+                measuredTextPx = paint.measureText(plainReading),
+            ) ?: return@Runnable
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, fitted)
+            // The old measured rectangle and attached foreground are now
+            // stale. Switch to the native fallback until Android has really
+            // remeasured the new text size.
+            syncPaintLayer()
+            removeCallbacks(updatePaintLayer)
+            post(updatePaintLayer)
+        }
         private var timedStyles: List<Pair<Int, AppleReadingKaraokeStyle>> = emptyList()
         private var plainReading = ""
         private var timedVariants: List<List<AppleTimedReadingUnit>> = emptyList()
+        private var cadenceVariants: List<List<AppleTimedReadingUnit>> = emptyList()
+        private var occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList()
         private val nativeWordOpacity = AppleNativeWordOpacityBuffer()
         private val sweepMeasureTracker = AppleReadingSweepMeasureTracker()
         private var timedVariantLookups: List<Map<Int, AppleReadingGlyphCoveragePolicy.GlyphOwner>> =
             emptyList()
         private var timedVariantGeometry: List<Map<Int, AppleMeasuredReadingGlyph>> = emptyList()
         private val visibleBounds = Rect()
-        private var lastGeometryDiagnostic: String? = null
         private var seekRecoveryUntilElapsedMs = 0L
         private val highlightPulse = object : Runnable {
             override fun run() {
@@ -650,6 +1003,17 @@ internal class AppleLineWidePronunciationRow {
                     return
                 }
                 syncPaintLayer()
+                if (AppleLineWidePronunciationRowPolicy.canRetryDeferredReadingFit(
+                        candidatePending = pendingFitCheck,
+                        attached = isAttachedToWindow && paintRoot?.isAttachedToWindow == true,
+                        ownerCurrent = true,
+                        layoutPending = isLayoutRequested ||
+                            paintRoot?.isLayoutRequested != false,
+                    )
+                ) {
+                    removeCallbacks(fitReadingAfterLayout)
+                    post(fitReadingAfterLayout)
+                }
                 val onScreen = (isShown && getGlobalVisibleRect(visibleBounds)) ||
                     inlineWrapOverlay?.isSourceVisibleOnScreen() == true
                 val position = AppleReadingPulsePolicy.playbackSample(
@@ -664,8 +1028,11 @@ internal class AppleLineWidePronunciationRow {
                 val ordinaryDelay = AppleReadingPulsePolicy.nextDelayForReading(
                     onScreen = onScreen,
                     positionMs = position,
-                    variants = timedVariants,
+                    // This pulse also repaints earlier native soft-wrap rows
+                    // owned by the inline overlay, not just the last row.
+                    variants = cadenceVariants,
                     timelineAdvancing = timelineAdvancing(),
+                    occurrenceWindows = occurrenceWindows,
                 )
                 schedulePulse(AppleReadingPulsePolicy.seekRecoveryDelayMs(
                     ordinaryDelayMs = ordinaryDelay,
@@ -718,14 +1085,20 @@ internal class AppleLineWidePronunciationRow {
             seekRecoveryUntilElapsedMs = maxOf(seekRecoveryUntilElapsedMs, untilElapsedMs)
         }
 
-        fun setTimedText(value: String, variants: List<List<AppleTimedReadingUnit>>) {
+        fun setTimedText(
+            value: String,
+            variants: List<List<AppleTimedReadingUnit>>,
+            lineWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
+            pulseVariants: List<List<AppleTimedReadingUnit>>? = null,
+        ) {
             seekRecoveryUntilElapsedMs = 0L
             plainReading = value
-            lastGeometryDiagnostic = null
+            occurrenceWindows = lineWindows
             val styled = SpannableString(value)
             timedVariants = variants.map { units ->
                 units.filter { it.start >= 0 && it.end <= value.length && it.start < it.end }
             }
+            cadenceVariants = pulseVariants ?: timedVariants
             timedVariantLookups = timedVariants.map { units ->
                 AppleReadingGlyphCoveragePolicy.glyphOwners(value, units)
             }
@@ -745,11 +1118,15 @@ internal class AppleLineWidePronunciationRow {
             val next = root as? ViewGroup
             if (paintRoot !== next) {
                 rebindRequests.cancel()
+                removeCallbacks(fitReadingAfterLayout)
+                stopNativeFallbackWatcher()
                 detachOuterForeground()
                 paintRoot = next
-                lastGeometryDiagnostic = null
             }
             removeCallbacks(updatePaintLayer)
+            removeCallbacks(fitReadingAfterLayout)
+            pendingFitCheck = next != null
+            if (next != null) post(fitReadingAfterLayout)
             post(updatePaintLayer)
         }
 
@@ -757,12 +1134,77 @@ internal class AppleLineWidePronunciationRow {
             isCurrentBinding()
         }.getOrDefault(false)
 
+        private fun sourceStructureCurrent(): Boolean {
+            val flex = parent as? ViewGroup ?: return false
+            if (!AppleReadingSourceStructurePaintPolicy.matches(
+                holder = paintRoot, boundAnchor = boundSourceAnchor,
+                anchor = flex, reading = this,
+                precedingSourceCell = sourceCellAbove,
+                boundSourceCells = boundSourceCells,
+                boundSourceWords = sourceWords,
+                boundWordSourceCells = boundWordSourceCells,
+                anchorChildCount = flex.childCount,
+                childAt = sourceAnchorChildAt,
+                isInjectedReading = readingNodeCheck,
+                parentOf = parentOfSourceNode,
+            )) return false
+            return AppleReadingSourceStructurePaintPolicy.matchesNativeWordOrder(
+                sourceCells = boundSourceCells, boundWords = sourceWords,
+                childCountOf = sourceNodeChildCount,
+                childAt = sourceNodeChildAt,
+                isNativeWord = sourceNativeWordCheck,
+            )
+        }
+
+        private fun terminalPaintCurrent(): Boolean = terminalPaintGate.isCurrent()
+
+        fun nativeSourcePaintCurrent(): Boolean = terminalPaintGate.sourceOwnerCurrent()
+
+        override fun onDraw(canvas: Canvas) {
+            // An outdated native terminal ReadingView must not resurrect the
+            // previous lyric if its outer foreground has already failed the
+            // source-wrap ownership check during holder reflow/reuse.
+            if (!terminalPaintCurrent()) return
+            super.onDraw(canvas)
+            // A cached native TextView RenderNode may survive a source-node
+            // swap even though its next onDraw would fail the owner check.
+            // Reuse the existing one-shot owner transition watcher, without
+            // tracking motion already handled by native View properties.
+            if (AppleReadingNativeFallbackWatchPolicy.shouldTrack(
+                    nativeAlpha = alpha, foregroundAttached = outerForeground != null,
+                )
+            ) {
+                val root = paintRoot ?: return
+                fallbackOwnerWatcher(root).afterPaint(0f, 0f)
+            }
+        }
+
+        private fun fallbackOwnerWatcher(root: ViewGroup): AppleOverlayMotionFrameWatcher =
+            nativeFallbackWatcher ?: AppleOverlayMotionFrameWatcher(
+                root, this, paintOwnerCurrent = terminalPaintGate::isCurrent,
+                trackMotion = false,
+            ) { invalidate() }.also { nativeFallbackWatcher = it }
+
+        private fun stopNativeFallbackWatcher() {
+            nativeFallbackWatcher?.stop()
+            nativeFallbackWatcher = null
+        }
+
         private fun detachOuterForeground() {
             outerForeground?.let { foreground ->
+                foreground.stopMotionTracking()
                 paintRoot?.overlay?.remove(foreground)
             }
             outerForeground = null
+            val previousAlpha = alpha
             if (kotlin.math.abs(alpha - 1f) > 0.01f) alpha = 1f
+            // Restoring a previously alpha-zero native ReadingView can expose
+            // a cached RenderNode *before* its first new onDraw has installed
+            // the fallback watcher. Force one content re-record at takeover.
+            if (AppleReadingNativeFallbackWatchPolicy.mustReRecordOnTakeover(
+                    previousAlpha, alpha, foregroundAttached = false,
+                )
+            ) invalidate()
         }
 
         private fun syncPaintLayer() {
@@ -802,21 +1244,32 @@ internal class AppleLineWidePronunciationRow {
                 }
                 return
             }
+            // An old nonzero rectangle survives TextView.setTextSize() even
+            // though AOSP nullLayouts() has discarded its measured text.
+            // Keep native glyphs visible until the holder and reading settle.
+            val layoutReady = !isLayoutRequested && !root.isLayoutRequested && layout != null
             val measured = isAttachedToWindow && isShown && root.isAttachedToWindow &&
-                layout != null && width > 0 && height > 0 &&
+                layoutReady && width > 0 && height > 0 &&
                 root.width > 0 && root.height > 0
-            if (!measured && outerForeground != null) detachOuterForeground()
+            val transformSupported = measured && foregroundTransform.capture(this, root)
+            // Unlike the native child, a Drawable on the holder overlay
+            // cannot inherit nested Flexbox scaling/rotation. Let the real
+            // ReadingView own paint whenever its path is non-additive.
+            if (!transformSupported && outerForeground != null) detachOuterForeground()
             var newForeground = false
-            if (measured && outerForeground == null) {
-                val foreground = AppleHangulReadingForeground(root, this)
-                foreground.bindOwner {
-                    val wrap = inlineWrapOverlay
-                    AppleReadingTerminalPaintPolicy.mayPaint(
-                        holderCurrent = bindingCurrent(),
-                        softWrapPresent = wrap != null,
-                        softWrapSourceCurrent = wrap?.sourceGeometryCurrentForPaint() == true,
-                    )
-                }
+            if (transformSupported && outerForeground == null) {
+                val foreground = AppleHangulReadingForeground(
+                    root, this, sourceWords,
+                    onTransformUnsupported = {
+                        if (paintRoot === root && isAttachedToWindow && bindingCurrent()) {
+                            // Reuse the already owned paint-layer update;
+                            // do not mutate the overlay tree inside pre-draw.
+                            removeCallbacks(updatePaintLayer)
+                            post(updatePaintLayer)
+                        }
+                    },
+                )
+                foreground.bindOwner(terminalPaintGate::isCurrent)
                 foreground.syncBounds()
                 if (runCatching { root.overlay.add(foreground) }.isSuccess) {
                     outerForeground = foreground
@@ -831,9 +1284,22 @@ internal class AppleLineWidePronunciationRow {
                 readingWidth = width,
                 readingHeight = height,
                 overlayAttached = outerForeground != null,
+                layoutReady = layoutReady,
+                nativeFallbackAllowed = terminalPaintCurrent(),
+                transformSupported = transformSupported,
             )
             val targetAlpha = if (owners.nativeVisible) 1f else 0f
+            val previousAlpha = alpha
             if (kotlin.math.abs(alpha - targetAlpha) > 0.01f) alpha = targetAlpha
+            if (AppleReadingNativeFallbackWatchPolicy.mustReRecordOnTakeover(
+                    previousAlpha, alpha, foregroundAttached = outerForeground != null,
+                )
+            ) invalidate()
+            if (!AppleReadingNativeFallbackWatchPolicy.shouldTrack(
+                    nativeAlpha = targetAlpha, foregroundAttached = outerForeground != null,
+                )
+            ) stopNativeFallbackWatcher()
+            else fallbackOwnerWatcher(root).watchOwnerWithoutPaint()
             // Only timing-style changes and an initial attach require paint.
             // Invalidating the same overlay on every idle poll causes jank.
             if (newForeground) {
@@ -858,15 +1324,15 @@ internal class AppleLineWidePronunciationRow {
                         ) rect.top else null
                     }
                     val lines = layout?.lineCount ?: 0
-                    // Layout line boxes include the actual fallback-font
-                    // metrics and TextView font padding; base Paint metrics
-                    // can under-report Hangul glyph extents.
-                    val readingLayoutTop = if (positioned && lines > 0)
-                        readingRect.top + totalPaddingTop +
-                            layout!!.getLineTop(0) else null
-                    val readingLayoutBottom = if (positioned && lines > 0)
-                        readingRect.top + totalPaddingTop +
-                            layout!!.getLineBottom(lines - 1) else null
+                    val actualInk = layout?.takeIf { it.lineCount > 0 }?.let { native ->
+                        runCatching { AppleOverlayTextInkBounds.diagnosticBounds(
+                            native, paint.fontMetricsInt,
+                        ) }.getOrNull()
+                    }
+                    val firstInkTop = if (positioned && actualInk != null)
+                        readingRect.top + totalPaddingTop + actualInk.first else null
+                    val lastInkBottom = if (positioned && actualInk != null)
+                        readingRect.top + totalPaddingTop + actualInk.second else null
                     val sourceTopSpan = if (sourceTops.isNotEmpty())
                         sourceTops.max() - sourceTops.min() else -1
                     val sourceLineCounts = sourceWords.map { it.layout?.lineCount ?: 0 }
@@ -875,8 +1341,8 @@ internal class AppleLineWidePronunciationRow {
                     "hostW=${root.width} hostH=${root.height} " +
                         "flexW=${(parent as? View)?.width ?: -1} " +
                         "readingW=$width readingH=$height readingTop=${if (positioned) readingRect.top else -1} " +
-                        "readingLines=$lines readingLayoutTop=${readingLayoutTop ?: -1} " +
-                        "readingLayoutBottom=${readingLayoutBottom ?: -1} " +
+                        "readingLines=$lines firstInkTop=${firstInkTop ?: -1} " +
+                        "lastInkBottom=${lastInkBottom ?: -1} " +
                         "sourceWords=${sourceWords.size} sourceTopSpan=$sourceTopSpan " +
                         "wrappedSourceViews=$wrappedSourceViews maxSourceLines=$maxSourceLineCount"
                 }
@@ -894,9 +1360,13 @@ internal class AppleLineWidePronunciationRow {
                                 root.offsetDescendantRectToMyCoords(word, rect)
                             }.isFailure
                         ) return@mapNotNull null
-                        val top = rect.top + word.totalPaddingTop + native.getLineTop(0)
-                        val bottom = rect.top + word.totalPaddingTop +
-                            native.getLineBottom(native.lineCount - 1)
+                        val nativeInk = runCatching {
+                            AppleOverlayTextInkBounds.diagnosticBounds(
+                                native, word.paint.fontMetricsInt,
+                            )
+                        }.getOrNull() ?: return@mapNotNull null
+                        val top = rect.top + word.totalPaddingTop + nativeInk.first
+                        val bottom = rect.top + word.totalPaddingTop + nativeInk.second
                         intArrayOf(
                             (rect.top - top).coerceAtLeast(0),
                             (bottom - rect.bottom).coerceAtLeast(0),
@@ -904,13 +1374,13 @@ internal class AppleLineWidePronunciationRow {
                             (bottom - root.height).coerceAtLeast(0),
                         )
                     }
-                    "extent=line_box hostH=${root.height} nativeSourceWordCount=${ink.size} " +
-                        "nativeLineBoxOverTop=${ink.maxOfOrNull { it[0] } ?: -1} " +
-                        "nativeLineBoxOverBottom=${ink.maxOfOrNull { it[1] } ?: -1} " +
-                        "nativeHolderLineBoxOverTop=${ink.maxOfOrNull { it[2] } ?: -1} " +
-                        "nativeHolderLineBoxOverBottom=${ink.maxOfOrNull { it[3] } ?: -1} " +
-                        "nativeTopLineBoxClippedCount=${ink.count { it[0] > 0 }} " +
-                        "nativeBottomLineBoxClippedCount=${ink.count { it[1] > 0 }} " +
+                    "hostH=${root.height} nativeSourceWordCount=${ink.size} " +
+                        "nativeInkOverTop=${ink.maxOfOrNull { it[0] } ?: -1} " +
+                        "nativeInkOverBottom=${ink.maxOfOrNull { it[1] } ?: -1} " +
+                        "nativeHolderOverTop=${ink.maxOfOrNull { it[2] } ?: -1} " +
+                        "nativeHolderOverBottom=${ink.maxOfOrNull { it[3] } ?: -1} " +
+                        "nativeTopClippedCount=${ink.count { it[0] > 0 }} " +
+                        "nativeBottomClippedCount=${ink.count { it[1] > 0 }} " +
                         "nativeShaderCells=${sourceWords.count { it.paint.shader != null }}"
                 }
                 outerForeground?.invalidateSelf()
@@ -919,21 +1389,25 @@ internal class AppleLineWidePronunciationRow {
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            lastGeometryDiagnostic = null
             inheritSeekRecovery(seekRecoveryProvider())
             cancelPulse()
             schedulePulse()
+            // A detached ReadingView may be reattached without onLayout()
+            // when its bounds are unchanged. Recover any canceled fit.
+            pendingFitCheck = true
+            removeCallbacks(fitReadingAfterLayout)
+            post(fitReadingAfterLayout)
             removeCallbacks(updatePaintLayer)
             post(updatePaintLayer)
         }
 
         override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
             super.onLayout(changed, left, top, right, bottom)
-            if (changed) {
+            if (changed || outerForeground == null) {
                 removeCallbacks(updatePaintLayer)
                 post(updatePaintLayer)
-                post { recordGeometryIfChanged() }
             }
+            removeCallbacks(fitReadingAfterLayout)
             if ((layout?.lineCount ?: 0) > 1 && width > 0) {
                 val available = (width - compoundPaddingLeft - compoundPaddingRight).toFloat()
                 val measured = paint.measureText(plainReading)
@@ -943,8 +1417,14 @@ internal class AppleLineWidePronunciationRow {
                     availablePx = available,
                     measuredTextPx = measured,
                 )
-                if (fitted != null) setTextSize(TypedValue.COMPLEX_UNIT_PX, fitted)
-            }
+                pendingFitCheck = fitted != null
+                if (fitted != null) {
+                    // Resize only after View.layout() has returned so
+                    // TextView's own requestLayout cannot be swallowed.
+                    // Revalidate every input in fitReadingAfterLayout.
+                    post(fitReadingAfterLayout)
+                }
+            } else pendingFitCheck = false
             // Never measure against a stale Layout during setText(); the host
             // has now chosen the actual font size, line breaks and advances.
             val currentLayout = layout
@@ -959,101 +1439,17 @@ internal class AppleLineWidePronunciationRow {
                 timedVariantGeometry = timedVariants.map { units ->
                     AppleReadingSweepLayout.measure(plainReading, currentLayout, units)
                 }
-                post { recordGeometryIfChanged() }
             }
             syncTimedHighlight()
-        }
-
-        /** Capture measured line boxes after Android has completed the new
-         * layout. This is a layout-event diagnostic, not a frame poll; it
-         * detects late font fallback, size and native-source changes without
-         * recording lyric text or identifiers. */
-        private fun recordGeometryIfChanged() {
-            val root = paintRoot ?: return
-            val currentLayout = layout ?: return
-            if (!isAttachedToWindow || !root.isAttachedToWindow ||
-                isLayoutRequested || currentLayout.lineCount <= 0
-            ) return
-
-            val readingRect = Rect(0, 0, width, height)
-            if (runCatching {
-                    root.offsetDescendantRectToMyCoords(this, readingRect)
-                }.isFailure
-            ) return
-            val readingTop = readingRect.top + totalPaddingTop +
-                currentLayout.getLineTop(0)
-            val readingBottom = readingRect.top + totalPaddingTop +
-                currentLayout.getLineBottom(currentLayout.lineCount - 1)
-            val readingHolderOverTop = (-readingTop).coerceAtLeast(0)
-            val readingHolderOverBottom = (readingBottom - root.height).coerceAtLeast(0)
-            var sourceOverTop = 0
-            var sourceOverBottom = 0
-            var sourceHolderOverTop = 0
-            var sourceHolderOverBottom = 0
-            var wrappedSourceViews = 0
-            var maxSourceLines = 0
-            var fallbackDisabled = 0
-            var fontPaddingDisabled = 0
-            var sourceShaderCells = 0
-            val sourceLocales = linkedSetOf<String>()
-            for (word in sourceWords) {
-                if (!word.isAttachedToWindow || word.width <= 0 || word.height <= 0)
-                    continue
-                val native = word.layout ?: continue
-                if (native.lineCount <= 0) continue
-                val rect = Rect(0, 0, word.width, word.height)
-                if (runCatching {
-                        root.offsetDescendantRectToMyCoords(word, rect)
-                    }.isFailure
-                ) continue
-                val top = rect.top + word.totalPaddingTop + native.getLineTop(0)
-                val bottom = rect.top + word.totalPaddingTop +
-                    native.getLineBottom(native.lineCount - 1)
-                sourceOverTop = maxOf(sourceOverTop, (rect.top - top).coerceAtLeast(0))
-                sourceOverBottom = maxOf(
-                    sourceOverBottom, (bottom - rect.bottom).coerceAtLeast(0),
-                )
-                sourceHolderOverTop = maxOf(sourceHolderOverTop, (-top).coerceAtLeast(0))
-                sourceHolderOverBottom = maxOf(
-                    sourceHolderOverBottom, (bottom - root.height).coerceAtLeast(0),
-                )
-                if (native.lineCount > 1) wrappedSourceViews++
-                maxSourceLines = maxOf(maxSourceLines, native.lineCount)
-                if (!word.isFallbackLineSpacing) fallbackDisabled++
-                if (!word.includeFontPadding) fontPaddingDisabled++
-                if (word.paint.shader != null) sourceShaderCells++
-                sourceLocales += word.textLocales.toLanguageTags()
-            }
-            val summary = "extent=line_box hostW=${root.width} hostH=${root.height} " +
-                "readingW=$width readingH=$height readingTextPx=$textSize " +
-                "readingLines=${currentLayout.lineCount} readingTop=$readingTop " +
-                "readingBottom=$readingBottom readingHolderOverTop=$readingHolderOverTop " +
-                "readingHolderOverBottom=$readingHolderOverBottom " +
-                "readingLocale=${textLocales.toLanguageTags()} " +
-                "readingFontPad=$includeFontPadding readingFallback=${isFallbackLineSpacing} " +
-                "readingBreak=$breakStrategy readingHyphen=$hyphenationFrequency " +
-                "readingWordStyle=$lineBreakWordStyle readingTextDir=$textDirection " +
-                "sourceWords=${sourceWords.size} wrappedSourceViews=$wrappedSourceViews " +
-                "maxSourceLines=$maxSourceLines sourceOverTop=$sourceOverTop " +
-                "sourceOverBottom=$sourceOverBottom sourceHolderOverTop=$sourceHolderOverTop " +
-                "sourceHolderOverBottom=$sourceHolderOverBottom " +
-                "sourceFallbackDisabled=$fallbackDisabled sourceFontPadDisabled=$fontPaddingDisabled " +
-                "sourceShaderCells=$sourceShaderCells sourceLocaleKinds=${sourceLocales.size}"
-            if (summary == lastGeometryDiagnostic) return
-            lastGeometryDiagnostic = summary
-            root.post {
-                if (paintRoot === root && bindingCurrent()) {
-                    AppleLyricUiRuntimeProbe.record(
-                        "linewide_geometry_update", summary, root,
-                    )
-                }
-            }
         }
 
         override fun onDetachedFromWindow() {
             seekRecoveryUntilElapsedMs = 0L
             cancelPulse()
+            stopNativeFallbackWatcher()
             removeCallbacks(updatePaintLayer)
+            removeCallbacks(fitReadingAfterLayout)
+            pendingFitCheck = false
             detachOuterForeground()
             inlineWrapOverlay?.clear()
             rebindRequests.cancel()
@@ -1100,12 +1496,11 @@ internal class AppleLineWidePronunciationRow {
                 nativeWordOpacity.setKnown(index, opacity)
             }
             val defaultNativeOpacity = nativeWordOpacity.maxOrDefault()
-            // The ordinary ReadingView opacity is calculated only up to its
-            // native Flexbox. Its holder-level foreground bypasses that
-            // Flexbox's alpha, while the internal-soft-wrap painter already
-            // measures the complete source-to-holder path. Observe the real
-            // discrepancy on the matching host before changing paint math.
             val root = paintRoot
+            // Only word-to-Flex opacity belongs in timed CharacterStyles.
+            // The holder foreground applies shared Flex-to-holder alpha to
+            // the entire Layout (including unspanned glyphs) while the native
+            // fallback already inherits that alpha from its Flex parent.
             if (outerForeground != null && root != null && parentAnchor != null) {
                 AppleLyricUiRuntimeProbe.recordLazy("linewide_alpha_path", root) {
                     val nativePaths = sourceWords.map { source ->
@@ -1139,7 +1534,9 @@ internal class AppleLineWidePronunciationRow {
             // The native flexbox measures this view but an outer holder
             // foreground paints its Layout outside the host's alpha mask.
             val activeVariantIndex = positionMs?.let {
-                AppleTimedPronunciationHighlightPolicy.activeVariant(it, timedVariants)
+                AppleTimedPronunciationHighlightPolicy.activeVariant(
+                    it, timedVariants, occurrenceWindows,
+                )
             }
             val activeVariant = activeVariantIndex?.let(timedVariantLookups::get)
             val activeGeometry = activeVariantIndex?.let(timedVariantGeometry::getOrNull)
@@ -1153,22 +1550,21 @@ internal class AppleLineWidePronunciationRow {
                         val nativeProgress = AppleTimedPronunciationHighlightPolicy.progress(
                             now, owner.unit,
                         )
-                        if (owner.unit.isWholeLine) nativeProgress else geometry?.let { glyph ->
-                            AppleReadingSweepGeometry.glyphCoverage(
-                                nativeProgress, glyph.unitStartPx, glyph.glyphWidthPx,
-                                glyph.unitWidthPx,
-                            )
-                        } ?: 0f
+                        if (owner.unit.isWholeLine) nativeProgress else
+                            AppleReadingUnmeasuredSweepPolicy.wordCoverage(nativeProgress, geometry)
                     }
                 } ?: 0f
-                if (style.measured != geometry ||
+                val geometryChanged = style.measured != geometry ||
                     style.coarseLineClock != (nativeWord?.isWholeLine == true)
-                ) {
+                if (geometryChanged) {
                     style.measured = geometry
                     style.coarseLineClock = nativeWord?.isWholeLine == true
                     changed = true
                 }
-                if (kotlin.math.abs(style.progress - next) > 0.01f) {
+                if (AppleReadingUnmeasuredSweepPolicy.shouldUpdateProgress(
+                        style.progress, next, geometryChanged,
+                    )
+                ) {
                     style.progress = next
                     changed = true
                 }
@@ -1177,7 +1573,8 @@ internal class AppleLineWidePronunciationRow {
                 val ownsTimedGlyph = activeVariantIndex != null && glyphOwner != null
                 val nativeOpacity = if (ownsTimedGlyph) {
                     val sourceWordIndex = nativeWord?.sourceWordIndex
-                    if (sourceWordIndex != null) nativeWordOpacity.atOrDefault(sourceWordIndex)
+                    if (sourceWordIndex != null && nativeWordOpacityAligned)
+                        nativeWordOpacity.atOrDefault(sourceWordIndex)
                     else defaultNativeOpacity
                 } else 1f
                 val nativeBrightness = AppleHangulReadingPaintPolicy.timedGlyphBrightness(
@@ -1232,14 +1629,8 @@ internal class AppleLineWidePronunciationRow {
         var adjusted = 0
         var nativeHangulCount = 0
         var nativeFontPaddingAdded = 0
-        var nativeFallbackSpacingAdded = 0
-        var nativeLocaleAdjusted = 0
-        var nativeDirectionAdjusted = 0
         var nativeShaderCells = 0
         var nativeUnmeasuredCells = 0
-        val koreanLocales = android.os.LocaleList.forLanguageTags(
-            AppleSoftWrapReadingLayoutPolicy.READING_LOCALE_TAG,
-        )
         for (view in views) {
             if (!isUnder(view, "pronunciation") || isUnder(view, "translation") ||
                 !view.text.any { it in '가'..'힣' }
@@ -1254,18 +1645,6 @@ internal class AppleLineWidePronunciationRow {
                 view.includeFontPadding = true
                 nativeFontPaddingAdded++
             }
-            if (!view.isFallbackLineSpacing) {
-                view.setFallbackLineSpacing(true)
-                nativeFallbackSpacingAdded++
-            }
-            if (view.textLocales != koreanLocales) {
-                view.textLocales = koreanLocales
-                nativeLocaleAdjusted++
-            }
-            if (view.textDirection != View.TEXT_DIRECTION_FIRST_STRONG_LTR) {
-                view.textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
-                nativeDirectionAdjusted++
-            }
             if (kotlin.math.abs(view.textSize - targetSize) > 0.8f) {
                 view.setTextSize(TypedValue.COMPLEX_UNIT_PX, targetSize)
                 adjusted++
@@ -1274,8 +1653,6 @@ internal class AppleLineWidePronunciationRow {
         if (nativeHangulCount > 0) AppleLyricUiRuntimeProbe.record(
             "native_reading_paint_path",
             "nativeCells=$nativeHangulCount fontPaddingAdded=$nativeFontPaddingAdded " +
-                "fallbackSpacingAdded=$nativeFallbackSpacingAdded " +
-                "localeAdjusted=$nativeLocaleAdjusted directionAdjusted=$nativeDirectionAdjusted " +
                 "shaders=$nativeShaderCells unmeasured=$nativeUnmeasuredCells " +
                 "lineWide=${if ((0 until parent.childCount).any {
                     parent.getChildAt(it) is ReadingView
@@ -1322,9 +1699,17 @@ internal class AppleLineWidePronunciationRow {
         val woken = readingViews.count {
             it.refreshForAcceptedSeek(songId, currentRevision, deadline)
         }
-        AppleLyricUiRuntimeProbe.record(
-            "linewide_seek_wake", "tracked=$count woken=$woken",
-        )
+        if (BuildConfig.DEBUG) {
+            // The seek is delivered without a RecyclerView parameter. Use an
+            // attached, weakly tracked reading solely as the authenticated
+            // rootless IPC sender; never retain that row or pretend an
+            // absent row was woken. With no attached row, local DEBUG logging
+            // still works but cross-process delivery is unavailable.
+            val traceRoot = readingViews.firstOrNull { it.isAttachedToWindow }
+            AppleLyricUiRuntimeProbe.recordLazy("linewide_seek_wake", traceRoot) {
+                "tracked=$count woken=$woken"
+            }
+        }
         return woken
     }
 
@@ -1432,6 +1817,22 @@ internal class AppleLineWidePronunciationRow {
                 return false
             }
         val bound = requireNotNull(payload)
+        // Only the real visible host word vector can authorize per-word alpha
+        // indexing. Merged/resegmented TextViews retain a safe line-level
+        // fallback; a correctly timed Korean word must not copy another
+        // Japanese word's opacity merely because their indexes are equal.
+        val observedWordTexts = sourceWords.map { it.text.toString() }
+        val sourceWordIds = sourceWords.map { it.id }.distinct().toIntArray()
+        val sourceWordOwnerCells = sourceChildren.indices.flatMap { index ->
+            List(childWords[index].size) { sourceChildren[index] }
+        }
+        val nativeWordOpacityAligned =
+            (listOf(bound.timedWords) + bound.repeatTimings).all { native ->
+                AppleNativeWordOpacityOwnershipPolicy.hasExactWordOrder(
+                    native, observedWordTexts,
+                    displayTransformed = bound.nativeDisplay != null,
+                )
+            }
         val seekProvider: () -> Long = {
             seekRecoveryDeadline(bound.songId, bound.revision)
         }
@@ -1493,6 +1894,12 @@ internal class AppleLineWidePronunciationRow {
             }
         if (geometryPending && hasCompatibleExistingRows) {
             existing.forEach { reading ->
+                reading.boundSourceWordTexts = observedWordTexts
+                reading.boundSourceAnchor = anchor
+                reading.boundSourceCells = sourceChildren
+                reading.boundWordSourceCells = sourceWordOwnerCells
+                reading.boundSourceWordIds = sourceWordIds
+                reading.nativeWordOpacityAligned = nativeWordOpacityAligned
                 reading.playbackPositionMs = playbackPositionMs
                 reading.timelineAdvancing = timelineAdvancing
                 reading.isCurrentBinding = isCurrentBinding
@@ -1518,15 +1925,19 @@ internal class AppleLineWidePronunciationRow {
         val nativeDisplay = payload.nativeDisplay
         val rawCells = if (nativeDisplay == null) displayedCells
             else nativeDisplay.rawCellTexts(displayedCells)
+        val sourceNativeLineCounts = childWords.take(insertionIndex).map { words ->
+            words.maxOfOrNull { it.layout?.lineCount ?: 0 } ?: 0
+        }
         val terminalWrappedCell = childWords[insertionIndex - 1].any {
             (it.layout?.lineCount ?: 0) > 1
         }
-        val terminalWrapIsolated = !terminalWrappedCell ||
-            AppleLineWidePronunciationRowPolicy.terminalWrapHasNoFollowingPeer(
-                sourceChildren.last().top to sourceChildren.last().bottom,
+        val wrappedSourceCellsIsolated =
+            AppleLineWidePronunciationRowPolicy.wrappedSourceCellsHaveNoFollowingNativePeers(
+                sourceChildren.map { it.top to it.bottom },
+                sourceNativeLineCounts,
                 nativeChildren.drop(insertionIndex).map { it.top to it.bottom },
             )
-        val rows = if (!geometryPending && rawCells != null && terminalWrapIsolated) {
+        val rows = if (!geometryPending && rawCells != null && wrappedSourceCellsIsolated) {
             AppleInterleavedReadingPolicy.plan(
                 sourceText = payload!!.sourceText,
                 pronunciation = text,
@@ -1535,9 +1946,7 @@ internal class AppleLineWidePronunciationRow {
                         text = rawCells[index],
                         top = child.top,
                         bottom = child.bottom,
-                        nativeLineCount = childWords[index].maxOfOrNull {
-                            it.layout?.lineCount ?: 0
-                        } ?: 0,
+                        nativeLineCount = sourceNativeLineCounts[index],
                     )
                 },
                 spans = payload.phoneticSpans,
@@ -1551,6 +1960,7 @@ internal class AppleLineWidePronunciationRow {
         // replacing Apple's native shader/click target.
         val softWrapRows = if (!geometryPending && rows == null && root is ViewGroup &&
             sourceChildren.size == 1 && sourceWords.size == 1 &&
+            wrappedSourceCellsIsolated &&
             (sourceStyle.layout?.lineCount ?: 0) > 1 &&
             sourceStyle.text.toString() == payload.sourceText
         ) {
@@ -1568,6 +1978,29 @@ internal class AppleLineWidePronunciationRow {
                     verified.indices.all { verified[it].insertAfterSourceCell == it }
             }
         } else null
+        // Compute native TextView.Layout topology only inside the bounded
+        // DEBUG recordLazy lambdas below. A successful Flex interleave can
+        // still contain one internally wrapped source TextView with peers;
+        // the failed-only probe would otherwise never observe that case.
+        fun observedMultiwrapGeometry(): AppleNativeMultiWrapEvidence? =
+            AppleNativeMultiWrapGeometryPolicy.summarize(
+                sourceChildren.mapIndexed { index, child ->
+                    AppleNativeWrapCellShape(
+                        top = child.top,
+                        bottom = child.bottom,
+                        nativeWordLines = childWords[index].map { word ->
+                            val layout = word.layout
+                            val hardBreaks = if (layout == null) 0 else
+                                (0 until (layout.lineCount - 1).coerceAtLeast(0)).count { line ->
+                                    AppleNativeMultiWrapGeometryPolicy.isHardBreakAtLineEnd(
+                                        layout.text, layout.getLineEnd(line),
+                                    )
+                                }
+                            AppleNativeWrapWordLineShape(layout?.lineCount ?: 0, hardBreaks)
+                        },
+                    )
+                },
+            )
         // Sample BEFORE the ReadingView reuse return. A provisional full
         // reading can be created before native geometry settles, then reused
         // after its TextViews receive real internal line breaks.
@@ -1584,25 +2017,8 @@ internal class AppleLineWidePronunciationRow {
                 inlineSoftWrapReady = softWrapRows != null,
             )
         ) AppleLyricUiRuntimeProbe.recordLazy("linewide_multiwrap_geometry", root) {
-            val evidence = AppleNativeMultiWrapGeometryPolicy.summarize(
-                sourceChildren.mapIndexed { index, child ->
-                    AppleNativeWrapCellShape(
-                        top = child.top,
-                        bottom = child.bottom,
-                        nativeWordLines = childWords[index].map { word ->
-                            val layout = word.layout
-                            val hardBreaks = if (layout == null) 0 else
-                                (0 until (layout.lineCount - 1).coerceAtLeast(0)).count { row ->
-                                    val end = layout.getLineEnd(row)
-                                    AppleNativeMultiWrapGeometryPolicy.isHardBreakAtLineEnd(
-                                        layout.text, end,
-                                    )
-                                }
-                            AppleNativeWrapWordLineShape(layout?.lineCount ?: 0, hardBreaks)
-                        },
-                    )
-                },
-            ) ?: return@recordLazy "sourceCells=${sourceChildren.size} geometryPending=0"
+            val evidence = observedMultiwrapGeometry()
+                ?: return@recordLazy "sourceCells=${sourceChildren.size} geometryPending=0"
             "sourceCells=${evidence.sourceCells} sourceWords=${evidence.sourceWords} " +
                 "flexRows=${evidence.flexRows} " +
                 "nativeWrappedCells=${evidence.nativeWrappedCells} " +
@@ -1629,6 +2045,17 @@ internal class AppleLineWidePronunciationRow {
                     )
                 }
         }
+        val occurrenceWindows by lazy {
+            (listOf(payload.timedWords) + payload.repeatTimings)
+                .mapIndexed { index, native ->
+                    val (begin, end) = AppleLineWidePronunciationRowPolicy.lineWindowForVariant(
+                        payload, index,
+                    )
+                    AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+                        payload.sourceText, native, begin, end,
+                    )
+                }
+        }
         val desiredRows = when {
             softWrapRows != null -> listOf(
                 softWrapRows.last().copy(insertAfterSourceCell = insertionIndex - 1),
@@ -1642,10 +2069,38 @@ internal class AppleLineWidePronunciationRow {
             ))
         }
         // Report both settled reuse and fresh insertion, but only AFTER one
-        // succeeds. A rejected host addView must never claim interleaving.
+        // succeeds. A rejected host addView must never claim a rendered row
+        // or a usable timing map.
         fun recordCommittedInterleaving() {
+            if (BuildConfig.DEBUG) AppleLyricUiRuntimeProbe.recordLazy(
+                "linewide_timing_coverage", root,
+            ) {
+                // The selected provider can supply a complete Hangul sentence
+                // without its individual source/word-clock boundaries. Report
+                // that missing proof separately from successful row placement.
+                // One reading occurrence can have a different trusted map from
+                // a repeated chorus, so summarize every retained variant.
+                val coverage = timedVariants.map { variant ->
+                    AppleTimedReadingCoveragePolicy.summarize(text, variant)
+                }
+                "sourceCells=${sourceChildren.size} " +
+                    "visualRows=${(0 until anchor.childCount).count { anchor.getChildAt(it) is ReadingView }} " +
+                    "timingVariants=${coverage.size} " +
+                    "timingSyllables=${coverage.firstOrNull()?.syllables ?: 0} " +
+                    "timingWordMin=${coverage.minOfOrNull { it.nativeWordSyllables } ?: 0} " +
+                    "timingGroupMax=${coverage.maxOfOrNull { it.groupedClockSyllables } ?: 0} " +
+                    "timingCoarseVariants=${coverage.count { it.coarseClockSyllables > 0 }} " +
+                    "timingMissingMax=${coverage.maxOfOrNull { it.unownedSyllables } ?: 0}"
+            }
             val verifiedRows = rows ?: return
             AppleLyricUiRuntimeProbe.recordLazy("linewide_visual_rows_interleaved", root) {
+                // Native Flex row placement can succeed while one host word
+                // TextView still has multiple internal soft lines. This is
+                // aggregate-only evidence for a later device-verified
+                // inner-line overlay, NOT permission to infer its offsets.
+                val multiwrap = if (sourceChildren.size > 1 &&
+                    sourceNativeLineCounts.any { it > 1 }
+                ) observedMultiwrapGeometry() else null
                 val sweptFragments = verifiedRows.sumOf { row ->
                     timedVariants.sumOf { units ->
                         units.count { unit ->
@@ -1658,7 +2113,23 @@ internal class AppleLineWidePronunciationRow {
                 "sourceCells=${sourceChildren.size} visualRows=${verifiedRows.size} " +
                     "readingChars=${text.length} nativeTimedWords=${payload.timedWords.size} " +
                     "crossRowSweepFragments=$sweptFragments " +
-                    "terminalWrappedCell=${if (terminalWrappedCell) 1 else 0}"
+                    "terminalWrappedCell=${if (terminalWrappedCell) 1 else 0} " +
+                    "nativeWrappedCells=${multiwrap?.nativeWrappedCells ?: 0} " +
+                    "wrappedWithPeers=${multiwrap?.wrappedWithPeers ?: 0} " +
+                    "additionalNativeSoftLines=${multiwrap?.additionalNativeSoftLines ?: 0}"
+            }
+            // Ordinary successful rows can exhaust the stage sample budget
+            // before a rare internally wrapped source row appears. This
+            // separate bounded, content-free stage observes accepted peer
+            // geometry without ever assuming source UTF-16 inner-line splits.
+            if (sourceChildren.size > 1 && sourceNativeLineCounts.any { it > 1 }) {
+                AppleLyricUiRuntimeProbe.recordLazy("linewide_verified_native_wrap", root) {
+                    val multiwrap = observedMultiwrapGeometry()
+                    "sourceCells=${sourceChildren.size} visualRows=${verifiedRows.size} " +
+                        "nativeWrappedCells=${multiwrap?.nativeWrappedCells ?: 0} " +
+                        "wrappedWithPeers=${multiwrap?.wrappedWithPeers ?: 0} " +
+                        "additionalNativeSoftLines=${multiwrap?.additionalNativeSoftLines ?: 0}"
+                }
             }
             // Give the rare partial branch its own bounded sample budget;
             // ordinary successful flex rows may exhaust the generic stage.
@@ -1668,6 +2139,81 @@ internal class AppleLineWidePronunciationRow {
                     "terminalWrappedCell=1",
                 root,
             )
+        }
+        /** An already bound full-reading block may be reused after Apple's
+         * source Flexbox settles into different measured rows. Capture that
+         * real geometry just as we capture freshly inserted fallbacks. The
+         * view's source-only signature deduplicates identical holder rebinds
+         * without letting an early zero-width sample hide the settled one. */
+        fun recordCommittedFallbackGeometry(
+            committed: List<ReadingView>, inlineSoftWrapVisible: Boolean,
+        ) {
+            // Every payload/geometry snapshot below exists only for a DEBUG
+            // diagnostic. RELEASE must not scan native Layout lines or retain
+            // probe signatures during each ordinary holder rebind.
+            if (!BuildConfig.DEBUG || committed.isEmpty() || rows != null ||
+                inlineSoftWrapVisible
+            ) return
+            val fallbackProbeShape = AppleLineWideFallbackProbeSignature(
+                sourceMeasure = nativeMeasureKey,
+                geometryPending = geometryPending,
+                sourceCellHeights = sourceChildren.map { it.height },
+                nativeWordLayoutLines = sourceWords.map { it.layout?.lineCount ?: 0 },
+                nativeWordWidths = sourceWords.map { it.width },
+                nativeWordLineEnds = sourceWords.take(64).map { word ->
+                    val native = word.layout
+                    if (native == null) {
+                        emptyList()
+                    } else {
+                        AppleLineWideFallbackProbePolicy.sampledLineIndices(
+                            native.lineCount,
+                        ).map { lineIndex -> native.getLineEnd(lineIndex) }
+                    }
+                },
+                lineEndSamplingTruncated = sourceWords.size > 64 || sourceWords.any { word ->
+                    (word.layout?.lineCount ?: 0) > 3
+                },
+            )
+            val newlyObserved = committed.filter { reading ->
+                AppleLineWideFallbackProbePolicy.shouldSampleCommittedFallback(
+                    lastReported = reading.lastReportedFallbackGeometry,
+                    current = fallbackProbeShape,
+                    flexInterleaved = rows != null,
+                    inlineSoftWrapVisible = inlineSoftWrapVisible,
+                )
+            }
+            if (newlyObserved.isEmpty()) return
+            AppleLyricUiRuntimeProbe.recordLazy("linewide_fallback_geometry", root) {
+                val flexRows = nativeMeasureKey.sourceCellVisualRows?.lastOrNull()?.plus(1)
+                val fallbackGate = AppleLineWideFallbackGatePolicy.classify(
+                    geometryPending = geometryPending,
+                    rawCellsValid = rawCells != null,
+                    nativeWordsSingleLine = sourceWords.all { it.layout?.lineCount == 1 },
+                    flexRows = flexRows,
+                    sourceLettersMatch = rawCells?.joinToString("") {
+                        AppleLineWidePronunciationRowPolicy.sourceKey(it)
+                    } == AppleLineWidePronunciationRowPolicy.sourceKey(bound.sourceText),
+                    verifiedProjection = hasVerifiedProjection,
+                )
+                "sourceCells=${sourceChildren.size} " +
+                    "flexRows=${flexRows ?: 0} " +
+                    "nativeSingleLineWords=${sourceWords.count { (it.layout?.lineCount ?: 0) == 1 }} " +
+                    "nativeWrappedCells=${sourceWords.count { (it.layout?.lineCount ?: 0) > 1 }} " +
+                    "multiWordCells=${childWords.take(insertionIndex).count { it.size > 1 }} " +
+                    "sourcePhoneticSpans=${bound.phoneticSpans.size} " +
+                    "verifiedProjection=${if (hasVerifiedProjection) 1 else 0} " +
+                    "rawCellValid=${if (rawCells != null) 1 else 0} " +
+                    "geometryPending=${if (geometryPending) 1 else 0} " +
+                    "fallbackGate=${fallbackGate.code} " +
+                    "readingChars=${text.length}"
+            }
+            val maxSourceLines = sourceWords.maxOfOrNull { it.layout?.lineCount ?: 0 } ?: 0
+            if (maxSourceLines > 1) AppleLyricUiRuntimeProbe.record(
+                "linewide_internal_wrap_fallback",
+                "maxSourceLines=$maxSourceLines sourceCells=${sourceChildren.size} customPaint=true",
+                root,
+            )
+            newlyObserved.forEach { it.lastReportedFallbackGeometry = fallbackProbeShape }
         }
         val canReuse = existing.size == desiredRows.size &&
             existing.zip(desiredRows).all { (view, row) ->
@@ -1695,6 +2241,12 @@ internal class AppleLineWidePronunciationRow {
             }
         if (canReuse) {
             existing.forEach { reading ->
+                reading.boundSourceWordTexts = observedWordTexts
+                reading.boundSourceAnchor = anchor
+                reading.boundSourceCells = sourceChildren
+                reading.boundWordSourceCells = sourceWordOwnerCells
+                reading.boundSourceWordIds = sourceWordIds
+                reading.nativeWordOpacityAligned = nativeWordOpacityAligned
                 reading.playbackPositionMs = playbackPositionMs
                 reading.timelineAdvancing = timelineAdvancing
                 reading.isCurrentBinding = isCurrentBinding
@@ -1706,6 +2258,9 @@ internal class AppleLineWidePronunciationRow {
                 readingViews.add(reading)
             }
             recordCommittedInterleaving()
+            recordCommittedFallbackGeometry(
+                committed = existing, inlineSoftWrapVisible = softWrapRows != null,
+            )
             return true
         }
         // Never construct a replacement overlay while a preceding overlay's
@@ -1724,6 +2279,7 @@ internal class AppleLineWidePronunciationRow {
             runCatching {
                 AppleNativeSoftWrapReadingOverlay(
                     root as ViewGroup, sourceStyle, targetTextSize, text, verified, timedVariants,
+                    occurrenceWindows,
                 )
             }.getOrNull()?.takeIf { it.install() }
         }
@@ -1738,6 +2294,7 @@ internal class AppleLineWidePronunciationRow {
                 readingEnd = text.length,
             ),
         ) else desiredRows
+        val insertedReadings = mutableListOf<ReadingView>()
         val insertionResult = runCatching { committedRows.forEach { row ->
             val precedingNativeCell = sourceChildren[row.insertAfterSourceCell]
             val reading = ReadingView(anchor.context).apply {
@@ -1747,6 +2304,12 @@ internal class AppleLineWidePronunciationRow {
                 this.onNeedsRebind = onNeedsRebind
                 this.seekRecoveryProvider = seekProvider
                 this.sourceWords = sourceWords
+                this.boundSourceWordTexts = observedWordTexts
+                this.boundSourceAnchor = anchor
+                this.boundSourceCells = sourceChildren
+                this.boundWordSourceCells = sourceWordOwnerCells
+                this.boundSourceWordIds = sourceWordIds
+                this.nativeWordOpacityAligned = nativeWordOpacityAligned
                 this.boundPayload = payload
                 this.sourceCellAbove = precedingNativeCell
                 this.readingStart = row.readingStart
@@ -1760,30 +2323,24 @@ internal class AppleLineWidePronunciationRow {
                 // Any syllable with no verified native timing stays visibly dim.
                 setTextColor(Color.rgb(110, 110, 110))
                 typeface = sourceStyle.typeface
-                // These are Korean pronunciation rows even when the host
-                // source lyric is Japanese or the Apple Music UI is not Korean.
-                textLocales = android.os.LocaleList.forLanguageTags(
-                    AppleSoftWrapReadingLayoutPolicy.READING_LOCALE_TAG,
-                )
-                textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
                 gravity = Gravity.START
                 // The native flexbox measures the layout; the holder overlay
                 // repaints the same glyphs without its horizontal gradient mask.
-                includeFontPadding = AppleSoftWrapReadingLayoutPolicy.INCLUDE_FONT_PADDING
-                setFallbackLineSpacing(
-                    AppleSoftWrapReadingLayoutPolicy.USE_FALLBACK_LINE_SPACING,
-                )
+                includeFontPadding = true
+                // ReadingView uses a Japanese source typeface for Hangul.
+                // Force fallback-glyph ascent/descent into measured line
+                // spacing regardless of the host application's target SDK.
+                setFallbackLineSpacing(true)
                 setSingleLine(false)
                 maxLines = Int.MAX_VALUE
                 ellipsize = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    breakStrategy = AppleSoftWrapReadingLayoutPolicy.BREAK_STRATEGY
-                    hyphenationFrequency =
-                        AppleSoftWrapReadingLayoutPolicy.HYPHENATION_FREQUENCY
+                    breakStrategy = LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
+                    hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
                     setLineBreakWordStyle(
-                        AppleSoftWrapReadingLayoutPolicy.LINE_BREAK_WORD_STYLE,
+                        android.graphics.text.LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE,
                     )
                 }
                 setTimedText(row.text, AppleInterleavedReadingTimingPolicy.project(
@@ -1792,7 +2349,8 @@ internal class AppleLineWidePronunciationRow {
                     rows = visibleSoftRows ?: committedRows,
                     row = row,
                     verifiedCrossRow = visibleSoftRows != null || rows != null,
-                ))
+                ), occurrenceWindows, pulseVariants =
+                    if (visibleSoftRows != null) timedVariants else null)
                 inheritSeekRecovery(seekDeadline)
             }
             // Source rows remain unmodified and in their original order.
@@ -1811,9 +2369,10 @@ internal class AppleLineWidePronunciationRow {
                 // Read the *live* ReadingView callback. An identical chorus
                 // rebound to a new holder generation updates that callback
                 // without constructing another native soft-wrap painter.
-                softWrapOverlay?.bindOwner { reading.isCurrentBinding() }
+                softWrapOverlay?.bindOwner { reading.nativeSourcePaintCurrent() }
             }
             readingViews.add(reading)
+            insertedReadings += reading
         } }
         if (insertionResult.isFailure) {
             // A partially inserted reading must not leave an outer drawable
@@ -1827,43 +2386,14 @@ internal class AppleLineWidePronunciationRow {
             )
             return false
         }
-        val maxSourceLines = sourceWords.maxOfOrNull { it.layout?.lineCount ?: 0 } ?: 0
         if (visibleSoftRows != null) AppleLyricUiRuntimeProbe.record(
             "linewide_internal_wrap_interleaved",
             "sourceCells=${sourceChildren.size} visualRows=${visibleSoftRows.size} " +
                 "readingChars=${text.length} nativeTimedWords=${payload.timedWords.size}",
             root,
         )
-        if (rows == null && visibleSoftRows == null) AppleLyricUiRuntimeProbe.recordLazy(
-            "linewide_fallback_geometry", root,
-        ) {
-            val flexRows = nativeMeasureKey.sourceCellVisualRows?.lastOrNull()?.plus(1)
-            val fallbackGate = AppleLineWideFallbackGatePolicy.classify(
-                geometryPending = geometryPending,
-                rawCellsValid = rawCells != null,
-                nativeWordsSingleLine = sourceWords.all { it.layout?.lineCount == 1 },
-                flexRows = flexRows,
-                sourceLettersMatch = rawCells?.joinToString("") {
-                    AppleLineWidePronunciationRowPolicy.sourceKey(it)
-                } == AppleLineWidePronunciationRowPolicy.sourceKey(payload.sourceText),
-                verifiedProjection = hasVerifiedProjection,
-            )
-            "sourceCells=${sourceChildren.size} " +
-                "flexRows=${flexRows ?: 0} " +
-                "nativeSingleLineWords=${sourceWords.count { (it.layout?.lineCount ?: 0) == 1 }} " +
-                "nativeWrappedCells=${sourceWords.count { (it.layout?.lineCount ?: 0) > 1 }} " +
-                "multiWordCells=${childWords.take(insertionIndex).count { it.size > 1 }} " +
-                "sourcePhoneticSpans=${payload.phoneticSpans.size} " +
-                "verifiedProjection=${if (hasVerifiedProjection) 1 else 0} " +
-                "rawCellValid=${if (rawCells != null) 1 else 0} " +
-                "geometryPending=${if (geometryPending) 1 else 0} " +
-                "fallbackGate=${fallbackGate.code} " +
-                "readingChars=${text.length}"
-        }
-        if (rows == null && visibleSoftRows == null && maxSourceLines > 1) AppleLyricUiRuntimeProbe.record(
-            "linewide_internal_wrap_fallback",
-            "maxSourceLines=$maxSourceLines sourceCells=${sourceChildren.size} customPaint=true",
-            root,
+        recordCommittedFallbackGeometry(
+            committed = insertedReadings, inlineSoftWrapVisible = visibleSoftRows != null,
         )
         recordCommittedInterleaving()
         return true

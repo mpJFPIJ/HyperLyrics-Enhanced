@@ -114,6 +114,26 @@ class AppleNativeReadingProjectionTest {
         ))
     }
 
+    @Test fun halfwidthParticleCannotBorrowTheFollowingKanjiSoundEvenWhenUnique() {
+        // 愛=아이, ﾊ is the topic particle 와, 花=하나. The isolated
+        // halfwidth Kana converter says 하, which occurs only in 花.
+        // A source-unverified substring match would render 아이와 / 하 / 나.
+        assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
+            "愛ﾊ花", listOf("愛", "ﾊ", "花"), emptyList(), "아이와하나",
+        ))
+    }
+
+    @Test fun omittedKanaParticleCannotBorrowAnUnknownKanjiInitialSyllable() {
+        // The selected reading omits the の particle; 野原 begins 노하라.
+        // Whole-line Hangul text alone does not authenticate の's word clock.
+        assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
+            "愛の野原", listOf("愛", "の", "野原"), emptyList(), "아이노하라",
+        ))
+        assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
+            "問う歌", listOf("問", "う", "歌"), emptyList(), "토우타",
+        ))
+    }
+
     @Test fun unverifiedDirectionParticleCannotStealTheFollowingKanjiReading() {
         // へ as a directional particle reads 에, not its isolated 헤.
         assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
@@ -254,19 +274,26 @@ class AppleNativeReadingProjectionTest {
         ))
     }
 
-    @Test fun partialSudachiAnchorsKeepTheirEntireSoundOnTheCorrectAppleWord() {
+    @Test fun partialSudachiAnchorsNeedSourceProofForTheFollowingKanaBoundary() {
         val original = "君の名は"
         val wordCells = listOf("君", "の", "名は")
         val sound = "키미노나와"
         val blind = AppleNativeReadingProjection.projectApproximate(
             original, wordCells, sound,
         )
-        // Even without the dictionary proof, an independently read kana
-        // anchor isolates 君 as ONE whole native word: never cut its syllables.
-        assertEquals("키미", blind?.words?.first()?.hangul)
+        // Unique 노 does not independently establish that the source の
+        // contributed it; the next unknown Kanji may start with 노 instead.
+        assertNull(blind)
+        assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
+            original, wordCells,
+            listOf(SourceReadingSpan(0, 1, "君", "キミ", "키미")), sound,
+        ))
         val anchored = AppleNativeReadingProjection.projectForNativeKaraoke(
             original, wordCells,
-            listOf(SourceReadingSpan(0, 1, "君", "キミ", "키미")),
+            listOf(
+                SourceReadingSpan(0, 1, "君", "キミ", "키미"),
+                SourceReadingSpan(1, 2, "の", "ノ", "노"),
+            ),
             sound,
         )
         assertEquals(listOf("키미", "노", "나와"), anchored?.words?.map { it.hangul })
@@ -281,16 +308,13 @@ class AppleNativeReadingProjectionTest {
         ))
     }
 
-    @Test fun aCompleteAIReadingWithoutSpansStillUsesNativeCells() {
+    @Test fun aCompleteAIReadingWithoutSourceSpansKeepsMixedKanjiLineIntact() {
         val result = AppleNativeReadingProjection.projectApproximate(
             original = "君の名は",
             appleWords = listOf("君", "の", "名は"),
             pronunciation = "키미노 나와",
         )
-        assertTrue(result?.approximate == true)
-        assertEquals(3, result?.words?.size)
-        assertEquals("키미노나와", result?.words?.joinToString("") { it.hangul }
-            ?.replace(AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, ""))
+        assertNull(result)
     }
     @Test fun mixedKanjiCompoundThatCrossesNativeCellsUsesIntactLineReading() {
         val spans = listOf(
@@ -306,12 +330,12 @@ class AppleNativeReadingProjectionTest {
         assertNull(native)
     }
 
-    @Test fun partialSourceAnchorsKeepKanjiPronunciationOnTheCorrectNativeWord() {
+    @Test fun partialSourceAnchorsWithoutKanaProofStayLineWide() {
         val native = AppleNativeReadingProjection.projectForNativeKaraoke(
             "君の名は", listOf("君", "の", "名は"),
             listOf(SourceReadingSpan(0, 1, "君", "キミ", "키미")), "키미노나와",
         )
-        assertEquals(listOf("키미", "노", "나와"), native?.words?.map { it.hangul })
+        assertNull(native)
     }
 
     @Test fun aContradictoryPartialDictionarySpanCannotClaimNativeWordClocks() {
@@ -324,19 +348,14 @@ class AppleNativeReadingProjectionTest {
         assertNull(native)
     }
 
-    @Test fun withoutDictionarySpansNativeWordsStillAvoidAWholeLineHangulBlock() {
+    @Test fun withoutDictionarySpansMixedKanjiCannotClaimUnverifiedWordClocks() {
         val native = AppleNativeReadingProjection.projectForNativeKaraoke(
             "やたらとしんどい恋", listOf("やたら", "と", "しんどい", "恋"),
             emptyList(), "야타라토신도이코이",
         )
-        assertEquals(4, native?.words?.size)
-        // This is the exact problematic visual-row boundary from the sample
-        // video. Kana words prove their OWN sounds; the remaining kanji gets
-        // the two remaining syllables rather than stealing a kana syllable.
-        assertEquals(listOf("야타라", "토", "신도이", "코이"),
-            native?.words?.map { it.hangul })
-        assertEquals("야타라토신도이코이", native?.words?.joinToString("") { it.hangul })
-        assertTrue(native?.approximate == true)
+        // The remaining 恋 is not independently read; it could contain a
+        // syllable selected as a unique Kana substring. Preserve the line.
+        assertNull(native)
         assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
             "やたらとしんどい恋", listOf("やたらとしんどい恋"),
             emptyList(), "야타라토신도이코이",

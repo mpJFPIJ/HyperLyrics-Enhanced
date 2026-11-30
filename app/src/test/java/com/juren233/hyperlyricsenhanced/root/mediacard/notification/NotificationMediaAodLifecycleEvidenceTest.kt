@@ -37,6 +37,10 @@ class NotificationMediaAodLifecycleEvidenceTest {
         assertTrue("缺少 WakeLock 释放", wakeLock > dispose)
         assertTrue("WakeLock 释放应在还原高度之前", wakeLock < restore)
         assertTrue("还原应在移除视图之前", restore < removeView)
+        assertTrue(
+            "旧覆盖层销毁不得清掉重入安装的新覆盖层",
+            remove.contains("if (state.overlay === overlay && overlay.root.parent == null)"),
+        )
     }
 
     @Test
@@ -44,12 +48,29 @@ class NotificationMediaAodLifecycleEvidenceTest {
         val remove = source("NotificationMediaAodLyricHooker")
             .substringAfter("private fun removeAodPluginOverlay(state: AodPluginState) {")
             .substringBefore("internal fun applyContentAlignment")
+        val disable = remove.indexOf("overlay.allowsUpdates = false")
         val listener = remove.indexOf("removeOnPreDrawListener(listener)")
         val wakeLock = remove.indexOf("overlay.drawWakeLock.isHeld")
         val removeView = remove.indexOf("removeView(overlay.root)")
+        assertTrue("经典 AOD 回调必须先失效", disable >= 0 && disable < listener)
         assertTrue("缺少 preDraw listener 摘除", listener >= 0)
         assertTrue("摘除 listener 必须先于移除视图", listener < removeView)
         assertTrue("经典宿主同样需要 WakeLock 释放", wakeLock > listener && wakeLock < removeView)
+        assertTrue("必须从原始注册 observer 摘除", remove.contains("overlay.preDrawObserver"))
+        assertTrue(
+            "旧插件覆盖层销毁不得清掉重入安装的新插件覆盖层",
+            remove.contains("if (state.overlay === overlay && overlay.root.parent == null)"),
+        )
+    }
+
+    @Test
+    fun `classic aod preDraw callback holds overlay weakly and respects disposal`() {
+        val attach = source("NotificationMediaAodPluginOverlay")
+            .substringAfter("val preDrawListener = ViewTreeObserver.OnPreDrawListener {")
+            .substringBefore("positionAodPluginOverlay(overlay)\n    HookLogger.i")
+        assertTrue("监听器应通过弱引用读取覆盖层", attach.contains("overlayReference.get()"))
+        assertTrue("移除的覆盖层不得再执行位置更新", attach.contains("allowsUpdates"))
+        assertTrue("记录监听器的原始注册 observer", attach.contains("overlay.preDrawObserver = observer"))
     }
 
     @Test

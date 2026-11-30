@@ -250,6 +250,96 @@ class AppleTimedPronunciationHighlightPolicyTest {
         ))
     }
 
+    @Test fun `verified kanji kana adjacent word clocks retain independent native ownership`() {
+        // A rest is not phonetic evidence: source-authenticated 脳みそ and
+        // independently readable みそ already prove the exact sound boundary.
+        // Apple may end one real word clock at precisely the next one's start.
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "脳みそ", pronunciation = "노미소",
+            timedWords = listOf(
+                AppleTimedSourceWord("脳", 1000L, 1300L),
+                AppleTimedSourceWord("みそ", 1300L, 1900L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 3, "노미소", "脳みそ")),
+        )
+        assertEquals(listOf("노", "미소"), units.map { "노미소".substring(it.start, it.end) })
+        assertEquals(listOf(1000L, 1300L), units.map { it.beginMs })
+        assertEquals(listOf(1300L, 1900L), units.map { it.endMs })
+        assertEquals(listOf(0, 1), units.map { it.sourceWordIndex })
+    }
+
+    @Test fun `adjacent clocks never invent readings for two unknown kanji fragments`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "世界", pronunciation = "세카이",
+            timedWords = listOf(
+                AppleTimedSourceWord("世", 1000L, 1300L),
+                AppleTimedSourceWord("界", 1300L, 1900L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 2, "세카이", "世界")),
+        )
+        assertEquals(1, units.size)
+        assertEquals(-1, units.single().sourceWordIndex)
+        assertEquals(false, units.single().isWholeLine)
+        assertEquals(1000L, units.single().beginMs)
+        assertEquals(1900L, units.single().endMs)
+    }
+
+    @Test fun `overlapping native clocks cannot claim separate verified kanji kana words`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "脳みそ", pronunciation = "노미소",
+            timedWords = listOf(
+                AppleTimedSourceWord("脳", 1000L, 1400L),
+                AppleTimedSourceWord("みそ", 1300L, 1900L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 3, "노미소", "脳みそ")),
+        )
+        assertEquals(1, units.size)
+        assertEquals(-1, units.single().sourceWordIndex)
+        assertEquals(1000L, units.single().beginMs)
+        assertEquals(1900L, units.single().endMs)
+    }
+
+    @Test fun `contiguous kana digraph cannot acquire invented word sound boundaries`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "きゃ", pronunciation = "캬",
+            timedWords = listOf(
+                AppleTimedSourceWord("き", 1000L, 1300L),
+                AppleTimedSourceWord("ゃ", 1300L, 1900L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 2, "캬", "きゃ")),
+        )
+        assertEquals(1, units.size)
+        assertEquals(-1, units.single().sourceWordIndex)
+    }
+
+    @Test fun `missing kanji clock must not erase a separately proven kana word clock`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "脳みそ", pronunciation = "노미소",
+            timedWords = listOf(
+                AppleTimedSourceWord("脳", -1L, -1L),
+                AppleTimedSourceWord("みそ", 1300L, 1900L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 3, "노미소", "脳みそ")),
+        )
+        assertEquals(listOf("미소"), units.map { "노미소".substring(it.start, it.end) })
+        assertEquals(listOf(1), units.map { it.sourceWordIndex })
+        assertEquals(listOf(1300L), units.map { it.beginMs })
+    }
+
+    @Test fun `missing kana clock preserves the proven kanji sound without inventing the tail`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "脳みそ", pronunciation = "노미소",
+            timedWords = listOf(
+                AppleTimedSourceWord("脳", 1000L, 1300L),
+                AppleTimedSourceWord("みそ", -1L, -1L),
+            ),
+            phoneticSpans = listOf(ApplePronunciationSourceToken(0, 3, "노미소", "脳みそ")),
+        )
+        assertEquals(listOf("노"), units.map { "노미소".substring(it.start, it.end) })
+        assertEquals(listOf(0), units.map { it.sourceWordIndex })
+        assertEquals(listOf(1300L), units.map { it.endMs })
+    }
+
     @Test fun `two unknown kanji native fragments never inherit invented split clocks`() {
         val units = AppleTimedPronunciationHighlightPolicy.units(
             sourceText = "世界", pronunciation = "세카이",
@@ -279,16 +369,17 @@ class AppleTimedPronunciationHighlightPolicyTest {
 
     @Test fun `no phonetic map only reveals full line at real line bounds`() {
         val timed = listOf(
-            AppleTimedSourceWord("みその中", 1_000L, 2_000L),
-            AppleTimedSourceWord("から", 2_000L, 2_400L),
+            // Neither native word has an independently transcribed Kana sound.
+            AppleTimedSourceWord("明日", 1_000L, 2_000L),
+            AppleTimedSourceWord("世界", 2_000L, 2_400L),
         )
         val units = AppleTimedPronunciationHighlightPolicy.units(
-            sourceText = "みその中から",
-            pronunciation = "미소노나카카라",
+            sourceText = "明日世界",
+            pronunciation = "아시타세카이",
             timedWords = timed,
         )
         assertEquals(1, units.size)
-        assertEquals("미소노나카카라".length, units.single().end)
+        assertEquals("아시타세카이".length, units.single().end)
         assertEquals(-1, units.single().sourceWordIndex)
         assertEquals(1_000L, units.single().beginMs)
         assertEquals(2_400L, units.single().endMs)
@@ -468,7 +559,25 @@ class AppleTimedPronunciationHighlightPolicyTest {
     @Test
     fun `missing token spans use one documented native whole line window`() {
         val units = AppleTimedPronunciationHighlightPolicy.units(
-            sourceText = "みその中から", pronunciation = "미소노 나카카라",
+            // There is no independently readable Kana word to anchor here.
+            sourceText = "駄目脳", pronunciation = "다메 노",
+            timedWords = listOf(
+                AppleTimedSourceWord("駄目", 500, 900),
+                AppleTimedSourceWord("脳", 1200, 2000),
+            ),
+        )
+        assertEquals(1, units.size)
+        assertEquals(500L, units.single().beginMs)
+        assertEquals(2000L, units.single().endMs)
+        assertEquals(-1, units.single().sourceWordIndex)
+    }
+
+    @Test
+    fun `mixed kanji without phonetic spans cannot promote unique kana substrings`() {
+        val reading = "미소노 나카카라"
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "みその中から",
+            pronunciation = reading,
             timedWords = listOf(
                 AppleTimedSourceWord("みそ", 500, 900),
                 AppleTimedSourceWord("の", 1000, 1150),
@@ -476,9 +585,505 @@ class AppleTimedPronunciationHighlightPolicyTest {
             ),
         )
         assertEquals(1, units.size)
+        assertTrue(units.single().isWholeLine)
         assertEquals(500L, units.single().beginMs)
         assertEquals(2000L, units.single().endMs)
-        assertEquals(-1, units.single().sourceWordIndex)
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(reading, units)
+        assertEquals(0, coverage.nativeWordSyllables)
+        assertEquals(7, coverage.coarseClockSyllables)
+    }
+
+    @Test
+    fun `unspanned kana sounds among unknown kanji do not claim word clocks`() {
+        val reading = "아이노코이니유메"
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の恋に夢",
+            pronunciation = reading,
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 180),
+                AppleTimedSourceWord("の", 200, 260),
+                AppleTimedSourceWord("恋", 300, 550),
+                AppleTimedSourceWord("に", 600, 650),
+                AppleTimedSourceWord("夢", 700, 900),
+            ),
+        )
+        assertEquals(1, units.size)
+        assertTrue(units.single().isWholeLine)
+        assertEquals(100L, units.single().beginMs)
+        assertEquals(900L, units.single().endMs)
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(reading, units)
+        assertEquals(0, coverage.nativeWordSyllables)
+        assertEquals(8, coverage.coarseClockSyllables)
+    }
+
+    @Test
+    fun `a partial kanji span cannot prove adjacent kana when later kanji is unknown`() {
+        val reading = "아이노코이"
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の恋", pronunciation = reading,
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("の", 250, 300),
+                AppleTimedSourceWord("恋", 350, 550),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+            ),
+        )
+        assertEquals(listOf("아이"), units.map {
+            reading.substring(it.start, it.end)
+        })
+        assertEquals(listOf(0), units.map { it.sourceWordIndex })
+        assertEquals(listOf(100L), units.map { it.beginMs })
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(reading, units)
+        assertEquals(2, coverage.nativeWordSyllables)
+        assertEquals(3, coverage.unownedSyllables)
+    }
+
+    @Test
+    fun `halfwidth topic particle cannot steal neighboring kanji native clock`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛ﾊ花", pronunciation = "아이와하나",
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("ﾊ", 250, 300),
+                AppleTimedSourceWord("花", 350, 550),
+            ),
+        )
+        assertEquals(listOf(AppleTimedReadingUnit(
+            start = 0, end = 5, beginMs = 100, endMs = 550,
+            isWholeLine = true,
+        )), units)
+    }
+
+    @Test
+    fun `a verified prefix cannot make an omitted kana particle sound authentic`() {
+        val sound = "아이노하라"
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の野原", pronunciation = sound,
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("の", 250, 300),
+                AppleTimedSourceWord("野原", 350, 600),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+            ),
+        )
+        // The source tail 野原 and the Hangul tail 하라 are both nonempty,
+        // but 野原's real sound 노하라 was already claimed by the false の.
+        assertEquals(listOf(0), units.map { it.sourceWordIndex })
+        assertEquals(listOf("아이"), units.map { sound.substring(it.start, it.end) })
+    }
+
+    @Test
+    fun `verified kanji neighbors independently delimit a literal kana gap`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の恋", pronunciation = "아이노코이",
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("の", 250, 300),
+                AppleTimedSourceWord("恋", 350, 550),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+                ApplePronunciationSourceToken(2, 3, "코이", "恋"),
+            ),
+        )
+        assertEquals(listOf(0, 1, 2), units.map { it.sourceWordIndex })
+        assertEquals(listOf("아이", "노", "코이"), units.map {
+            "아이노코이".substring(it.start, it.end)
+        })
+    }
+
+    @Test
+    fun `a partial provider span cannot conceal an omitted kanji before a kana anchor`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛恋の夢", pronunciation = "아이노유메",
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("恋", 250, 350),
+                AppleTimedSourceWord("の", 400, 500),
+                AppleTimedSourceWord("夢", 550, 700),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+            ),
+        )
+        // 恋 contributes a source interval but no remaining Hangul sound.
+        // A unique later 노 is not permission to bridge that missing word.
+        assertEquals(listOf(0), units.map { it.sourceWordIndex })
+        assertEquals(listOf("아이"), units.map { "아이노유메".substring(it.start, it.end) })
+    }
+
+    @Test
+    fun `a partial provider span cannot conceal extra sound between adjacent source cells`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の恋", pronunciation = "아이바노코이",
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("の", 250, 300),
+                AppleTimedSourceWord("恋", 350, 550),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+            ),
+        )
+        // There is no source content between 愛 and の for the orphan 바.
+        assertEquals(listOf(0), units.map { it.sourceWordIndex })
+    }
+
+    @Test
+    fun `native line lifetime can outlast its only verified kana word clock`() {
+        val nativeWords = listOf(
+            AppleTimedSourceWord("愛", 100, 200),
+            AppleTimedSourceWord("の", 250, 300),
+            AppleTimedSourceWord("恋", 350, 550),
+        )
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            "愛の恋", "아이노코이", nativeWords,
+            phoneticSpans = listOf(ApplePronunciationSourceToken(1, 2, "노", "の")),
+        )
+        assertEquals(listOf(1), units.map { it.sourceWordIndex })
+        val lifetime = AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            "愛の恋", nativeWords, lineBeginMs = 100, lineEndMs = 550,
+        )
+        assertEquals(AppleTimedReadingOccurrenceWindow(100, 550), lifetime)
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            350, listOf(units),
+        ))
+        assertEquals(0, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            350, listOf(units), listOf(lifetime),
+        ))
+        assertEquals(1f, AppleTimedPronunciationHighlightPolicy.progress(350, units.single()), 0f)
+        assertEquals(0, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            549, listOf(units), listOf(lifetime),
+        ))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            550, listOf(units), listOf(lifetime),
+        ))
+    }
+
+    @Test
+    fun `different repeated chorus occurrences retain separate complete line lifetimes`() {
+        val first = listOf(AppleTimedReadingUnit(2, 3, 250, 300, sourceWordIndex = 1))
+        val later = listOf(AppleTimedReadingUnit(2, 3, 1250, 1300, sourceWordIndex = 1))
+        val windows = listOf(
+            AppleTimedReadingOccurrenceWindow(100, 550),
+            AppleTimedReadingOccurrenceWindow(1100, 1550),
+        )
+        assertEquals(0, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            350, listOf(first, later), windows,
+        ))
+        assertEquals(1, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            1350, listOf(first, later), windows,
+        ))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            850, listOf(first, later), windows,
+        ))
+    }
+
+    @Test
+    fun `source complete native clocks can supply a repeat lifetime without line getters`() {
+        val valid = listOf(
+            AppleTimedSourceWord("愛", 1100, 1200),
+            AppleTimedSourceWord("の", 1250, 1300),
+            AppleTimedSourceWord("恋", 1350, 1550),
+        )
+        assertEquals(AppleTimedReadingOccurrenceWindow(1100, 1550),
+            AppleTimedPronunciationHighlightPolicy.occurrenceWindow("愛の恋", valid))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            "愛の夢", valid,
+        ))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            "愛の恋", valid.mapIndexed { index, word ->
+                if (index == 2) word.copy(beginMs = 900) else word
+            },
+        ))
+        // An Apple line getter is stronger than an incomplete native-word
+        // vector, but an inconsistent getter must not truncate real clocks.
+        assertEquals(AppleTimedReadingOccurrenceWindow(1100, 1550),
+            AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+                "愛の恋", listOf(valid[1]), lineBeginMs = 1100, lineEndMs = 1550,
+            ))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            "愛の恋", listOf(valid[1]), lineBeginMs = 100, lineEndMs = 550,
+        ))
+        assertEquals(AppleTimedReadingOccurrenceWindow(1100, 1550),
+            AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+                "愛の恋", valid, lineBeginMs = 1200, lineEndMs = 1450,
+            ))
+    }
+
+    @Test
+    fun `coarse fallback and occurrence lifetime must reject the same stale line getter`() {
+        val nativeWords = listOf(
+            AppleTimedSourceWord("愛", 1100, 1200),
+            AppleTimedSourceWord("恋", 1350, 1550),
+        )
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛恋", pronunciation = "아이코이", timedWords = nativeWords,
+            lineBeginMs = 100, lineEndMs = 550,
+        )
+        val window = AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            "愛恋", nativeWords, lineBeginMs = 100, lineEndMs = 550,
+        )
+        assertEquals(AppleTimedReadingOccurrenceWindow(1100, 1550), window)
+        assertEquals(1, units.size)
+        assertTrue(units.single().isWholeLine)
+        assertEquals(1100L, units.single().beginMs)
+        assertEquals(1550L, units.single().endMs)
+        assertEquals(0, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            1400, listOf(units), listOf(window),
+        ))
+        assertEquals(null, AppleTimedPronunciationHighlightPolicy.activeVariant(
+            300, listOf(units), listOf(window),
+        ))
+
+        // If neither the reported vector nor line getter can be trusted,
+        // leave this coarse line untimed instead of brightening elsewhere.
+        assertTrue(AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛恋", pronunciation = "아이코이",
+            timedWords = listOf(nativeWords.first()),
+            lineBeginMs = 100, lineEndMs = 550,
+        ).isEmpty())
+    }
+
+    @Test
+    fun `kana already covered by a source span is not timed twice`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "愛の恋", pronunciation = "아이노코이",
+            timedWords = listOf(
+                AppleTimedSourceWord("愛", 100, 200),
+                AppleTimedSourceWord("の", 250, 300),
+                AppleTimedSourceWord("恋", 350, 550),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+                ApplePronunciationSourceToken(1, 2, "노", "の"),
+            ),
+        )
+        assertEquals(2, units.size)
+        assertEquals(listOf(0, 1), units.map { it.sourceWordIndex })
+        assertEquals(3, AppleTimedReadingCoveragePolicy.summarize(
+            "아이노코이", units,
+        ).nativeWordSyllables)
+    }
+
+    @Test
+    fun `verified spans do not disable stronger whole kana transcription proof`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "みその", pronunciation = "미소노",
+            timedWords = listOf(
+                AppleTimedSourceWord("みそ", 100, 250),
+                AppleTimedSourceWord("の", 300, 450),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 2, "미소", "みそ"),
+            ),
+        )
+        assertEquals(listOf(0, 1), units.map { it.sourceWordIndex })
+        assertEquals(listOf(100L, 300L), units.map { it.beginMs })
+        assertEquals(3, AppleTimedReadingCoveragePolicy.summarize(
+            "미소노", units,
+        ).nativeWordSyllables)
+    }
+
+    @Test
+    fun `stale or conflicting provider spans cannot suppress exact whole kana clocks`() {
+        val words = listOf(
+            AppleTimedSourceWord("みそ", 100, 250),
+            AppleTimedSourceWord("の", 300, 450),
+        )
+        val exact = listOf(
+            AppleTimedReadingUnit(0, 2, 100, 250, 0),
+            AppleTimedReadingUnit(2, 3, 300, 450, 1),
+        )
+        for (spans in listOf(
+            listOf(ApplePronunciationSourceToken(0, 2, "미소", "まそ")),
+            listOf(ApplePronunciationSourceToken(0, 2, "소", "みそ")),
+        )) {
+            assertEquals(exact, AppleTimedPronunciationHighlightPolicy.units(
+                sourceText = "みその", pronunciation = "미소노",
+                timedWords = words, phoneticSpans = spans,
+            ))
+        }
+    }
+
+    @Test
+    fun `context dependent particle and repeated Hangul cannot inherit kana clocks`() {
+        for ((original, reading) in listOf(
+            "愛は恋" to "아이하코이",
+            "愛の恋" to "아이노노",
+        )) {
+            val units = AppleTimedPronunciationHighlightPolicy.units(
+                sourceText = original, pronunciation = reading,
+                timedWords = listOf(
+                    AppleTimedSourceWord("愛", 100, 200),
+                    AppleTimedSourceWord(original.substring(1, 2), 250, 300),
+                    AppleTimedSourceWord("恋", 350, 550),
+                ),
+                phoneticSpans = listOf(
+                    ApplePronunciationSourceToken(0, 1, "아이", "愛"),
+                ),
+            )
+            assertEquals(listOf(0), units.map { it.sourceWordIndex })
+        }
+    }
+
+    @Test
+    fun `literal kana clock proof rejects duplicate sound and omitted kanji`() {
+        val ambiguous = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "か中", pronunciation = "카카나",
+            timedWords = listOf(
+                AppleTimedSourceWord("か", 100, 250),
+                AppleTimedSourceWord("中", 300, 650),
+            ),
+        )
+        assertTrue(ambiguous.none { it.sourceWordIndex >= 0 })
+        val omitted = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "の愛", pronunciation = "노",
+            timedWords = listOf(
+                AppleTimedSourceWord("の", 100, 250),
+                AppleTimedSourceWord("愛", 300, 650),
+            ),
+        )
+        assertTrue(omitted.none { it.sourceWordIndex >= 0 })
+    }
+
+    @Test
+    fun `literal kana clock proof rejects contextual mismatch and absent source cells`() {
+        val particle = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "は恋", pronunciation = "와코이",
+            timedWords = listOf(
+                AppleTimedSourceWord("は", 100, 250),
+                AppleTimedSourceWord("恋", 300, 650),
+            ),
+        )
+        assertTrue(particle.none { it.sourceWordIndex >= 0 })
+        val missingCell = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "世の", pronunciation = "세노",
+            timedWords = listOf(AppleTimedSourceWord("の", 300, 650)),
+        )
+        assertTrue(missingCell.none { it.sourceWordIndex >= 0 })
+    }
+
+    @Test fun nativeKanaSplitMustUseOriginalSeparatorsBeforeAssigningKanjiResidualClock() {
+        val source = "こ う愛"
+        val verifiedToken = listOf(ApplePronunciationSourceToken(
+            0, source.length, "코우아이", source,
+        ))
+        val correct = listOf(
+            AppleTimedReadingUnit(0, 2, 100, 200, 0),
+            AppleTimedReadingUnit(2, 4, 300, 400, 1),
+        )
+        // Both Apple word variants must be evaluated against the untouched
+        // source. "こう" alone transcribes to 코; "こ う" is 코 우.
+        for (firstWord in listOf("こ う", "こう")) {
+            val words = listOf(
+                AppleTimedSourceWord(firstWord, 100, 200),
+                AppleTimedSourceWord("愛", 300, 400),
+            )
+            assertEquals("$firstWord must not lend 우 to 愛", correct,
+                AppleTimedPronunciationHighlightPolicy.units(
+                    source, "코우아이", words, verifiedToken,
+                ))
+            val invalid = AppleTimedPronunciationHighlightPolicy.units(
+                source, "코아이", words,
+                listOf(ApplePronunciationSourceToken(0, source.length, "코아이", source)),
+            )
+            assertTrue("$firstWord cannot silently erase the separated 우", invalid.none {
+                it.sourceWordIndex >= 0
+            })
+        }
+        // Without the separator the original こう really is only 코.
+        assertEquals(listOf(
+            AppleTimedReadingUnit(0, 1, 100, 200, 0),
+            AppleTimedReadingUnit(1, 3, 300, 400, 1),
+        ), AppleTimedPronunciationHighlightPolicy.units(
+            "こう愛", "코아이", listOf(
+                AppleTimedSourceWord("こう", 100, 200),
+                AppleTimedSourceWord("愛", 300, 400),
+            ), listOf(ApplePronunciationSourceToken(0, 3, "코아이", "こう愛")),
+        ))
+    }
+
+    @Test
+    fun `mixed kanji partial anchors cannot split a voiced or small kana across Apple cells`() {
+        for ((source, reading, cells) in listOf(
+            Triple("か\u3099愛", "카아이", listOf("か", "\u3099愛")),
+            Triple("か\uFF9E愛", "카아이", listOf("か", "\uFF9E愛")),
+            Triple("きゃ愛", "키야아이", listOf("き", "ゃ愛")),
+            Triple("そう愛", "소아이", listOf("そ", "う愛")),
+            Triple("かん愛", "카나아이", listOf("か", "ん愛")),
+            Triple("カー愛", "카아이", listOf("カ", "ー愛")),
+            Triple("あっか愛", "앗카아이", listOf("あっ", "か愛")),
+        )) {
+            val units = AppleTimedPronunciationHighlightPolicy.units(
+                sourceText = source, pronunciation = reading,
+                timedWords = listOf(
+                    AppleTimedSourceWord(cells[0], 100, 250),
+                    AppleTimedSourceWord(cells[1], 300, 700),
+                ),
+            )
+            assertTrue("$source must not time a split Kana base", units.none {
+                !it.isWholeLine && it.sourceWordIndex == 0
+            })
+        }
+    }
+
+    @Test
+    fun `two genuinely repeated literal kana cells retain separate original clocks`() {
+        val reading = "노아이노"
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "の愛の", pronunciation = reading,
+            timedWords = listOf(
+                AppleTimedSourceWord("の", 100, 250),
+                AppleTimedSourceWord("愛", 350, 550),
+                AppleTimedSourceWord("の", 700, 900),
+            ),
+            phoneticSpans = listOf(
+                ApplePronunciationSourceToken(0, 1, "노", "の"),
+                ApplePronunciationSourceToken(2, 3, "노", "の"),
+            ),
+        )
+        assertEquals(listOf("노", "노"), units.map { reading.substring(it.start, it.end) })
+        assertEquals(listOf(0, 2), units.map { it.sourceWordIndex })
+        assertEquals(listOf(100L, 700L), units.map { it.beginMs })
+        assertTrue(units.none { it.isWholeLine })
+    }
+
+    @Test
+    fun `independently silent long mark cannot erase neighboring kana word clocks`() {
+        for ((source, cells) in listOf(
+            "ダーリン" to listOf("ダ", "ー", "リン"),
+            "ﾀﾞｰﾘﾝ" to listOf("ﾀﾞ", "ｰ", "ﾘﾝ"),
+        )) {
+            val units = AppleTimedPronunciationHighlightPolicy.units(
+                sourceText = source, pronunciation = "다린",
+                timedWords = listOf(
+                    AppleTimedSourceWord(cells[0], 100, 200),
+                    AppleTimedSourceWord(cells[1], 250, 300),
+                    AppleTimedSourceWord(cells[2], 350, 550),
+                ),
+            )
+            assertEquals(listOf(
+                AppleTimedReadingUnit(0, 1, 100, 200, 0),
+                AppleTimedReadingUnit(1, 2, 350, 550, 2),
+            ), units)
+        }
+    }
+
+    @Test
+    fun `missing Apple clock cannot be promoted by a literal kana anchor`() {
+        val units = AppleTimedPronunciationHighlightPolicy.units(
+            sourceText = "みそ中", pronunciation = "미소나카",
+            timedWords = listOf(
+                AppleTimedSourceWord("みそ", 100, 100),
+                AppleTimedSourceWord("中", 250, 700),
+            ),
+        )
+        assertTrue(units.none { !it.isWholeLine && it.sourceWordIndex == 0 })
     }
 
     @Test
@@ -755,5 +1360,49 @@ class AppleTimedPronunciationHighlightPolicyTest {
             AppleTimedSourceWord("き", 100, 200), AppleTimedSourceWord("ゃ", 200, 350),
         ), listOf(ApplePronunciationSourceToken(0, 2, "캬", "きゃ")))
         assertEquals(listOf(AppleTimedReadingUnit(0, 1, 100, 350)), units)
+    }
+
+    @Test fun timedCoverageDistinguishesExactNativeWordsFromGroupedSourceClocks() {
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(
+            "가 나다", listOf(
+                AppleTimedReadingUnit(0, 1, 100, 200, sourceWordIndex = 0),
+                AppleTimedReadingUnit(2, 4, 250, 600, sourceWordIndex = -1),
+            ),
+        )
+        assertEquals(3, coverage.syllables)
+        assertEquals(1, coverage.nativeWordSyllables)
+        assertEquals(2, coverage.groupedClockSyllables)
+        assertEquals(0, coverage.coarseClockSyllables)
+        assertEquals(0, coverage.unownedSyllables)
+    }
+
+    @Test fun timedCoverageDoesNotDescribeOneLineSweepAsNativeWordSync() {
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(
+            "가나다", listOf(
+                AppleTimedReadingUnit(0, 3, 100, 1000, isWholeLine = true),
+            ),
+        )
+        assertEquals(3, coverage.syllables)
+        assertEquals(0, coverage.nativeWordSyllables)
+        assertEquals(0, coverage.groupedClockSyllables)
+        assertEquals(3, coverage.coarseClockSyllables)
+        assertEquals(0, coverage.unownedSyllables)
+    }
+
+    @Test fun timedCoverageLeavesUnverifiedAndMultiplyOwnedSyllablesUnclaimed() {
+        val coverage = AppleTimedReadingCoveragePolicy.summarize(
+            "가나다라", listOf(
+                AppleTimedReadingUnit(0, 1, 100, 200, sourceWordIndex = 0),
+                AppleTimedReadingUnit(1, 3, 200, 400, sourceWordIndex = 1),
+                AppleTimedReadingUnit(2, 3, 250, 400, sourceWordIndex = 2),
+                AppleTimedReadingUnit(6, 7, 400, 500, sourceWordIndex = 3),
+            ),
+        )
+        assertEquals(4, coverage.syllables)
+        assertEquals(2, coverage.nativeWordSyllables)
+        assertEquals(0, coverage.groupedClockSyllables)
+        assertEquals(0, coverage.coarseClockSyllables)
+        // '다' has two competing owners; '라' has none.
+        assertEquals(2, coverage.unownedSyllables)
     }
 }

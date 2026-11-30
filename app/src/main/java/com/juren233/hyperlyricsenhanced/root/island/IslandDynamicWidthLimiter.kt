@@ -9,13 +9,15 @@ import com.juren233.hyperlyricsenhanced.root.HookEntry
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
-import java.util.WeakHashMap
 
 /** Final safety cap, applied after the native calculation and optional length unlock. */
 internal object IslandDynamicWidthLimiter {
     var calculatingContent: ViewGroup? = null
     private data class ResultApi(val getters: List<Method>, val constructor: Constructor<*>)
-    private val resultApis = WeakHashMap<Class<*>, ResultApi>()
+    private val resultApis = WeakClassValueCache { type ->
+        ResultApi(IslandDynamicLimitProfile.RESULT_GETTERS.map { type.getMethod(it) },
+            type.getConstructor(*Array(9) { Int::class.javaPrimitiveType!! }))
+    }
     private var loggedHit = false
     private var lastDiagnosticAt = 0L
 
@@ -57,10 +59,7 @@ internal object IslandDynamicWidthLimiter {
             // No reliable matching status-bar window: retain native protection, never the
             // unrestricted candidate. A later status-bar layout triggers another calculation.
             val obstacles = IslandStatusBarSpaceMonitor.obstacles(content, screenWidth) ?: return native
-            val api = resultApis.getOrPut(candidate.javaClass) {
-                ResultApi(IslandDynamicLimitProfile.RESULT_GETTERS.map { candidate.javaClass.getMethod(it) },
-                    candidate.javaClass.getConstructor(*Array(9) { Int::class.javaPrimitiveType!! }))
-            }
+            val api = resultApis.valueFor(candidate.javaClass)
             val original = api.getters.map { it.invoke(candidate) as Int }
             val values = original.toMutableList()
             val anchor = if (pad) IslandReflect.noArgMethod(

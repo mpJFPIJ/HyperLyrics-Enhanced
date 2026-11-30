@@ -60,6 +60,7 @@ internal class ApplePlaybackHooks(
         val sourcePlayer: WeakReference<Any>,
         val observedAtMs: Long,
         val sequence: Long,
+        val sampledWhilePaused: Boolean = false,
     )
 
     private data class AcceptedSeekEvent(
@@ -207,25 +208,29 @@ internal class ApplePlaybackHooks(
         )
         runtime.hookRegistrar.installHook(seekMethod, after = { chain, _ ->
             val sourcePlayer = playbackPositionSource?.player
-            val accepted = ApplePausedPlaybackClockPolicy.acceptedSeekClockSample(
+            val player = sourcePlayer ?: return@installHook
+            val position = chain.args.firstOrNull() as? Long ?: return@installHook
+            if (chain.thisObject !== player || position < 0L) return@installHook
+            val identityAtSeek = playbackIdentitySnapshot()
+            val scopedSample = ApplePausedPlaybackClockPolicy.acceptedSeekClockSample(
                 callbackPlayer = chain.thisObject,
                 positionSourcePlayer = sourcePlayer,
-                positionMs = chain.args.firstOrNull() as? Long,
-                songId = currentLyricsSongId() ?: currentMetadataId(),
-            ) ?: return@installHook
-            val player = sourcePlayer ?: return@installHook
-            val position = accepted.positionMs
+                positionMs = position,
+                songId = ApplePlaybackSongIdentityPolicy.playbackSongId(identityAtSeek),
+            )
             // The callback follows a successful Exo seek. Preserve its target
             // separately: only a later *measured* getter sample can supersede
             // it. This also handles long pauses and seeks to nonzero positions.
             val delivered = clockEventGate.acceptSeek(stillCurrent = {
                 playbackPositionSource?.player === player &&
-                    (currentLyricsSongId() ?: currentMetadataId()) == accepted.songId
+                    ApplePlaybackSongIdentityPolicy.samePhysicalIdentity(
+                        identityAtSeek, playbackIdentitySnapshot(),
+                    )
             }) { sequence ->
                 val now = SystemClock.elapsedRealtime()
-                lastAcceptedSeekClock = AcceptedSeekEvent(
-                    accepted, WeakReference(player), now, sequence,
-                )
+                lastAcceptedSeekClock = scopedSample?.let {
+                    AcceptedSeekEvent(it, WeakReference(player), now, sequence)
+                }
                 lastExplicitSeekAtMs = now
                 lastExplicitSeekPosition = position
                 // This is an *explicit seek* for Central and Direct SystemUI,
@@ -235,7 +240,9 @@ internal class ApplePlaybackHooks(
             }
             // Notify only for accepted native seeks, outside the clock gate's
             // lock. Rejected or stale callbacks must not wake old lyric rows.
-            if (delivered) onAcceptedSeek(accepted.songId)
+            if (delivered) ApplePlaybackSongIdentityPolicy.trustedPresentationWakeSongId(
+                identityAtSeek,
+            )?.let { wakeSongId -> onAcceptedSeek(wakeSongId) }
             if (delivered && BuildConfig.DEBUG) {
                 ProviderLogger.diagnostic(
                     "Timing seek: requested=$position, callbackPlayer=" +
@@ -292,9 +299,27 @@ internal class ApplePlaybackHooks(
 
     fun activePlayer(): Any? = activePlaybackPlayer
 
-    fun currentPositionMs(): Long? {
+    private fun playbackIdentitySnapshot(): ApplePlaybackSongIdentitySnapshot =
+        ApplePlaybackSongIdentitySnapshot(
+            lyricsSongId = currentLyricsSongId(),
+            metadataSongId = currentMetadataId(),
+        )
+
+    /** The physical Exo position also feeds Central/Direct playback anchors;
+     * a lyric ViewModel catch-up must not turn a real 47s player clock into 0. */
+    fun currentPositionMs(): Long? = readCurrentPositionMs(requireLyricIdentity = false)
+
+    /** A lyric paint is tied to BOTH the queue and native presentation. */
+    fun currentLyricsPositionMs(): Long? = readCurrentPositionMs(requireLyricIdentity = true)
+
+    private fun readCurrentPositionMs(requireLyricIdentity: Boolean): Long? {
         val source = playbackPositionSource ?: return null
-        val songAtReadStart = currentLyricsSongId() ?: currentMetadataId()
+        val identityAtReadStart = playbackIdentitySnapshot()
+        // Different non-null IDs are not proof of different songs: an ADAM
+        // lyric and its catalog/persistent playback ID can be aliases.
+        // Lyric paints check BOTH snapshots; Central/Direct clock consumers
+        // require the physical queue ID to remain current instead.
+        val songAtReadStart = ApplePlaybackSongIdentityPolicy.playbackSongId(identityAtReadStart)
         // The synchronous foreground getter can be slow too. A seek or a
         // different Exo player may complete while it is reading the old
         // clock, exactly as in the coroutine polling path below.
@@ -302,7 +327,13 @@ internal class ApplePlaybackHooks(
         val raw = runCatching { source.readPosition() }.getOrNull()
         val stillCurrent = {
             playbackPositionSource === source &&
-                (currentLyricsSongId() ?: currentMetadataId()) == songAtReadStart
+                (if (requireLyricIdentity)
+                    ApplePlaybackSongIdentityPolicy.sameObservedIdentity(
+                        identityAtReadStart, playbackIdentitySnapshot(),
+                    )
+                else ApplePlaybackSongIdentityPolicy.samePhysicalIdentity(
+                    identityAtReadStart, playbackIdentitySnapshot(),
+                ))
         }
         fun choose(currentMs: Long?): Long? {
             val measured = lastTimingSample?.takeIf {
@@ -320,8 +351,13 @@ internal class ApplePlaybackHooks(
                 acceptedSeekSequence = seek?.sequence,
             )
             val anchorAtMs = if (fallback.fromSeek) seek?.receivedAtMs else measured?.observedAtMs
-            val sampleAgeMs = anchorAtMs?.takeIf { it > 0L }
+            val rawSampleAgeMs = anchorAtMs?.takeIf { it > 0L }
                 ?.let { SystemClock.elapsedRealtime() - it }
+            val sampleAgeMs = ApplePausedPlaybackClockPolicy.interpolationAgeMs(
+                ageMs = rawSampleAgeMs,
+                sampleWasPaused = !fallback.fromSeek && measured?.sampledWhilePaused == true,
+                timelineAdvancing = timelineAdvancing,
+            )
             return ApplePausedPlaybackClockPolicy.select(
                 currentMs = currentMs,
                 lastValidMs = fallback.positionMs,
@@ -330,6 +366,46 @@ internal class ApplePlaybackHooks(
                 lastValidAgeMs = sampleAgeMs,
                 fallbackFromAcceptedSeek = fallback.fromSeek,
             )
+        }
+        if (!timelineAdvancing && songAtReadStart != null && raw != null && raw >= 0L) {
+            // The advancing coroutine is stopped while paused/BUFFERING. A
+            // real foreground Exo read can still resolve a clamped seek; if
+            // we don't remember it, the very next missing/zero getter rolls
+            // the clock back to the *requested* (unplayed) seek position.
+            // Make selection and the measured-sequence update atomic with
+            // seeks/player replacement, without publishing remote IPC here.
+            var pausedSelection: Long? = null
+            val accepted = clockEventGate.publishIfCurrent(
+                ticket, stillCurrent = { stillCurrent() && !timelineAdvancing },
+            ) { sequence ->
+                val previous = lastTimingSample?.takeIf {
+                    it.songId == songAtReadStart && it.sourcePlayer.get() === source.player
+                }
+                val seek = lastAcceptedSeekClock?.takeIf {
+                    it.sample.songId == songAtReadStart &&
+                        it.sourcePlayer.get() === source.player
+                }
+                val latest = ApplePausedPlaybackClockPolicy.newestFallback(
+                    measuredMs = previous?.positionMs,
+                    measuredSequence = previous?.sequence,
+                    acceptedSeekMs = seek?.sample?.positionMs,
+                    acceptedSeekSequence = seek?.sequence,
+                )
+                pausedSelection = choose(raw)
+                if (ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+                        raw, pausedSelection,
+                        newestFallbackIsZeroSeek = latest.fromSeek && latest.positionMs == 0L,
+                    )
+                ) {
+                    lastTimingSample = MeasuredClockSample(
+                        positionMs = raw, songId = songAtReadStart,
+                        sourcePlayer = WeakReference(source.player),
+                        observedAtMs = SystemClock.elapsedRealtime(),
+                        sequence = sequence, sampledWhilePaused = true,
+                    )
+                }
+            }
+            if (accepted) return pausedSelection
         }
         return clockEventGate.readIfCurrent(ticket, stillCurrent) { choose(raw) }
             // If an accepted seek invalidated the slow getter, reselect the
@@ -363,7 +439,10 @@ internal class ApplePlaybackHooks(
                     // Capture the generation *before* the potentially slow Exo
                     // getter. A seek, pause, or player switch invalidates it.
                     val source = playbackPositionSource
-                    val songAtReadStart = currentLyricsSongId() ?: currentMetadataId()
+                    val identityAtReadStart = playbackIdentitySnapshot()
+                    val songAtReadStart = ApplePlaybackSongIdentityPolicy.playbackSongId(
+                        identityAtReadStart,
+                    )
                     val ticket = clockEventGate.readTicket()
                     if (source != null) source.readPosition()?.let { position ->
                         var priorSample: MeasuredClockSample? = null
@@ -372,7 +451,9 @@ internal class ApplePlaybackHooks(
                             stillCurrent = {
                                 isActive && timelineAdvancing &&
                                     playbackPositionSource === source &&
-                                    (currentLyricsSongId() ?: currentMetadataId()) == songAtReadStart
+                                    ApplePlaybackSongIdentityPolicy.samePhysicalIdentity(
+                                        identityAtReadStart, playbackIdentitySnapshot(),
+                                    )
                             },
                         ) { sequence ->
                             priorSample = lastTimingSample

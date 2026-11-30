@@ -2,6 +2,7 @@ package io.github.proify.lyricon.amprovider.xposed
 
 import com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation
 import com.juren233.hyperlyricsenhanced.common.lyric.RomanizationPolicy
+import com.juren233.hyperlyricsenhanced.root.aitrans.AppleNativeReadingProjection
 import com.juren233.hyperlyricsenhanced.root.aitrans.JapaneseToHangul
 import com.juren233.hyperlyricsenhanced.root.aitrans.VerifiedJapaneseFragmentReading
 
@@ -220,6 +221,15 @@ internal object AppleNativeMultiWrapGeometryPolicy {
  * kana sequences remain indivisible; we never guess offsets by length.
  */
 internal object AppleInterleavedReadingPolicy {
+    /** A native cell may group prolonged marks with source separators. Those
+     * contribute no independent sound ONLY after a complete whole-Kana proof;
+     * decomposed voicing marks and other content must never be skipped. */
+    private fun silentKanaSourceFragment(fragment: String): Boolean =
+        fragment.isNotEmpty() && fragment.codePoints().allMatch { codePoint ->
+            codePoint == 'ー'.code || codePoint == 'ｰ'.code ||
+                !JapaneseToHangul.isLyricSourceContent(codePoint)
+        }
+
     /** An absent AI token map can still be recovered for literal kana, but
      * only when the *entire* reading is reproduced by the trusted converter.
      * Mixed Kanji/English and altered particle readings require real spans. */
@@ -248,7 +258,13 @@ internal object AppleInterleavedReadingPolicy {
                 appleLyricSourceKey(sourceText)
         ) return null
         val words = nativeWords.map { word ->
-            val reading = JapaneseToHangul.fromKana(word) ?: return null
+            val reading = JapaneseToHangul.fromKana(word)
+                ?: if (silentKanaSourceFragment(word)) {
+                    // A silent long mark or punctuation-only native word
+                    // still needs an override: an empty reading would let
+                    // Apple's native cell display the original glyph.
+                    AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL
+                } else return null
             LyricWordPronunciation(word, reading)
         }
         return words.takeIf {
@@ -258,8 +274,8 @@ internal object AppleInterleavedReadingPolicy {
     }
 
     /** A partial map is not a complete phonetic proof. The only exception
-     * is one Han-containing sound gap isolated by exact anchors; its actual
-     * row ownership is still checked against measured geometry in plan().
+     * is a Han-containing sound gap isolated by unique, exact anchors; each
+     * gap's actual row ownership is checked against geometry in plan().
      * Partial maps must not suppress independent full-kana transcription. */
     fun hasPotentialRowProjection(
         sourceText: String,
@@ -267,7 +283,7 @@ internal object AppleInterleavedReadingPolicy {
         spans: List<ApplePronunciationSourceToken>,
     ): Boolean = canDeriveKanaRows(sourceText, pronunciation) ||
         completeSourceReadingSpans(sourceText, pronunciation, spans) ||
-        recoverSingleHanGap(sourceText, pronunciation, spans) != null
+        recoverIsolatedHanGaps(sourceText, pronunciation, spans) != null
 
     private fun completeSourceReadingSpans(
         sourceText: String,
@@ -313,16 +329,70 @@ internal object AppleInterleavedReadingPolicy {
             sounds.toString() == pronunciation.filter(Char::isLetterOrDigit)
     }
 
-    /** Partial provider/dictionary anchors can locate the *one* otherwise
-     * unreadable Kanji gap by subtraction from the selected complete Hangul
-     * line. This is a visual-row proof only: the gap never gains fabricated
-     * per-word clocks, and it must occupy just one measured source row.
+    /** A repeated sound is only movable where the SOURCE has an unknown
+     * intervening gap. Adjacent source-backed tokens must occupy adjacent
+     * sounds, and an anchor at source offset zero must start the reading.
+     * Compare earliest/latest placements of those indivisible groups;
+     * no Han residual gains an inferred phonetic boundary or timestamp. */
+    private fun uniqueOrderedAnchorOffsets(
+        fullSound: String,
+        sourceAnchors: List<ApplePronunciationSourceToken>,
+        anchorSounds: List<String>,
+    ): List<Int>? {
+        if (anchorSounds.isEmpty() || sourceAnchors.size != anchorSounds.size ||
+            anchorSounds.any(String::isEmpty)
+        ) return null
+        val groups = mutableListOf<IntRange>()
+        var groupStart = 0
+        for (index in 1 until sourceAnchors.size) {
+            if (sourceAnchors[index].sourceStart == sourceAnchors[index - 1].sourceEnd)
+                continue
+            groups += (groupStart until index)
+            groupStart = index
+        }
+        groups += (groupStart until sourceAnchors.size)
+        val sounds = groups.map { group -> group.joinToString("") { anchorSounds[it] } }
+        val earliest = IntArray(groups.size)
+        val leadingSourceAnchor = sourceAnchors.first().sourceStart == 0
+        var cursor = 0
+        for (index in groups.indices) {
+            val sound = sounds[index]
+            val start = if (index == 0 && leadingSourceAnchor) 0
+                else fullSound.indexOf(sound, cursor)
+            if (!fullSound.startsWith(sound, start)) return null
+            earliest[index] = start
+            cursor = start + sound.length
+        }
+        cursor = fullSound.length
+        for (index in groups.indices.reversed()) {
+            if (index == 0 && leadingSourceAnchor) break
+            val sound = sounds[index]
+            val latest = fullSound.lastIndexOf(sound, cursor - sound.length)
+            if (latest != earliest[index]) return null
+            cursor = latest
+        }
+        return buildList {
+            groups.forEachIndexed { groupIndex, group ->
+                var offset = earliest[groupIndex]
+                for (index in group) {
+                    add(offset)
+                    offset += anchorSounds[index].length
+                }
+            }
+        }
+    }
+
+    /** Partial provider/dictionary anchors can locate otherwise unreadable
+     * Kanji gaps by subtraction from the selected complete Hangul line.
+     * Each gap must be separately bounded by unique, verified sound anchors
+     * and must occupy just one measured source row. A recovered gap never
+     * gains fabricated per-word clocks.
      *
-     * More than one missing source-letter interval, repeated sound anchors,
-     * an independently readable kana mismatch or an internal row crossing
-     * all remain unsplittable. The original anchors must name raw source
-     * substrings, not just offsets that happen to contain similar glyphs. */
-    private fun recoverSingleHanGap(
+     * Multiple unknown Kanji fragments *inside one gap*, genuinely ambiguous
+     * repeated sound anchors, mismatched literal Kana or a gap crossing
+     * visual rows remain unsplittable. Anchors must name raw source
+     * substrings, not just offsets. */
+    private fun recoverIsolatedHanGaps(
         sourceText: String,
         pronunciation: String,
         spans: List<ApplePronunciationSourceToken>,
@@ -335,10 +405,13 @@ internal object AppleInterleavedReadingPolicy {
         val fullSound = pronunciation.filter(Char::isLetterOrDigit)
         if (fullSound.isEmpty()) return null
         val sourceLetters = sourceLetterOffsets(sourceText)
+        val anchorSounds = spans.map { it.hangul.filter(Char::isLetterOrDigit) }
+        val anchorStarts = uniqueOrderedAnchorOffsets(fullSound, spans, anchorSounds)
+            ?: return null
 
         var sourceCursor = 0
         var soundCursor = 0
-        var recoveredGap = false
+        var recoveredGaps = 0
         val completed = ArrayList<ApplePronunciationSourceToken>(spans.size + 1)
 
         fun appendGap(sourceEnd: Int, soundEnd: Int): Boolean {
@@ -348,7 +421,7 @@ internal object AppleInterleavedReadingPolicy {
             }
             val sound = fullSound.substring(soundCursor, soundEnd)
             if (offsets.isEmpty()) return sound.isEmpty()
-            if (recoveredGap || sound.isEmpty()) return false
+            if (sound.isEmpty()) return false
             val fragment = sourceText.substring(sourceCursor, sourceEnd)
             var hasHan = false
             // The sole inferred visual row may contain Kana around Kanji,
@@ -396,11 +469,11 @@ internal object AppleInterleavedReadingPolicy {
                 }
             }
             completed += ApplePronunciationSourceToken(sourceCursor, sourceEnd, sound, fragment)
-            recoveredGap = true
+            recoveredGaps++
             return true
         }
 
-        for (span in spans) {
+        for ((index, span) in spans.withIndex()) {
             if (span.sourceStart < sourceCursor ||
                 span.sourceEnd <= span.sourceStart || span.sourceEnd > sourceText.length ||
                 !isSourceCodePointBoundary(sourceText, span.sourceStart) ||
@@ -411,20 +484,15 @@ internal object AppleInterleavedReadingPolicy {
                 !appleHasSpokenSourceBase(span.sourceText) ||
                 !appleOnlyHangulSoundLetters(span.hangul)
             ) return null
-            val anchorSound = span.hangul.filter(Char::isLetterOrDigit)
-            if (anchorSound.isEmpty()) return null
-            val anchorStart = fullSound.indexOf(anchorSound, soundCursor)
-            if (anchorStart < 0 ||
-                (span.sourceStart == sourceCursor && anchorStart != soundCursor) ||
-                (span.sourceStart > sourceCursor && anchorStart > soundCursor &&
-                    fullSound.indexOf(anchorSound, anchorStart + 1) >= 0)
-            ) return null
+            val anchorSound = anchorSounds[index]
+            val anchorStart = anchorStarts[index]
+            if (span.sourceStart == sourceCursor && anchorStart != soundCursor) return null
             if (!appendGap(span.sourceStart, anchorStart)) return null
             completed += span
             sourceCursor = span.sourceEnd
             soundCursor = anchorStart + anchorSound.length
         }
-        if (!appendGap(sourceText.length, fullSound.length) || !recoveredGap) return null
+        if (!appendGap(sourceText.length, fullSound.length) || recoveredGaps == 0) return null
         return completed.takeIf {
             completeSourceReadingSpans(sourceText, pronunciation, it)
         }
@@ -455,17 +523,24 @@ internal object AppleInterleavedReadingPolicy {
             ?: return null
         val rowNumber = visualRows.last()
         if (rowNumber == 0) return null
-        // A *sole terminal* internally wrapped cell cannot be split between
-        // its TextView.Layout lines, but that does not invalidate already
-        // measured, complete Flexbox rows above it. Place that cell's WHOLE
-        // verified reading only after the cell; never insert into its lines.
-        // Any earlier wrapped cell or terminal-row peer is still unsupported.
-        // Punctuation-only cells cannot establish an earlier/final sound row.
-        val firstWrapped = cells.indexOfFirst { it.nativeLineCount > 1 }
-        if (firstWrapped >= 0 && (firstWrapped != cells.lastIndex ||
-                visualRows[cells.lastIndex - 1] == rowNumber ||
-                sourceLetterOffsets(cells.last().text).isEmpty() ||
-                cells.dropLast(1).none { sourceLetterOffsets(it.text).isNotEmpty() })
+        // A wrapped TextView has NO insertion point between its internal
+        // Layout lines. The entire measured Flex row DOES have a boundary
+        // after its last native source cell, even if one wrapped child shares
+        // that row with a source peer. The verified whole-row Hangul follows
+        // ALL of those native cells; it never claims an invented intra-word
+        // or intra-TextView line split. The binder independently refuses an
+        // overlapping non-source native sibling after the Japanese prefix.
+        // Punctuation-only, long-vowel-only and standalone voicing-mark
+        // wraps cannot claim a sound from a different source peer. Mixed
+        // mark-only cells (dakuten + ー) are equally unspoken; code-point
+        // classification excludes both marks in one source scan.
+        val wrappedCells = cells.indices.filter { cells[it].nativeLineCount > 1 }
+        if (wrappedCells.any { index ->
+                !cells[index].text.codePoints().anyMatch { codePoint ->
+                    JapaneseToHangul.isSpokenSourceBase(codePoint) &&
+                        codePoint != 'ー'.code && codePoint != 'ｰ'.code
+                }
+            }
         ) return null
 
         // Map source UTF-16 character offsets to the corresponding measured
@@ -482,29 +557,45 @@ internal object AppleInterleavedReadingPolicy {
         }
         if (consumed != sourceLetters.size) return null
 
-        val sourceSpans = if (completeSourceReadingSpans(sourceText, pronunciation, spans)) {
-            spans
-        } else if (!canDeriveKanaRows(sourceText, pronunciation)) {
-            // A unique residual Kanji fragment may own its whole sound only
-            // when the *measured* native Flexbox keeps it on a single row.
-            recoverSingleHanGap(sourceText, pronunciation, spans, sourceRow) ?: return null
-        } else {
+        // A source-bearing prolonged-vowel mark may be the only content of a
+        // measured Flex row yet contribute zero independent Hangul letters.
+        // It must be accounted for without inventing a syllable or demanding
+        // a reading view under that silent row. Only exact whole-line Kana
+        // transcription can prove this exception.
+        val verifiedSilentSource = BooleanArray(sourceText.length)
+        val verifiedSilentRows = BooleanArray(rowNumber + 1)
+        val sourceSpans = if (canDeriveKanaRows(sourceText, pronunciation)) {
             // A run of kana belonging to a measured visual row is an exact
             // phonetic unit only if each independent conversion still joins
             // into the original pronunciation (digraph/final sound may not).
+            // This full-source proof outranks even a source-matched provider
+            // span that moved a Kana syllable into an adjacent measured row.
             val derived = (0..rowNumber).mapNotNull { row ->
                 val offsets = sourceLetters.filter { sourceRow[it] == row }
                 if (offsets.isEmpty()) return@mapNotNull null
                 val start = offsets.first()
                 val end = sourceCodePointEnd(sourceText, offsets.last())
                 val fragment = sourceText.substring(start, end)
-                val sound = JapaneseToHangul.fromKana(fragment) ?: return null
+                val sound = JapaneseToHangul.fromKana(fragment)
+                if (sound == null && silentKanaSourceFragment(fragment)) {
+                    verifiedSilentRows[row] = true
+                    offsets.forEach { verifiedSilentSource[it] = true }
+                    return@mapNotNull null
+                }
+                if (sound == null) return null
                 ApplePronunciationSourceToken(start, end, sound, fragment)
             }
             if (derived.joinToString("") { it.hangul.filter(Char::isLetterOrDigit) } !=
                 pronunciation.filter(Char::isLetterOrDigit)
             ) return null
             derived
+        } else if (completeSourceReadingSpans(sourceText, pronunciation, spans)) {
+            spans
+        } else {
+            // Individually anchored residual Kanji fragments may own their
+            // whole sounds only when EACH stays on one measured Flexbox row.
+            recoverIsolatedHanGaps(sourceText, pronunciation, spans, sourceRow)
+                ?: return null
         }
 
         val covered = BooleanArray(sourceText.length)
@@ -560,8 +651,19 @@ internal object AppleInterleavedReadingPolicy {
             previousSourceEnd = span.sourceEnd
             for (offset in segmentSourceLetters) covered[offset] = true
         }
-        if (readingCursor != readingLetters.size || sourceLetters.any { !covered[it] } ||
-            assigned.indices.any { row -> assigned[row].isEmpty() && row in sourceRow }
+        if (readingCursor != readingLetters.size ||
+            sourceLetters.any { !covered[it] && !verifiedSilentSource[it] } ||
+            assigned.indices.any { row ->
+                assigned[row].isEmpty() && row in sourceRow && !verifiedSilentRows[row]
+            }
+        ) return null
+
+        // A long-vowel mark such as ー has a source offset yet no independent
+        // Hangul. It must not make one wrapped pronunciation look like two
+        // spoken rows, or own an apparently wrapped row without a reading.
+        val spokenRows = assigned.indices.filter { assigned[it].isNotEmpty() }
+        if (wrappedCells.any { index -> assigned[visualRows[index]].isEmpty() } ||
+            (wrappedCells.isNotEmpty() && spokenRows.size == 1)
         ) return null
 
         val result = mutableListOf<AppleInterleavedReadingRow>()
@@ -607,7 +709,7 @@ internal object AppleInterleavedReadingPolicy {
 
 /** Project a single native TextView's *measured* internal soft lines into the
  * same source↔reading rows used by flexbox wraps. A partial source map may
- * recover only one Han gap contained wholly within ONE actual Layout line;
+ * recover separately anchored Han gaps each within ONE actual Layout line;
  * the soft-wrap painter still requires every Layout line to have its own
  * row before reserving native line spacing. The caller must
  * supply TextView.Layout's UTF-16 lineStart/lineEnd offsets, never estimates

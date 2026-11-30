@@ -12,6 +12,14 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 
+/** Numeric-only decision: do not grant ownership to an outgoing song's rows
+ * merely because the new presentation callback already returned. */
+internal enum class AppleLyricsViewportBindResult(val code: Int) {
+    ADMITTED(0),
+    REJECTED_PRIOR_VISIT(1),
+    DEFERRED_ATTACHED_ROWS(2),
+}
+
 /**
  * Owns the state of one Apple lyrics scroll/presentation transition.
  *
@@ -56,15 +64,17 @@ internal class AppleLyricsScrollPresentationState {
     private var viewportAdapter = WeakReference<Any>(null)
 
     @Synchronized
-    fun bindPresentedViewport(host: Any, adapter: Any, songId: String, hasAttachedRows: Boolean) {
+    fun bindPresentedViewport(
+        host: Any, adapter: Any, songId: String, hasAttachedRows: Boolean,
+    ): AppleLyricsViewportBindResult {
         val current = AdapterVisit(songId, visit)
         val owner = adapterVisits[adapter]
         if (owner == null) {
             // Unknown, already populated adapters may still be showing the previous song.
-            if (hasAttachedRows) return
+            if (hasAttachedRows) return AppleLyricsViewportBindResult.DEFERRED_ATTACHED_ROWS
             adapterVisits[adapter] = current
         } else if (owner != current) {
-            return
+            return AppleLyricsViewportBindResult.REJECTED_PRIOR_VISIT
         }
         if (viewportHost.get() !== host) {
             snapshot = null
@@ -73,6 +83,7 @@ internal class AppleLyricsScrollPresentationState {
         }
         viewportHost = WeakReference(host)
         viewportAdapter = WeakReference(adapter)
+        return AppleLyricsViewportBindResult.ADMITTED
     }
 
     @Synchronized
@@ -165,10 +176,23 @@ internal class AppleLyricsScrollPresentationState {
 
     @Synchronized
     fun cancelRestoreForUserDrag(host: Any): PendingRestore? {
-        val pending = pendingRestore ?: return null
-        if (pending.host.get() !== host) return null
-        pendingRestore = null
-        presentationInFlight = false
+        val pending = pendingRestore
+        if (pending != null) {
+            if (pending.host.get() !== host) return null
+            pendingRestore = null
+            presentationInFlight = false
+        } else if (viewportHost.get() !== host ||
+            preservedTopSnapshotSongId == null ||
+            preservedTopSnapshotSongId != snapshotSongId
+        ) {
+            // A completed failed restore no longer has a listener, but its
+            // protected positive anchor still belongs to this exact host.
+            // A drag of an unrelated host cannot revoke that snapshot.
+            return null
+        }
+        // The user deliberately browsed, even if the first visible row is
+        // still zero. That intent outranks a failed restore's old anchor.
+        // Do not clear the adapter visit or another live presentation gate.
         preservedTopSnapshotSongId = null
         snapshot = null
         snapshotSongId = null

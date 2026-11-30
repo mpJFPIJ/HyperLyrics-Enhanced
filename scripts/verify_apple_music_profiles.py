@@ -4,6 +4,10 @@
 Apple Music Hook 档案与语义契约离线 APK 校验工具。
 Copyright 2026 juren233
 Licensed under the Apache License, Version 2.0
+
+This legacy table covers only Apple Music 6.5.2. A nonzero exit status
+means the selected APK failed verification or the requested version is unknown.
+For newer exported profiles use verify_apple_music_profile_export.py.
 """
 
 import argparse
@@ -536,19 +540,30 @@ def main():
     parser.add_argument("--json", action="store_true", help="Output results in JSON format")
     args = parser.parse_args()
 
+    if args.version != "6.5.2":
+        print(f"Unsupported Apple Music version: {args.version}; only the 6.5.2 "
+              "legacy hook profile is defined. Use the current exported-profile "
+              "verifier for other versions.", file=sys.stderr)
+        return 2
+
     if not args.apk:
+        if args.json:
+            print("--json requires --apk to produce a verified result", file=sys.stderr)
+            return 2
         print("[Offline Verifier] No APK provided. Use --apk <path_to_apk> to verify against real APK.")
         print(f"[Offline Verifier] Target version: {args.version}")
         print(f"[Offline Verifier] Configured Hook Points: {len(KNOWN_TARGETS_6_5_2)}")
-        sys.exit(0)
+        return 0
 
     if not os.path.isfile(args.apk):
         print(f"Error: APK file not found at {args.apk}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Loading DEX files from {args.apk}...")
+    if not args.json:
+        print(f"Loading DEX files from {args.apk}...")
     dex_ctx = ApkDexContext(args.apk)
-    print(f"Loaded {len(dex_ctx.classes)} classes from DEX.")
+    if not args.json:
+        print(f"Loaded {len(dex_ctx.classes)} classes from DEX.")
 
     results = []
     for hook_point, spec in KNOWN_TARGETS_6_5_2.items():
@@ -557,7 +572,7 @@ def main():
 
     if args.json:
         print(json.dumps(results, indent=2))
-        return
+        return 0 if all(result["status"] == "exact" for result in results) else 1
 
     print("\n=== Verification Report ===")
     exact_count = sum(1 for r in results if r["status"] == "exact")
@@ -565,7 +580,8 @@ def main():
     for r in results:
         status_sym = "✅" if r["status"] == "exact" else "❌"
         print(f"{status_sym} [{r['status'].upper()}] {r['hook_point']}: {r['target']} ({r.get('reason') or r.get('details')})")
+    return 0 if exact_count == len(results) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

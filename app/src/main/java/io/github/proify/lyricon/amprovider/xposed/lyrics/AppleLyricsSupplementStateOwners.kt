@@ -131,10 +131,18 @@ internal class AppleLyricsPronunciationState {
             if (source.isBlank() || source in ambiguousLineWideSources) return@synchronized
             val previous = lineWideBySource[source]
             if (previous != null &&
-                (previous.pronunciation != payload.pronunciation || previous.rawSourceKey != raw)
+                (previous.pronunciation != payload.pronunciation ||
+                    previous.rawSourceKey != raw ||
+                    previous.lineKey != payload.lineKey ||
+                    previous.lineBeginMs != payload.lineBeginMs ||
+                    previous.lineEndMs != payload.lineEndMs)
             ) {
                 lineWideBySource.remove(source)
                 displayKeyByRawSource.remove(previous.rawSourceKey)
+                // Even identical/empty word vectors do not identify two
+                // appearances of a chorus. A different native line window
+                // revokes SOURCE-only lookup; each observed holder retains
+                // its own exact payload and timing occurrence.
                 ambiguousLineWideSources.add(source)
             } else {
                 displayKeyByRawSource[raw] = source
@@ -160,6 +168,16 @@ internal class AppleLyricsPronunciationState {
                 }
             }
         }
+    }
+
+    /** A late render failure is proven only for the current adapter holder.
+     * Never publish its reading to the global source cache: repeated chorus
+     * text in another holder has its own clock and presentation generation. */
+    fun rememberLateLineWideForHolder(
+        payload: AppleLineWidePronunciationPayload,
+        holder: Any,
+    ) {
+        lineWideByHolder[holder] = payload
     }
 
     fun lineWideForHolder(

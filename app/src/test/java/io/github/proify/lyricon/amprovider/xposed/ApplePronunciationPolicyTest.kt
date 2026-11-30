@@ -11,6 +11,37 @@ import org.junit.Test
 
 class ApplePronunciationPolicyTest {
     @Test
+    fun `exact whole kana source outranks misleading optional native phonetic spans`() {
+        val misleading = listOf(
+            com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation("あ", "아이"),
+            com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation("いう", "우"),
+        )
+        val selected = ApplePronunciationPolicy.preferExactWholeKanaWords(
+            "あいう", listOf("あ", "いう"), "아이우", misleading,
+        )
+        assertEquals(listOf("아", "이우"), selected?.map { it.hangul })
+        assertEquals(listOf("아", "이우"), ApplePronunciationPolicy.verifiedNativeSegments(
+            "아이우", listOf("あ", "いう"), selected,
+        ))
+
+        // An actual cross-cell Kana contraction still needs its verified
+        // provider map; isolated Kana conversions cannot invent that split.
+        val splitDigraph = listOf(
+            com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation("き", "키"),
+            com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation("ゃ", "야"),
+        )
+        assertEquals(splitDigraph, ApplePronunciationPolicy.preferExactWholeKanaWords(
+            "きゃ", listOf("き", "ゃ"), "캬", splitDigraph,
+        ))
+        assertNull(ApplePronunciationPolicy.verifiedNativeSegments(
+            "캬", listOf("き", "ゃ"), splitDigraph,
+        ))
+        assertNull(ApplePronunciationPolicy.preferExactWholeKanaWords(
+            "愛の野原", listOf("愛", "の", "野原"), "아이노하라", null,
+        ))
+    }
+
+    @Test
     fun `fully verified reading prefers Apple native word pronunciation cells`() {
         val words = listOf(
             com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation("君", "키미"),
@@ -276,6 +307,35 @@ class ApplePronunciationPolicyTest {
                 mainWordTexts = listOf("君", "の", "名", "は"),
             ),
         )
+    }
+
+    @Test fun `orphan Hangul jamo never enters the legacy Latin timed word renderer`() {
+        // Old cached AI reading may still contain a standalone ㄴ for ん.
+        // Reject that *whole malformed reading* rather than distributing its
+        // syllables by Japanese word weights on Apple's real native clocks.
+        val malformed = "코이와즈라이 바라바라 ㄴ 나루"
+        assertEquals(ApplePronunciationPresentationMode.HIDDEN,
+            ApplePronunciationPolicy.presentationMode(
+                malformed, false, listOf("恋", "煩", "なる"), null,
+            ))
+        assertEquals(emptyList<String>(), ApplePronunciationPolicy.displaySegments(
+            malformed, listOf("恋", "煩", "なる"),
+        ))
+        assertEquals(ApplePronunciationPresentationMode.HIDDEN,
+            ApplePronunciationPolicy.presentationMode(
+                "ㄴ", false, listOf("ん"), null,
+            ))
+        // A flag claiming official timed words cannot legalize a corrupt
+        // reading. Refuse the payload before considering clock provenance.
+        assertEquals(ApplePronunciationPresentationMode.HIDDEN,
+            ApplePronunciationPolicy.presentationMode(
+                malformed, true, listOf("恋", "煩", "なる"), null,
+            ))
+        // Legacy Latin pronunciation must keep its existing rendering path.
+        assertEquals(ApplePronunciationPresentationMode.LEGACY_LATIN,
+            ApplePronunciationPolicy.presentationMode(
+                "Kimi no na wa", false, listOf("君", "の", "名", "は"), null,
+            ))
     }
 
     @Test

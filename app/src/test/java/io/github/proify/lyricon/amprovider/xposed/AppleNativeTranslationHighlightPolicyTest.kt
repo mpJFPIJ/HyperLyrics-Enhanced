@@ -8,6 +8,299 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppleNativeTranslationHighlightPolicyTest {
+    @Test fun lateNativeTranslationLayoutRebindsOnlyWhenTheMeaningTreeChanges() {
+        // A real holder can finish binding before its native translation
+        // TextView settles. The old 24/96/220-ms retries are already spent.
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 11)
+        assertEquals(AppleTranslationLateLayoutDecision.IGNORE, gate.observe(11, true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(12, true))
+        assertEquals(0, gate.rebindCount) // A queued operation is not an attempted bind.
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(AppleTranslationLateLayoutDecision.IGNORE, gate.observe(12, true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(13, true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(2, gate.rebindCount)
+        assertFalse(gate.isExhausted)
+    }
+
+    @Test fun lateNativeTranslationRecoveryIsFiniteAndRevokedOwnershipStopsIt() {
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 1)
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(2, true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(3, true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(4, true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(5, true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertTrue(gate.isExhausted)
+        assertEquals(AppleTranslationLateLayoutDecision.STOP, gate.observe(6, true))
+
+        val stale = AppleTranslationLateLayoutRetryGate(initialFingerprint = 9)
+        assertEquals(AppleTranslationLateLayoutDecision.STOP, stale.observe(10, false))
+        assertEquals(AppleTranslationLateLayoutDecision.STOP, stale.observe(11, true))
+    }
+
+    @Test fun prefetchedHolderGetsOneRealBindWhenItFinallyAttaches() {
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 9)
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.onAttach(true))
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(1, gate.rebindCount)
+        assertEquals(AppleTranslationLateLayoutDecision.IGNORE, gate.observe(9, true))
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.observe(10, true))
+        assertEquals(AppleTranslationLateLayoutDecision.STOP,
+            AppleTranslationLateLayoutRetryGate(9).onAttach(false))
+    }
+
+    @Test fun queuedLateRebindDoesNotConsumeAnotherAttachAttempt() {
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 9)
+        assertEquals(AppleTranslationLateLayoutDecision.IGNORE,
+            gate.onAttach(owned = true, rebindAlreadyQueued = true))
+        assertEquals(0, gate.rebindCount)
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND,
+            gate.onAttach(owned = true, rebindAlreadyQueued = false))
+        assertEquals(0, gate.rebindCount)
+        assertTrue(gate.beginRebind(attached = true, owned = true))
+        assertEquals(1, gate.rebindCount)
+        assertFalse(gate.isExhausted)
+    }
+
+    @Test fun detachedBeforePostedCallbackPreservesEveryActualRebindAttempt() {
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 21)
+        repeat(4) {
+            assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.onAttach(true))
+            assertFalse(gate.beginRebind(attached = false, owned = true))
+            assertEquals(0, gate.rebindCount)
+            assertFalse(gate.isExhausted)
+        }
+        repeat(4) { index ->
+            assertEquals(AppleTranslationLateLayoutDecision.REBIND, gate.onAttach(true))
+            assertTrue(gate.beginRebind(attached = true, owned = true))
+            assertEquals(index + 1, gate.rebindCount)
+        }
+        assertTrue(gate.isExhausted)
+        assertEquals(AppleTranslationLateLayoutDecision.STOP, gate.onAttach(true))
+        assertFalse(gate.beginRebind(attached = true, owned = true))
+
+        val revoked = AppleTranslationLateLayoutRetryGate(initialFingerprint = 3)
+        assertEquals(AppleTranslationLateLayoutDecision.REBIND, revoked.onAttach(true))
+        assertFalse(revoked.beginRebind(attached = true, owned = false))
+        assertTrue(revoked.isExhausted)
+        assertEquals(0, revoked.rebindCount)
+    }
+
+    @Test fun blankRowWakesOnlyOnSameOccurrenceVerifiedNonblankGetter() {
+        val adapter = Any()
+        val recycledAdapter = Any()
+        fun eligible(
+            pendingSongId: String = "song-a", pendingRevision: Long = 12L,
+            pendingPosition: Int = 5, pendingAdapter: Any? = adapter,
+            getterSongId: String? = "song-a", getterRevision: Long = 12L,
+            getterPosition: Int? = 5, getterAdapter: Any? = adapter,
+        ) = AppleTranslationGetterWakePolicy.shouldWake(
+            pendingSongId, pendingRevision, pendingPosition, pendingAdapter,
+            getterSongId, getterRevision, getterPosition, getterAdapter,
+        )
+        assertTrue(eligible())
+        // The holder identity and the later source check still apply when
+        // Apple's late getter omitted optional adapter metadata.
+        assertTrue(eligible(getterPosition = null, getterAdapter = null))
+        assertFalse(eligible(getterSongId = null))
+        assertFalse(eligible(getterSongId = "song-b"))
+        assertFalse(eligible(getterRevision = 13L))
+        assertFalse(eligible(getterPosition = 6))
+        assertFalse(eligible(getterAdapter = recycledAdapter))
+        assertFalse(eligible(pendingAdapter = null))
+        assertFalse(eligible(pendingPosition = -1))
+        assertFalse(eligible(pendingSongId = ""))
+    }
+
+    @Test fun staleNativeGetterBindingCannotClaimAnotherSongsMeaningOccurrence() {
+        val staleHolder = Any()
+        val oldAdapter = Any()
+        val staleBind = AppleLyricsBindingDiagnosticContext(
+            songId = "song-a", adapterClass = "LyricsAdapter", adapterIdentity = 17,
+            methodName = "onBind", holder = staleHolder, position = 5,
+            translationEnabled = true, pronunciationEnabled = true,
+            adapterInstance = oldAdapter, presentationRevision = 8L,
+        )
+        // The getter's presentation is B/9, but its thread-local adapter
+        // binding still belongs to A/8. Equal chorus text is not provenance.
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            staleBind, "song-b", 9L, "song-b", 9L, restoredOwner = false,
+        ))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            staleBind, "song-a", 9L, "song-a", 9L, restoredOwner = false,
+        ))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            staleBind, "song-a", 8L, "song-b", 8L, restoredOwner = false,
+        ))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            staleBind, "song-a", 8L, "song-a", 9L, restoredOwner = false,
+        ))
+    }
+
+    @Test fun nativeGetterMeaningNeedsMatchingHolderOrExactRestoredNativeOwner() {
+        fun binding(holder: Any?, adapter: Any?, position: Int?) =
+            AppleLyricsBindingDiagnosticContext(
+                songId = "song-a", adapterClass = "LyricsAdapter", adapterIdentity = 17,
+                methodName = "onBind", holder = holder, position = position,
+                translationEnabled = true, pronunciationEnabled = true,
+                adapterInstance = adapter, presentationRevision = 8L,
+            )
+        fun allowed(context: AppleLyricsBindingDiagnosticContext?, restored: Boolean = false) =
+            AppleTranslationGetterProvenancePolicy.canRemember(
+                context, "song-a", 8L, "song-a", 8L, restored,
+            )
+        // A holder-only late bind still has independently scoped ownership.
+        assertTrue(allowed(binding(holder = Any(), adapter = null, position = null)))
+        assertTrue(allowed(binding(holder = null, adapter = Any(), position = 5)))
+        assertFalse(allowed(binding(holder = null, adapter = Any(), position = -1)))
+        assertFalse(allowed(binding(holder = null, adapter = null, position = 5)))
+        assertFalse(allowed(null))
+        assertTrue(allowed(null, restored = true))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            null, "song-a", 8L, "song-b", 8L, restoredOwner = true,
+        ))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            null, "song-a", 8L, "song-a", 9L, restoredOwner = true,
+        ))
+        assertFalse(AppleTranslationGetterProvenancePolicy.canRemember(
+            binding(holder = Any(), adapter = null, position = null),
+            "song-a", 8L, "song-b", 8L, restoredOwner = true,
+        ))
+    }
+
+    @Test fun unscopedNativeGetterNeedsExactPreviouslyBoundLineAndLiveGeneration() {
+        val recorded = AppleTranslationNativeLineStamp(
+            songId = "song-a", revision = 12L, sourceText = "言葉",
+            beginMs = 1_000L, endMs = 2_500L,
+        )
+        fun eligible(
+            actual: AppleTranslationNativeLineStamp = recorded,
+            sameGeneration: Boolean = true, sameHolderRoot: Boolean = true,
+            ambiguous: Boolean = false,
+        ) = AppleTranslationNativeLineProvenancePolicy.canRestore(
+            recorded, actual, sameGeneration, sameHolderRoot, ambiguous,
+        )
+        assertTrue(eligible())
+        assertFalse(eligible(actual = recorded.copy(songId = "song-b")))
+        assertFalse(eligible(actual = recorded.copy(revision = 13L)))
+        assertFalse(eligible(actual = recorded.copy(sourceText = "言葉!")))
+        assertFalse(eligible(actual = recorded.copy(beginMs = 1_001L)))
+        assertFalse(eligible(actual = recorded.copy(endMs = 2_501L)))
+        assertFalse(eligible(sameGeneration = false))
+        assertFalse(eligible(sameHolderRoot = false))
+        assertFalse(eligible(ambiguous = true))
+        assertFalse(eligible(actual = recorded.copy(sourceText = "")))
+    }
+
+    @Test fun sharedNativeLineInstanceNeverBorrowsAnotherHolderOccurrence() {
+        val holder = Any()
+        val recycledHolder = Any()
+        val adapter = Any()
+        assertTrue(AppleTranslationNativeLineProvenancePolicy.sameOccurrence(
+            holder, adapter, 4, holder, adapter, 4,
+        ))
+        assertFalse(AppleTranslationNativeLineProvenancePolicy.sameOccurrence(
+            holder, adapter, 4, recycledHolder, adapter, 4,
+        ))
+        assertFalse(AppleTranslationNativeLineProvenancePolicy.sameOccurrence(
+            holder, adapter, 4, holder, Any(), 4,
+        ))
+        assertFalse(AppleTranslationNativeLineProvenancePolicy.sameOccurrence(
+            holder, adapter, 4, holder, adapter, 5,
+        ))
+    }
+
+    @Test fun plainUntranslatedSourceNeverArmsLateKoreanMeaningLayoutObserver() {
+        assertFalse(AppleTranslationLateWatchArmPolicy.shouldWatch(
+            retry = 3, attached = true, presentationKnown = true,
+            contextKnown = false, namedMeaningPresent = false,
+            readableSource = true, adapterKnown = true, positionKnown = true,
+        ))
+        assertFalse(AppleTranslationLateWatchArmPolicy.shouldWatch(
+            retry = 0, attached = false, presentationKnown = true,
+            contextKnown = false, namedMeaningPresent = false,
+            readableSource = false, adapterKnown = true, positionKnown = true,
+        ))
+    }
+
+    @Test fun lateObserverRequiresAGetterContextOrVisibleNativeMeaningAndSourceOwnership() {
+        fun allowed(
+            retry: Int = 3, attached: Boolean = true,
+            presentationKnown: Boolean = true, contextKnown: Boolean = false,
+            namedMeaningPresent: Boolean = true, readableSource: Boolean = true,
+            adapterKnown: Boolean = true, positionKnown: Boolean = true,
+        ) = AppleTranslationLateWatchArmPolicy.shouldWatch(
+            retry, attached, presentationKnown, contextKnown,
+            namedMeaningPresent, readableSource, adapterKnown, positionKnown,
+        )
+        assertTrue(allowed(contextKnown = true, namedMeaningPresent = false,
+            readableSource = false))
+        assertTrue(allowed())
+        assertTrue(allowed(retry = 0, attached = false))
+        assertFalse(allowed(presentationKnown = false))
+        assertFalse(allowed(namedMeaningPresent = false))
+        assertFalse(allowed(readableSource = false))
+        assertFalse(allowed(adapterKnown = false))
+        assertFalse(allowed(positionKnown = false))
+        assertFalse(allowed(contextKnown = true, adapterKnown = false))
+        assertFalse(allowed(retry = 0, attached = true))
+        assertFalse(allowed(retry = 4))
+    }
+
+    @Test fun unchangedNativeMeaningLayoutCannotKeepAWatchAliveIndefinitely() {
+        val gate = AppleTranslationLateLayoutRetryGate(initialFingerprint = 7)
+        repeat(47) {
+            assertEquals(AppleTranslationLateLayoutDecision.IGNORE, gate.observe(7, true))
+        }
+        assertEquals(AppleTranslationLateLayoutDecision.STOP, gate.observe(7, true))
+        assertTrue(gate.isExhausted)
+    }
+
+    @Test fun missingMeaningFocusDistinguishesNoBoundRowFromVerifiedUntranslatedSibling() {
+        val meaning = listOf(AppleTranslationFocusCandidate(4, 1_000L, 2_400L))
+        assertEquals(AppleTranslationFocusMissReason.VERIFIED_OTHER_ROW,
+            AppleTranslationFocusMissPolicy.classify(meaning, 1_900L, 5))
+        assertEquals(AppleTranslationFocusMissReason.UNVERIFIED_NATIVE_SIBLING,
+            AppleTranslationFocusMissPolicy.classify(meaning, 1_900L, null, setOf(4, 5)))
+        assertEquals(AppleTranslationFocusMissReason.NO_TIMED_ROW,
+            AppleTranslationFocusMissPolicy.classify(meaning, 2_400L, null))
+        assertEquals(AppleTranslationFocusMissReason.UNKNOWN_POSITION,
+            AppleTranslationFocusMissPolicy.classify(
+                listOf(AppleTranslationFocusCandidate(null, 1_000L, 2_400L)), 1_900L, null,
+            ))
+        assertEquals(AppleTranslationFocusMissReason.PAINT_OWNER_REVOKED,
+            AppleTranslationFocusMissPolicy.classify(
+                listOf(AppleTranslationFocusCandidate(4, 1_000L, 2_400L, false)),
+                1_900L, 4,
+            ))
+        assertEquals(AppleTranslationFocusMissReason.AMBIGUOUS_TIMED_ROWS,
+            AppleTranslationFocusMissPolicy.classify(
+                listOf(meaning[0], meaning[0].copy(adapterPosition = 5)),
+                1_900L, null,
+            ))
+        assertNull(AppleTranslationFocusMissPolicy.classify(meaning, 1_900L, 4))
+        // A stale unrelated native-active row is not a veto; the verified
+        // source clock can still pick the meaning, so this is not a miss.
+        assertNull(AppleTranslationFocusMissPolicy.classify(meaning, 1_900L, null, setOf(9)))
+    }
+
+    @Test fun focusMissReportsRevokedNativeActivePainterNotLaterUncorroboratedRow() {
+        val rows = listOf(
+            AppleTranslationFocusCandidate(4, 1_000L, 2_500L, paintOwned = false),
+            AppleTranslationFocusCandidate(5, 1_500L, 2_500L, paintOwned = true),
+        )
+        assertNull(AppleTranslationFocusPolicy.select(rows, setOf(4), 1_800L))
+        assertEquals(AppleTranslationFocusMissReason.PAINT_OWNER_REVOKED,
+            AppleTranslationFocusMissPolicy.classify(rows, 1_800L, null, setOf(4)))
+        // The later row is a valid focus if Apple's active set instead
+        // confirms it. The diagnostic must not invent a missing focus.
+        assertEquals(1, AppleTranslationFocusPolicy.select(rows, setOf(5), 1_800L))
+        assertNull(AppleTranslationFocusMissPolicy.classify(rows, 1_800L, null, setOf(5)))
+    }
+
     @Test fun detachedMeaningPainterParksForSameHolderReattachButRetiresWhenRevoked() {
         assertTrue(AppleTranslationDetachedPulsePolicy.mayPark(
             running = true, stillOwned = true, textIntact = true,
@@ -210,6 +503,17 @@ class AppleNativeTranslationHighlightPolicyTest {
         assertNull(AppleTranslationFocusPolicy.select(rows, null, null))
     }
 
+    @Test fun noClockCannotChooseSoleMeaningWhenOtherNativeSourceIsActive() {
+        val onlyMeaning = listOf(AppleTranslationFocusCandidate(4, 1_000L, 2_100L))
+        // Both source holders are active, but only 4 has a Korean painter.
+        // Without a player clock that is not proof that 4 is being sung.
+        assertNull(AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4, 5), null))
+        assertEquals(0, AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4), null))
+        assertNull(AppleTranslationFocusPolicy.select(onlyMeaning, emptySet(), null))
+        // Valid timing still arbitrates despite an ambiguous host active set.
+        assertEquals(0, AppleTranslationFocusPolicy.select(onlyMeaning, setOf(4, 5), 1_500L))
+    }
+
     @Test fun seekImmediatelyMovesMeaningEvenBeforeHostActiveSetRefreshes() {
         val rows = listOf(
             AppleTranslationFocusCandidate(11, 1_000L, 1_800L),
@@ -316,6 +620,36 @@ class AppleNativeTranslationHighlightPolicyTest {
         val owners = AppleNativeTranslationHighlightPolicy.paintOwners(
             lineActive = true,
             foregroundReady = false,
+        )
+        assertTrue(owners.nativeVisible)
+        assertFalse(owners.foregroundVisible)
+    }
+
+    @Test fun `every wrapped meaning fragment must be drawable before native alpha is hidden`() {
+        fun ready(
+            attached: Boolean = true,
+            shown: Boolean = true,
+            width: Int = 100,
+            height: Int = 24,
+            lineCount: Int = 1,
+            transformSupported: Boolean = true,
+        ) = AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+            attached, shown, width, height, lineCount, transformSupported,
+        )
+
+        assertTrue(ready())
+        assertTrue(ready(lineCount = 3)) // legitimate wrapped meaning
+        assertFalse(ready(attached = false)) // recycled/temporarily detached
+        assertFalse(ready(shown = false)) // a hidden native Flex sibling
+        assertFalse(ready(width = 0))
+        assertFalse(ready(height = 0))
+        assertFalse(ready(lineCount = 0)) // not laid out despite nonzero size
+        assertFalse(ready(transformSupported = false)) // scaled/rotated native Flex
+
+        val fragments = listOf(ready(), ready(shown = false), ready())
+        assertFalse(fragments.all { it })
+        val owners = AppleNativeTranslationHighlightPolicy.paintOwners(
+            lineActive = true, foregroundReady = fragments.all { it },
         )
         assertTrue(owners.nativeVisible)
         assertFalse(owners.foregroundVisible)
@@ -852,10 +1186,29 @@ class AppleNativeTranslationHighlightPolicyTest {
     @Test fun recycledTranslationViewCannotRestoreOrRecolorAnUnrelatedLyric() {
         val controlledText: CharSequence = StringBuilder("안 돼")
         assertTrue(AppleNativeTranslationHighlightPolicy.isStillBound(
-            controlledText, controlledText,
+            controlledText, controlledText, controlledText.toString(),
         ))
         assertFalse(AppleNativeTranslationHighlightPolicy.isStillBound(
-            controlledText, StringBuilder("다음 가사"),
+            controlledText, StringBuilder("다음 가사"), controlledText.toString(),
+        ))
+    }
+
+    @Test fun inPlaceNativeMeaningTextMutationCannotBorrowOldPaintOwner() {
+        // A Spanned/Spannable text object can change its characters without
+        // TextView.setText assigning a different CharSequence identity.
+        // The old strict-object-identity check would incorrectly accept it.
+        val mutableText = StringBuilder("나의 노래")
+        val controlledSnapshot = mutableText.toString()
+        assertTrue(AppleNativeTranslationHighlightPolicy.isStillBound(
+            mutableText, mutableText, controlledSnapshot,
+        ))
+        mutableText.replace(0, mutableText.length, "다른 가사")
+        assertTrue(mutableText === mutableText) // identity alone still matches
+        assertFalse(AppleNativeTranslationHighlightPolicy.isStillBound(
+            mutableText, mutableText, controlledSnapshot,
+        ))
+        assertFalse(AppleNativeTranslationHighlightPolicy.isStillBound(
+            mutableText, StringBuilder("나의 노래"), controlledSnapshot,
         ))
     }
     @Test fun noSourceWordOrReadingViewMayBeMistakenForTranslatedMeaning() {

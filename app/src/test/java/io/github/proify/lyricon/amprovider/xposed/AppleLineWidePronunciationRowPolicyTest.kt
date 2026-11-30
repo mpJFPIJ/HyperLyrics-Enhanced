@@ -32,6 +32,72 @@ class AppleLineWidePronunciationRowPolicyTest {
         ))
     }
 
+    @Test fun earlierWrappedSourceCellMustAlsoExcludeTrailingNativeFlexPeers() {
+        val source = listOf(0 to 90, 100 to 142)
+        val lines = listOf(2, 1) // terminal source cell is NOT wrapped
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lines, listOf(20 to 60),
+            ))
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lines, listOf(80 to 130),
+            ))
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lines, listOf(150 to 150),
+            ))
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lines, listOf(150 to 180),
+            ))
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lines, emptyList(),
+            ))
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, listOf(2), emptyList(),
+            ))
+        // No internal source wrap means the existing ordinary-row rule
+        // remains unchanged even with native children following its prefix.
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, listOf(1, 1), listOf(20 to 60),
+            ))
+    }
+
+    @Test fun peerSharedWrappedRowGuardsItsTallestSourceChildAgainstTrailingNative() {
+        // The terminal Japanese word in row 1 is single-line but taller than
+        // the neighboring wrapped word. The whole row ends at y=145, NOT
+        // at the wrapped word's y=110.
+        val source = listOf(0 to 40, 50 to 110, 80 to 145)
+        val lineCounts = listOf(1, 2, 1)
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lineCounts, listOf(120 to 160),
+            ))
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lineCounts, listOf(145 to 170),
+            ))
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                source, lineCounts, emptyList(),
+            ))
+    }
+
+    @Test fun inlineSoftWrapRequiresTheSameNativeSiblingIsolationAsInterleaving() {
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                listOf(0 to 40), listOf(2), listOf(0 to 20),
+            ))
+        assertTrue(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                listOf(0 to 40), listOf(2), listOf(40 to 60),
+            ))
+    }
+
     @Test fun `native Japanese source font discovery includes supplementary Han`() {
         assertTrue(AppleLineWidePronunciationRowPolicy.containsJapaneseSourceScript("𠮟"))
         assertTrue(AppleLineWidePronunciationRowPolicy.containsJapaneseSourceScript("𠮟る"))
@@ -302,6 +368,91 @@ class AppleLineWidePronunciationRowPolicyTest {
             gate(matching = false))
     }
 
+    @Test fun `reused grouped fallback resamples only when source geometry settles or changes`() {
+        val pending = AppleLineWideFallbackProbeSignature(
+            sourceMeasure = AppleNativeSourceMeasureKey(
+                flexWidth = 0, contentWidth = 0,
+                sourceCellWidths = listOf(0, 0),
+                sourceTextSizes = listOf(40f, 40f),
+                sourceCellVisualRows = null,
+            ),
+            geometryPending = true,
+            sourceCellHeights = listOf(0, 0),
+            nativeWordLayoutLines = listOf(0, 0),
+            nativeWordWidths = listOf(0, 0),
+            nativeWordLineEnds = listOf(emptyList(), emptyList()),
+        )
+        val settled = pending.copy(
+            sourceMeasure = pending.sourceMeasure.copy(
+                flexWidth = 720, contentWidth = 720,
+                sourceCellWidths = listOf(340, 330),
+                sourceCellVisualRows = listOf(0, 1),
+            ),
+            geometryPending = false,
+            sourceCellHeights = listOf(40, 40),
+            nativeWordLayoutLines = listOf(1, 1),
+            nativeWordWidths = listOf(340, 330),
+            nativeWordLineEnds = listOf(listOf(2), listOf(2)),
+        )
+        fun shouldRecord(
+            previous: AppleLineWideFallbackProbeSignature?,
+            current: AppleLineWideFallbackProbeSignature = settled,
+            interleaved: Boolean = false,
+            inlineVisible: Boolean = false,
+        ) = AppleLineWideFallbackProbePolicy.shouldSampleCommittedFallback(
+            lastReported = previous,
+            current = current,
+            flexInterleaved = interleaved,
+            inlineSoftWrapVisible = inlineVisible,
+        )
+        // First insertion with unmeasured Flex children can legitimately be
+        // followed by a same-reading rebind with two real Japanese rows.
+        assertTrue(shouldRecord(null, pending))
+        assertTrue(shouldRecord(pending, settled))
+        // The host can finish a requestLayout() without changing *any*
+        // rectangle or line offset; pending→settled changes the gate alone.
+        assertTrue(shouldRecord(settled.copy(geometryPending = true), settled))
+        assertFalse(shouldRecord(settled, settled))
+        assertTrue(shouldRecord(settled, settled.copy(
+            sourceMeasure = settled.sourceMeasure.copy(sourceCellVisualRows = listOf(0, 0)),
+        )))
+        assertTrue(shouldRecord(settled, settled.copy(
+            sourceMeasure = settled.sourceMeasure.copy(sourceTypefaceIdentities = listOf(7, 7)),
+        )))
+        // A newly wrapped native TextView can grow internally while all
+        // measured Flex row memberships and word widths stay unchanged.
+        assertTrue(shouldRecord(settled, settled.copy(
+            nativeWordLayoutLines = listOf(2, 1),
+        )))
+        assertTrue(shouldRecord(settled, settled.copy(
+            sourceCellHeights = listOf(75, 40),
+        )))
+        // Line counts can remain unchanged while a native Layout changes
+        // its UTF-16 line end; the source geometry observer detects that too.
+        val wrapped = settled.copy(
+            nativeWordLayoutLines = listOf(2, 1),
+            nativeWordLineEnds = listOf(listOf(1, 4), listOf(2)),
+        )
+        assertTrue(shouldRecord(wrapped, wrapped.copy(
+            nativeWordLineEnds = listOf(listOf(2, 4), listOf(2)),
+        )))
+        assertTrue(shouldRecord(settled, settled.copy(
+            nativeWordWidths = listOf(300, 370),
+        )))
+        assertEquals(emptyList<Int>(), AppleLineWideFallbackProbePolicy.sampledLineIndices(0))
+        assertEquals(listOf(0), AppleLineWideFallbackProbePolicy.sampledLineIndices(1))
+        assertEquals(listOf(0, 1, 2), AppleLineWideFallbackProbePolicy.sampledLineIndices(3))
+        assertEquals(listOf(0, 1_999, 3_999),
+            AppleLineWideFallbackProbePolicy.sampledLineIndices(4_000))
+        // A correctly interleaved reading or successfully installed inline
+        // soft-wrap overlay cannot be reported as a grouped fallback.
+        assertFalse(shouldRecord(null, settled, interleaved = true))
+        assertFalse(shouldRecord(null, settled, inlineVisible = true))
+        // A requested inline overlay which FAILED to install is visible as
+        // one complete ReadingView and must still be diagnosed here.
+        assertTrue(shouldRecord(null, settled, inlineVisible = false))
+    }
+
     @Test fun `shown unsplittable Hangul line also watches native font changes`() {
         // A line-wide fallback has no row-splitting proof, but its Typeface
         // still came from Apple's source word when the reading was created.
@@ -412,15 +563,92 @@ class AppleLineWidePronunciationRowPolicyTest {
         val ready = AppleHangulReadingPaintPolicy.owners(
             rootAttached = true, rootWidth = 720, rootHeight = 800,
             readingWidth = 660, readingHeight = 54, overlayAttached = true,
+            layoutReady = true,
         )
         assertFalse(ready.nativeVisible)
         assertTrue(ready.outerOverlayVisible)
         val pending = AppleHangulReadingPaintPolicy.owners(
             rootAttached = true, rootWidth = 720, rootHeight = 800,
             readingWidth = 660, readingHeight = 54, overlayAttached = false,
+            layoutReady = true,
         )
         assertTrue(pending.nativeVisible)
         assertFalse(pending.outerOverlayVisible)
+    }
+
+    @Test fun `unsupported native transform keeps only the original reading owner`() {
+        val native = AppleHangulReadingPaintPolicy.owners(
+            rootAttached = true, rootWidth = 720, rootHeight = 800,
+            readingWidth = 660, readingHeight = 54, overlayAttached = true,
+            layoutReady = true, transformSupported = false,
+        )
+        assertTrue(native.nativeVisible)
+        assertFalse(native.outerOverlayVisible)
+        val supported = AppleHangulReadingPaintPolicy.owners(
+            rootAttached = true, rootWidth = 720, rootHeight = 800,
+            readingWidth = 660, readingHeight = 54, overlayAttached = true,
+            layoutReady = true, transformSupported = true,
+        )
+        assertFalse(supported.nativeVisible)
+        assertTrue(supported.outerOverlayVisible)
+    }
+
+    @Test fun `pending TextView or holder layout cannot leave native glyphs hidden`() {
+        // Android TextView.setTextSize() discards its previous Layout and
+        // schedules remeasurement. Merely retaining the old view dimensions
+        // and an attached overlay must not suppress the native fallback.
+        val pending = AppleHangulReadingPaintPolicy.owners(
+            rootAttached = true, rootWidth = 720, rootHeight = 800,
+            readingWidth = 660, readingHeight = 54, overlayAttached = true,
+            layoutReady = false,
+        )
+        assertTrue(pending.nativeVisible)
+        assertFalse(pending.outerOverlayVisible)
+
+        // After remeasurement, exactly one paint owner can be enabled again.
+        val settled = AppleHangulReadingPaintPolicy.owners(
+            rootAttached = true, rootWidth = 720, rootHeight = 800,
+            readingWidth = 660, readingHeight = 54, overlayAttached = true,
+            layoutReady = true,
+        )
+        assertFalse(settled.nativeVisible)
+        assertTrue(settled.outerOverlayVisible)
+    }
+
+    @Test fun `stale native soft wrap forbids fallback even while layout is pending`() {
+        // The last Hangul fragment is also an actual ReadingView child.
+        // If source wrap identity is revoked, showing its native TextView
+        // when the foreground detaches would reintroduce old lyric glyphs.
+        for (layoutReady in listOf(false, true)) {
+            val owners = AppleHangulReadingPaintPolicy.owners(
+                rootAttached = true, rootWidth = 720, rootHeight = 800,
+                readingWidth = 660, readingHeight = 54, overlayAttached = true,
+                layoutReady = layoutReady, nativeFallbackAllowed = false,
+            )
+            assertFalse(owners.nativeVisible)
+            assertFalse(owners.outerOverlayVisible)
+        }
+    }
+
+    @Test fun `deferred reading fit is retried after holder-only layout settles`() {
+        assertFalse(AppleLineWidePronunciationRowPolicy.canRetryDeferredReadingFit(
+            candidatePending = true, attached = true, ownerCurrent = true,
+            layoutPending = true,
+        ))
+        assertTrue(AppleLineWidePronunciationRowPolicy.canRetryDeferredReadingFit(
+            candidatePending = true, attached = true, ownerCurrent = true,
+            layoutPending = false,
+        ))
+        for ((pending, attached, ownerCurrent) in listOf(
+            Triple(false, true, true),
+            Triple(true, false, true),
+            Triple(true, true, false),
+        )) {
+            assertFalse(AppleLineWidePronunciationRowPolicy.canRetryDeferredReadingFit(
+                candidatePending = pending, attached = attached,
+                ownerCurrent = ownerCurrent, layoutPending = false,
+            ))
+        }
     }
 
     @Test fun `an active native line cannot brighten Hangul glyphs without a timing owner`() {
@@ -442,6 +670,7 @@ class AppleLineWidePronunciationRowPolicyTest {
             val paint = AppleHangulReadingPaintPolicy.owners(
                 rootAttached = attached, rootWidth = rootWidth, rootHeight = 800,
                 readingWidth = 660, readingHeight = readingHeight, overlayAttached = true,
+                layoutReady = true,
             )
             assertTrue(paint.nativeVisible)
             assertFalse(paint.outerOverlayVisible)
@@ -521,20 +750,79 @@ class AppleLineWidePronunciationRowPolicyTest {
         ))
     }
 
+    @Test fun sparseKanaLifetimeWakesNearRealLineEndWithoutContinuousFramePulses() {
+        val partial = listOf(listOf(
+            AppleTimedReadingUnit(2, 3, 250L, 300L, sourceWordIndex = 1),
+        ))
+        val nativeLine = listOf(AppleTimedReadingOccurrenceWindow(100L, 550L))
+        assertEquals(400L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 350L, variants = partial,
+        ))
+        assertEquals(60L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 350L, variants = partial,
+            occurrenceWindows = nativeLine,
+        ))
+        assertEquals(16L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 540L, variants = partial,
+            occurrenceWindows = nativeLine,
+        ))
+        assertEquals(400L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 550L, variants = partial,
+            occurrenceWindows = nativeLine,
+        ))
+        assertEquals(120L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 540L, variants = partial,
+            timelineAdvancing = false, occurrenceWindows = nativeLine,
+        ))
+        assertEquals(400L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = false, positionMs = 540L, variants = partial,
+            occurrenceWindows = nativeLine,
+        ))
+    }
+
+    @Test fun lastSoftWrapRowCannotSilenceAnEarlierRowsVerifiedWordPulse() {
+        val wholeLine = listOf(listOf(
+            AppleTimedReadingUnit(2, 3, 250L, 300L, sourceWordIndex = 1),
+        ))
+        val lastSoftWrapRow = listOf(emptyList<AppleTimedReadingUnit>())
+        val window = listOf(AppleTimedReadingOccurrenceWindow(100L, 550L))
+        // The visible last ReadingView paints only its own row, but its pulse
+        // must also service the earlier rows drawn by the inline overlay.
+        assertEquals(400L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 270L, variants = lastSoftWrapRow,
+        ))
+        assertEquals(16L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 270L, variants = wholeLine,
+            occurrenceWindows = window,
+        ))
+        assertEquals(60L, AppleReadingPulsePolicy.nextDelayForReading(
+            onScreen = true, positionMs = 350L, variants = wholeLine,
+            occurrenceWindows = window,
+        ))
+    }
+
     @Test fun terminalReadingMustRejectTheSameRecycledSoftWrapSourceAsEarlierFragments() {
         assertTrue(AppleReadingTerminalPaintPolicy.mayPaint(
-            holderCurrent = true, softWrapPresent = true, softWrapSourceCurrent = true,
+            holderCurrent = true, nativeSourceCurrent = true,
+            softWrapPresent = true, softWrapSourceCurrent = true,
         ))
         assertFalse(AppleReadingTerminalPaintPolicy.mayPaint(
-            holderCurrent = true, softWrapPresent = true, softWrapSourceCurrent = false,
+            holderCurrent = true, nativeSourceCurrent = true,
+            softWrapPresent = true, softWrapSourceCurrent = false,
         ))
         assertFalse(AppleReadingTerminalPaintPolicy.mayPaint(
-            holderCurrent = false, softWrapPresent = true, softWrapSourceCurrent = true,
+            holderCurrent = false, nativeSourceCurrent = true,
+            softWrapPresent = true, softWrapSourceCurrent = true,
+        ))
+        assertFalse(AppleReadingTerminalPaintPolicy.mayPaint(
+            holderCurrent = true, nativeSourceCurrent = false,
+            softWrapPresent = false, softWrapSourceCurrent = false,
         ))
         // A legitimate line-wide reading without any native internal wrap
         // still uses its own holder generation as its paint owner.
         assertTrue(AppleReadingTerminalPaintPolicy.mayPaint(
-            holderCurrent = true, softWrapPresent = false, softWrapSourceCurrent = false,
+            holderCurrent = true, nativeSourceCurrent = true,
+            softWrapPresent = false, softWrapSourceCurrent = false,
         ))
     }
 
@@ -705,6 +993,226 @@ class AppleLineWidePronunciationRowPolicyTest {
         gate.finish(afterReattach)
         assertFalse(gate.isPending(afterReattach))
         assertTrue(requireNotNull(gate.request()) > afterReattach)
+    }
+
+    @Test fun terminalReadingStopsPaintingWhenNativeSourceChangesInsideSameHolderGeneration() {
+        val original = listOf("昨日", "は", "雨")
+        val current = arrayOf<CharSequence?>("昨日", "は", "雨")
+        fun mayPaint() = AppleReadingSourceWordPaintPolicy.matchesBoundWords(
+            boundWordTexts = original, wordCount = current.size,
+            currentTextAt = { current[it] },
+        )
+
+        assertTrue(mayPaint())
+        // The native TextViews were reused without a new adapter bind. The
+        // previous Hangul fragment must never survive a same-length change.
+        current[2] = "雪"
+        assertFalse(mayPaint())
+        current[2] = "雨"
+        assertTrue(mayPaint())
+        current[0] = "昨"
+        assertFalse(mayPaint())
+    }
+
+    @Test fun terminalSourceCheckTreatsSpansAndObjectIdentityAsNonAuthoritative() {
+        val bound = listOf("ありがとう", "世界")
+        val current = arrayOf<CharSequence?>(StringBuilder("ありがとう"), StringBuilder("世界"))
+        fun mayPaint() = AppleReadingSourceWordPaintPolicy.matchesBoundWords(
+            boundWordTexts = bound, wordCount = current.size,
+            currentTextAt = { current[it] },
+        )
+
+        assertTrue(mayPaint()) // CharSequence content, not equals()/identity.
+        current[1] = null
+        assertFalse(mayPaint()) // Unknown native text is never permission.
+        current[1] = StringBuilder("世界")
+        assertTrue(mayPaint())
+        assertFalse(AppleReadingSourceWordPaintPolicy.matchesBoundWords(
+            boundWordTexts = bound, wordCount = 1,
+            currentTextAt = { current[it] },
+        ))
+        assertFalse(AppleReadingSourceWordPaintPolicy.matchesBoundWords(
+            boundWordTexts = emptyList(), wordCount = 0,
+            currentTextAt = { error("must not read an empty source") },
+        ))
+    }
+
+    @Test fun sameTerminalGateRevokesBothNativeAndForegroundPaintWithoutRebinding() {
+        var holderCurrent = true
+        var sourceStructureCurrent = true
+        val bound = listOf("昨日", "雨")
+        val native = arrayOf<CharSequence?>(StringBuilder("昨日"), StringBuilder("雨"))
+        var inlineWrapState: Boolean? = null
+        val terminal = AppleReadingTerminalPaintGate(
+            holderCurrent = { holderCurrent },
+            sourceStructureCurrent = { sourceStructureCurrent },
+            boundWordTexts = { bound },
+            currentWordCount = { native.size },
+            currentWordText = { native[it] },
+            softWrapState = { inlineWrapState },
+        )
+        val foreground = AppleOverlayPaintOwnership().apply { bind(terminal::isCurrent) }
+
+        assertTrue(terminal.isCurrent())
+        assertTrue(foreground.isCurrent())
+        assertTrue(terminal.sourceOwnerCurrent())
+        sourceStructureCurrent = false
+        assertFalse(terminal.isCurrent())
+        assertFalse(foreground.isCurrent())
+        assertFalse(terminal.sourceOwnerCurrent()) // inline painter must revoke too
+        sourceStructureCurrent = true
+        assertTrue(terminal.isCurrent())
+        native[1] = StringBuilder("雪")
+        assertFalse(terminal.isCurrent())
+        assertFalse(foreground.isCurrent())
+        assertFalse(terminal.sourceOwnerCurrent())
+        native[1] = StringBuilder("雨")
+        assertTrue(terminal.isCurrent())
+        inlineWrapState = false
+        assertFalse(terminal.isCurrent())
+        assertFalse(foreground.isCurrent())
+        assertTrue(terminal.sourceOwnerCurrent()) // independent inline geometry gate
+        inlineWrapState = true
+        assertTrue(foreground.isCurrent())
+        holderCurrent = false
+        assertFalse(terminal.isCurrent())
+        assertFalse(foreground.isCurrent())
+    }
+
+    private data class TestNativeNode(val label: String) {
+        var parentNode: TestNativeNode? = null
+    }
+
+    @Test fun sourceStructureRejectsReplacedNativeCellsEvenWithIdenticalJapaneseText() {
+        val holder = TestNativeNode("holder")
+        val flex = TestNativeNode("flex").apply { parentNode = holder }
+        val firstCell = TestNativeNode("昨日").apply { parentNode = flex }
+        val secondCell = TestNativeNode("雨").apply { parentNode = flex }
+        val translation = TestNativeNode("meaning").apply { parentNode = flex }
+        val reading = TestNativeNode("reading").apply { parentNode = flex }
+        val secondReading = TestNativeNode("secondReading").apply { parentNode = flex }
+        val firstWord = TestNativeNode("昨日").apply { parentNode = firstCell }
+        val wrapper = TestNativeNode("nested").apply { parentNode = secondCell }
+        val secondWord = TestNativeNode("雨").apply { parentNode = wrapper }
+        val children = mutableListOf(firstCell, reading, secondCell, secondReading, translation)
+        val sourceCells = listOf(firstCell, secondCell)
+        val words = listOf(firstWord, secondWord)
+        val wordOwners = listOf(firstCell, secondCell)
+        fun currentFor(node: TestNativeNode, source: TestNativeNode): Boolean =
+            AppleReadingSourceStructurePaintPolicy.matches(
+            holder = holder, boundAnchor = flex, anchor = flex, reading = node,
+            precedingSourceCell = source,
+            boundSourceCells = sourceCells, boundSourceWords = words,
+            boundWordSourceCells = wordOwners,
+            anchorChildCount = children.size, childAt = { children[it] },
+            isInjectedReading = { it === reading || it === secondReading },
+            parentOf = { it.parentNode },
+        )
+        fun current(): Boolean = currentFor(reading, firstCell)
+
+        assertTrue(current()) // nested native word and trailing meaning remain valid
+        assertTrue(currentFor(secondReading, secondCell)) // a second visual row
+        // Equal text/equals() does not imply the original source View identity.
+        val replacement = TestNativeNode("昨日").apply { parentNode = flex }
+        assertTrue(firstCell == replacement)
+        children[0] = replacement
+        assertFalse(current())
+        children[0] = firstCell
+        assertTrue(current())
+
+        // A native word may move even if all source cell references stay put.
+        firstWord.parentNode = secondCell
+        assertFalse(current())
+        firstWord.parentNode = firstCell
+        assertTrue(current())
+
+        // A different inserted native source prefix invalidates this binding.
+        children.add(0, TestNativeNode("newSource").apply { parentNode = flex })
+        assertFalse(current())
+    }
+
+    @Test fun sourceStructureRejectsDetachedReadingOrLostImmediateRowPairing() {
+        val holder = TestNativeNode("holder")
+        val otherHolder = TestNativeNode("other")
+        val flex = TestNativeNode("flex").apply { parentNode = holder }
+        var liveFlex = flex
+        val source = TestNativeNode("source").apply { parentNode = flex }
+        val word = TestNativeNode("word").apply { parentNode = source }
+        val reading = TestNativeNode("reading").apply { parentNode = flex }
+        val trailing = TestNativeNode("translation").apply { parentNode = flex }
+        val children = mutableListOf(source, reading, trailing)
+        fun current() = AppleReadingSourceStructurePaintPolicy.matches(
+            holder = holder, boundAnchor = flex, anchor = liveFlex, reading = reading,
+            precedingSourceCell = source,
+            boundSourceCells = listOf(source), boundSourceWords = listOf(word),
+            boundWordSourceCells = listOf(source),
+            anchorChildCount = children.size, childAt = { children[it] },
+            isInjectedReading = { it === reading }, parentOf = { it.parentNode },
+        )
+
+        assertTrue(current())
+        children.add(1, TestNativeNode("interloper").apply { parentNode = flex })
+        assertFalse(current()) // reading no longer directly follows the source
+        children.removeAt(1)
+        reading.parentNode = null
+        assertFalse(current())
+        reading.parentNode = flex
+        flex.parentNode = otherHolder
+        assertFalse(current())
+        flex.parentNode = holder
+        // The native Flexbox itself was replaced/reparented within the same
+        // holder. Equal source/reading child identities must not transfer the
+        // old renderer to an unverified replacement container.
+        val replacementFlex = TestNativeNode("flex").apply { parentNode = holder }
+        liveFlex = replacementFlex
+        source.parentNode = replacementFlex
+        reading.parentNode = replacementFlex
+        assertFalse(current())
+        liveFlex = flex
+        source.parentNode = flex
+        reading.parentNode = flex
+        word.parentNode = null
+        assertFalse(current())
+        word.parentNode = source
+        assertTrue(current())
+    }
+
+    @Test fun nativeWordOrderRejectsVisibleReplacementWhileOldWordRemainsNested() {
+        val source = TestNativeNode("source")
+        val first = TestNativeNode("word-first")
+        val nestedWrapper = TestNativeNode("wrapper")
+        val second = TestNativeNode("word-second")
+        val replacement = TestNativeNode("word-second")
+        val sourceChildren = mutableListOf(first, nestedWrapper)
+        val wrappedChildren = mutableListOf(second)
+        fun childCount(node: TestNativeNode): Int = when (node) {
+            source -> sourceChildren.size
+            nestedWrapper -> wrappedChildren.size
+            else -> 0
+        }
+        fun childAt(node: TestNativeNode, index: Int): TestNativeNode? = when (node) {
+            source -> sourceChildren.getOrNull(index)
+            nestedWrapper -> wrappedChildren.getOrNull(index)
+            else -> null
+        }
+        fun current() = AppleReadingSourceStructurePaintPolicy.matchesNativeWordOrder(
+            sourceCells = listOf(source), boundWords = listOf(first, second),
+            childCountOf = ::childCount, childAt = ::childAt,
+            isNativeWord = { it.label.startsWith("word-") },
+        )
+
+        assertTrue(current()) // nested wrapper is permitted, order is exact
+        wrappedChildren.add(0, replacement) // same text but a new active word
+        assertFalse(current())
+        wrappedChildren.removeAt(0)
+        assertTrue(current())
+        wrappedChildren.remove(second) // old word absent
+        wrappedChildren.add(replacement)
+        assertFalse(current())
+        wrappedChildren.clear()
+        sourceChildren.clear()
+        sourceChildren.addAll(listOf(second, first)) // same two word instances, reversed
+        assertFalse(current())
     }
 
     @Test fun staleReadingPulseCanRearmOnAttachedHolderReuseWithoutDuplicateTimer() {
@@ -897,6 +1405,13 @@ class AppleLineWidePronunciationRowPolicyTest {
         assertFalse(AppleLineWidePronunciationRowPolicy.shouldDisplay(payload, "a", 6L, true, 1))
         assertFalse(AppleLineWidePronunciationRowPolicy.shouldDisplay(payload, "a", 5L, false, 1))
         assertFalse(AppleLineWidePronunciationRowPolicy.shouldDisplay(payload, "a", 5L, true, 2))
+        // A previous/corrupt cache entry can survive in an already-bound
+        // holder even after new word-track selection rejects its malformed
+        // reading. The last view boundary must reject that stale orphan ㄴ.
+        val malformed = payload.copy(pronunciation = "미소노 ㄴ 나카카라")
+        assertFalse(AppleLineWidePronunciationRowPolicy.shouldDisplay(
+            malformed, "a", 5L, true, 1,
+        ))
     }
 
     @Test
@@ -1069,5 +1584,48 @@ class AppleLineWidePronunciationRowPolicyTest {
         assertNull(recovered)
         state.forgetLineWide("song", "ダーリン")
         assertFalse(state.hasLineWide("song", "ダーリン", 2L))
+    }
+
+    @Test fun repeatedLineWindowsCannotUseSourceOnlyCacheWithoutWordClocks() {
+        for (words in listOf(
+            emptyList(),
+            listOf(AppleTimedSourceWord("愛", -1L, -1L)),
+        )) {
+            val state = AppleLyricsPronunciationState()
+            val firstHolder = Any()
+            val secondHolder = Any()
+            val first = AppleLineWidePronunciationPayload(
+                songId = "song", lineKey = "1000:2000:source", sourceText = "愛",
+                pronunciation = "아이", revision = 7L,
+                lineBeginMs = 1_000L, lineEndMs = 2_000L, timedWords = words,
+            )
+            val second = first.copy(
+                lineKey = "8000:9000:source", lineBeginMs = 8_000L,
+                lineEndMs = 9_000L,
+            )
+            state.rememberLineWide(first, firstHolder)
+            state.rememberLineWide(second, secondHolder)
+            assertFalse("$words cannot identify a repeated chorus by source",
+                state.hasLineWide("song", "愛", 7L))
+            assertNull(state.lineWideForHolder(null, "song", "愛", 7L))
+            assertEquals(first, state.lineWideForHolder(firstHolder, "song", "愛", 7L))
+            assertEquals(second, state.lineWideForHolder(secondHolder, "song", "愛", 7L))
+            assertTrue(state.hasLineWide("song", "愛", 7L, holder = firstHolder))
+            assertTrue(state.hasLineWide("song", "愛", 7L, holder = secondHolder))
+        }
+    }
+
+    @Test fun sameNativeLineWindowMayRefreshItsSourceFallback() {
+        val state = AppleLyricsPronunciationState()
+        val first = AppleLineWidePronunciationPayload(
+            songId = "song", lineKey = "1000:2000:source", sourceText = "愛",
+            pronunciation = "아이", revision = 7L,
+            lineBeginMs = 1_000L, lineEndMs = 2_000L,
+            timedWords = listOf(AppleTimedSourceWord("愛", -1L, -1L)),
+        )
+        state.rememberLineWide(first, Any())
+        state.rememberLineWide(first, Any())
+        assertEquals(first, state.lineWideForHolder(null, "song", "愛", 7L))
+        assertTrue(state.hasLineWide("song", "愛", 7L))
     }
 }

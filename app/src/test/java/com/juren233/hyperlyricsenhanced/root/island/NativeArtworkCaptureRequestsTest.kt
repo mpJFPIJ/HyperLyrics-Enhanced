@@ -166,4 +166,91 @@ class NativeArtworkCaptureRequestsTest {
         assertTrue(requests.isCurrent(a, current))
         assertFalse(requests.isCurrent(a, oldA))
     }
+
+    @Test fun `throwing native action reports failure without cancelling later delayed retry`() {
+        val requests = NativeArtworkCaptureRequests<Any>()
+        val host = Any()
+        val request = requests.begin(host)
+        val events = mutableListOf<String>()
+        val failed = requests.callback(
+            WeakReference(host),
+            request,
+            onFailure = { events += "report ${it.message}" },
+        ) {
+            events += "capture"
+            error("native artwork getter")
+        }
+        val retry = requests.callback(WeakReference(host), request) {
+            events += "retry"
+            requests.complete(it, request)
+        }
+
+        failed.run()
+        assertTrue(requests.isCurrent(host, request))
+        retry.run()
+
+        assertEquals(listOf("capture", "report native artwork getter", "retry"), events)
+        assertFalse(requests.isCurrent(host, request))
+    }
+
+    @Test fun `secondary reporting failure cannot escape the Handler callback`() {
+        val requests = NativeArtworkCaptureRequests<Any>()
+        val host = Any()
+        val request = requests.begin(host)
+        val events = mutableListOf<String>()
+        val callback = requests.callback(
+            WeakReference(host),
+            request,
+            onFailure = { events += "report"; error("logger broke") },
+        ) {
+            events += "capture"
+            error("native failed")
+        }
+
+        callback.run()
+
+        assertEquals(listOf("capture", "report"), events)
+        assertTrue(requests.isCurrent(host, request))
+    }
+
+    @Test fun `retired capture request never executes action or error reporter`() {
+        val requests = NativeArtworkCaptureRequests<Any>()
+        val host = Any()
+        val old = requests.begin(host)
+        val events = mutableListOf<String>()
+        val stale = requests.callback(
+            WeakReference(host),
+            old,
+            onFailure = { events += "report" },
+        ) { events += "capture"; error("must not run") }
+        requests.begin(host)
+
+        stale.run()
+
+        assertTrue(events.isEmpty())
+    }
+
+    @Test fun `throwing weak-key identity lookup reports failure and permits later retry`() {
+        class FlakyHost(var failHash: Boolean = false) {
+            override fun hashCode(): Int = if (failHash) error("host hash failure") else 123
+        }
+
+        val requests = NativeArtworkCaptureRequests<FlakyHost>()
+        val host = FlakyHost()
+        val request = requests.begin(host)
+        val events = mutableListOf<String>()
+        val callback = requests.callback(
+            WeakReference(host),
+            request,
+            onFailure = { events += it.message.orEmpty() },
+        ) { events += "capture" }
+
+        host.failHash = true
+        callback.run()
+        host.failHash = false
+        callback.run()
+
+        assertEquals(listOf("host hash failure", "capture"), events)
+        assertTrue(requests.isCurrent(host, request))
+    }
 }

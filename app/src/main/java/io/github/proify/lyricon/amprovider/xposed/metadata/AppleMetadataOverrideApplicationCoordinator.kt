@@ -179,7 +179,9 @@ internal class AppleMetadataOverrideApplicationCoordinator(
                 event = "override_applied",
                 identity = identity,
                 details = "overrideId=$mediaId, active=$appliesToActivePlayback, " +
-                    "effective=${effectiveAlias.title}/${effectiveAlias.artist}/${effectiveAlias.album}, " +
+                    "effectiveTitlePresent=${!effectiveAlias.title.isNullOrBlank()}, " +
+                    "effectiveArtistPresent=${!effectiveAlias.artist.isNullOrBlank()}, " +
+                    "effectiveAlbumPresent=${!effectiveAlias.album.isNullOrBlank()}, " +
                     "original=$originalMetadata, confirmed=$originalMetadataConfirmed, " +
                     "artistOnly=$artistOnly, changed=${previousEffective != effectiveAlias}, " +
                     "inAppRefreshDeferred=$deferInAppRefresh, " +
@@ -195,8 +197,10 @@ internal class AppleMetadataOverrideApplicationCoordinator(
             return
         }
         ProviderLogger.info(
-            "Apple 播放元数据已覆盖: id=$mediaId, title=${effectiveAlias.title}, " +
-                "artist=${effectiveAlias.artist}, language=${effectiveAlias.language}, " +
+            "Apple 播放元数据已覆盖: id=$mediaId, " +
+                "titlePresent=${!effectiveAlias.title.isNullOrBlank()}, " +
+                "artistPresent=${!effectiveAlias.artist.isNullOrBlank()}, " +
+                "language=${effectiveAlias.language}, " +
                 "original=$originalMetadata, confirmed=$originalMetadataConfirmed, " +
                 "artistOnly=$artistOnly"
         )
@@ -350,7 +354,8 @@ internal class AppleMetadataOverrideApplicationCoordinator(
             ProviderLogger.info(
                 "Apple Music 元数据链路: seq=${traceSequence.incrementAndGet()}, " +
                     "event=artist_id_alias_propagated, artistId=$artistId, " +
-                    "sourceId=$sourceMediaId, targets=$targets, artist=${alias.artist}, " +
+                    "sourceId=$sourceMediaId, targets=$targets, " +
+                    "artistPresent=${!alias.artist.isNullOrBlank()}, " +
                     "original=$originalMetadata"
             )
         }

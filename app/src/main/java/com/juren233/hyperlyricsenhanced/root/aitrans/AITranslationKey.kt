@@ -4,9 +4,61 @@ import com.juren233.hyperlyricsenhanced.common.extensions.md5
 import com.juren233.hyperlyricsenhanced.lyric.model.Song
 import com.juren233.hyperlyricsenhanced.lyric.style.AiTranslationConfigs
 
+/** UTF-8 silently replaces an unmatched surrogate with '?', which can make
+ * two different source strings hash to the same cache identity. */
+internal fun String.containsUnpairedSurrogate(): Boolean {
+    var index = 0
+    while (index < length) {
+        val char = this[index]
+        when {
+            char.isHighSurrogate() -> {
+                if (index + 1 >= length || !this[index + 1].isLowSurrogate()) return true
+                index += 2
+            }
+            char.isLowSurrogate() -> return true
+            else -> index++
+        }
+    }
+    return false
+}
+
+/** ASCII-only lossless UTF-16 serialization, used only for unusual inputs so
+ * ordinary song metadata keeps its existing downloaded cache identity. */
+internal fun StringBuilder.appendUtf16Units(value: String) {
+    append(value.length).append(':')
+    value.forEach { char -> append(char.code.toString(16).padStart(4, '0')) }
+    append('\n')
+}
+
+internal fun StringBuilder.appendSongIdentity(title: String?, artist: String?) {
+    val safeTitle = title.orEmpty()
+    val safeArtist = artist.orEmpty()
+    if (listOf(safeTitle, safeArtist).any {
+            '\n' in it || '\r' in it || it.containsUnpairedSurrogate()
+        }
+    ) {
+        appendLine("song-metadata=utf16-codeunits-v2")
+        append("title=")
+        appendUtf16Units(safeTitle)
+        append("artist=")
+        appendUtf16Units(safeArtist)
+    } else {
+        append("title=").appendLine(safeTitle)
+        append("artist=").appendLine(safeArtist)
+    }
+}
+
 /** One shared encoding for cache keys AND group identities. Ordinary rows keep
- * their existing identity; only embedded line breaks require disambiguation. */
+ * their original identity; embedded breaks and malformed UTF-16 use safe encodings. */
 internal fun StringBuilder.appendLyricRows(lines: List<String>) {
+    if (lines.any { it.containsUnpairedSurrogate() }) {
+        appendLine("lyric-rows=utf16-codeunits-v3")
+        lines.forEachIndexed { index, line ->
+            append(index).append(':')
+            appendUtf16Units(line)
+        }
+        return
+    }
     val hasEmbeddedLineBreaks = lines.any { '\n' in it || '\r' in it }
     if (hasEmbeddedLineBreaks) appendLine("lyric-rows=length-prefixed-v2")
     lines.forEachIndexed { index, line ->
@@ -75,8 +127,7 @@ internal object AITranslationKey {
                 else "web-reference=groq-gpt-oss-120b-v3"
             )
             if (GroqApiKeyPool.configured(configs).isNotEmpty()) appendLine("fallback=gpt-oss-120b-then-qwen-v2")
-            append("title=").appendLine(song.name.orEmpty())
-            append("artist=").appendLine(song.artist.orEmpty())
+            appendSongIdentity(song.name, song.artist)
             appendLyricRows(lines)
         }.md5()
     }
@@ -88,8 +139,7 @@ internal object AITranslationKey {
         policyRevision: String = "sudachi-v2-kana-fallback-kanji-language-v4",
     ): String = buildString {
         appendLine(policyRevision)
-        append("title=").appendLine(song.name.orEmpty())
-        append("artist=").appendLine(song.artist.orEmpty())
+        appendSongIdentity(song.name, song.artist)
         appendLyricRows(lines)
     }.md5()
 }

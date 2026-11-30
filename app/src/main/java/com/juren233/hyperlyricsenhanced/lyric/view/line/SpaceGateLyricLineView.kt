@@ -255,6 +255,15 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
 
     private var ghostSpacing: Float = 40f.dp
     private var scrollStarted = false
+    private var marqueeStartGeneration = 0L
+    private var marqueeStartPending = false
+
+    private fun revokePendingMarqueeStart() {
+        if (!marqueeStartPending) return
+        marqueeStartGeneration++
+        marqueeStartPending = false
+        scrollStarted = false
+    }
     private var scrollUnlocked = false
     private var playbackActive = true
 
@@ -444,6 +453,7 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
 
     internal fun setLayoutRolePaused(paused: Boolean) {
         layoutRolePaused = paused
+        if (paused) revokePendingMarqueeStart()
         if (paused) animator.stop() else resumePlaybackAnimation()
     }
     private val switchTrace = if (BuildConfig.DEBUG) LyricSwitchTrace(this) else null
@@ -462,6 +472,7 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
         if (contentSwitchPaused) return
         traceSwitch("before_pause", dumpHistory = true)
         contentSwitchPaused = true
+        revokePendingMarqueeStart()
         animator.stop()
         invalidate()
     }
@@ -540,6 +551,7 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
         playbackActive = active
         interludeDotsRenderer.setPlaybackActive(active)
         if (!active) {
+            revokePendingMarqueeStart()
             animator.stop()
             (activeRenderer as? SpaceGateWordSyncRenderer)?.let { renderer ->
                 renderer.freeze(_model, lineState, getSpaceGateVirtualWidth())
@@ -608,6 +620,9 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
     }
 
     fun reset() {
+        marqueeStartGeneration++
+        marqueeStartPending = false
+        scrollStarted = false
         animator.stop()
         interludeDotsRenderer.reset()
         lineState.reset()
@@ -1215,7 +1230,7 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
     }
 
     private fun startScrolling() {
-        if (layoutRolePaused) return
+        if (contentSwitchPaused || layoutRolePaused) return
         if (!isRightSide && spaceGateEnabled) return // Slave delegates animation
         // See LyricLineView.startScrolling: the overflow test must gate the latch, otherwise
         // the marquee is permanently unavailable when the first request ran before the final
@@ -1239,7 +1254,22 @@ open class SpaceGateLyricLineView(context: Context, attrs: AttributeSet? = null)
         }
         scrollStarted = true
         lineState.reset()
+        marqueeStartPending = true
+        val queuedModel = _model
+        val queuedGeneration = ++marqueeStartGeneration
         post {
+            if (queuedGeneration == marqueeStartGeneration) marqueeStartPending = false
+            if (!MarqueeStartPolicy.canDispatchQueuedStart(
+                    queuedModel, _model, queuedGeneration, marqueeStartGeneration,
+                    contentSwitchPaused, layoutRolePaused, playbackActive, scrollStarted,
+                    isAttachedToWindow, isShown,
+                ) || !isRightSide && spaceGateEnabled
+            ) {
+                if (queuedModel === _model && queuedGeneration == marqueeStartGeneration) {
+                    scrollStarted = false
+                }
+                return@post
+            }
             scrollRenderer.update(_model, lineState, 0, getSpaceGateVirtualWidth(), measuredHeight)
             animator.stop()
             animator.startIfNeeded()

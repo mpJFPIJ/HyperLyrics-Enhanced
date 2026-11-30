@@ -159,7 +159,10 @@ internal class ActivePlayerCoordinator(
     }
 
     override fun onSongChanged(recorder: PlayerRecorder, song: Song?) {
-        if (debug) Log.d(TAG, "onSongChanged: $song")
+        if (debug) Log.d(
+            TAG,
+            "onSongChanged: present=${song != null}, lyricLines=${song?.lyrics?.size ?: 0}",
+        )
         dispatchIfActive(recorder, allowDuplicateIfSwitching = false, diagnosticSong = true) {
             it.onSongChanged(song)
         }

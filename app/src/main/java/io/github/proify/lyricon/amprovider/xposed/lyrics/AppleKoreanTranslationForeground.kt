@@ -8,7 +8,10 @@ import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import com.juren233.hyperlyricsenhanced.BuildConfig
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * Repaints one active Korean meaning *outside* the nested Apple lyric
@@ -23,16 +26,44 @@ internal class AppleKoreanTranslationForeground(
     private val holderRoot: View,
     private val translatedViews: List<TextView>,
     initialForegroundColor: Int,
+    private val onTransformUnsupported: (() -> Unit)? = null,
 ) : Drawable() {
     private var opacity: Int = 255
     private var foregroundColor: Int = initialForegroundColor
     private val inheritedClip = Rect()
     private val appliedClip = Rect()
+    private val mappedFragmentRect = Rect()
+    private val viewport = AppleOverlayHolderViewport()
+    private val translationOffset = AppleOverlayTranslationOffset()
     private var sampledClip = false
     private val ownership = AppleOverlayPaintOwnership()
+    // The native Flex can relayout one wrapped meaning fragment without
+    // changing another fragment or the shared pulse's active/inactive tone.
+    // Watch each painted origin with the existing gated pre-draw machinery;
+    // a stationary group creates no repeated invalidation or extra timer.
+    private val motionWatchers = translatedViews.map { text ->
+        AppleOverlayMotionFrameWatcher(
+            holderRoot, text,
+            paintOwnerCurrent = {
+                ownership.isCurrent() &&
+                    AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+                        attached = text.isAttachedToWindow,
+                        shown = text.isShown,
+                        width = text.width,
+                        height = text.height,
+                        lineCount = text.layout?.lineCount ?: 0,
+                    )
+            },
+            trackSharedOpacity = true,
+            onUnsupportedTransform = onTransformUnsupported,
+        ) { invalidateSelf() }
+    }
 
     /** Native RecyclerView may paint before the next shared refresh tick. */
     fun bindOwner(check: () -> Boolean) = ownership.bind(check)
+
+    /** Remove pre-draw listeners before RecyclerView detaches/reuses a row. */
+    fun stopMotionTracking() = motionWatchers.forEach { it.stop() }
 
     /** Change only the color; never remove and recreate this visible painter. */
     fun setForegroundColor(color: Int) {
@@ -41,46 +72,95 @@ internal class AppleKoreanTranslationForeground(
         invalidateSelf()
     }
 
+    /** Overlay bounds are in holder content coordinates, not viewport pixels.
+     * A ViewGroup's overlay Canvas inherits the holder's own scroll shift. */
+    fun syncBounds() {
+        val width = holderRoot.width
+        val height = holderRoot.height
+        if (width <= 0 || height <= 0) return
+        viewport.capture(holderRoot.scrollX, holderRoot.scrollY, width, height)
+        if (!viewport.matches(bounds.left, bounds.top, bounds.right, bounds.bottom)) {
+            setBounds(viewport.left, viewport.top, viewport.right, viewport.bottom)
+            // The old bounds are damaged by Drawable.setBounds, but the new
+            // exposed scroll viewport also needs its own invalidation.
+            invalidateSelf()
+        }
+    }
+
     override fun draw(canvas: Canvas) {
         if (!ownership.isCurrent()) return
         val parent = holderRoot as? ViewGroup ?: return
+        syncBounds()
         // Measure all native meaning fragments in one draw. Sampling only
         // the first TextView misses a clipped last wrapped translation row.
-        val sampleAll = !sampledClip && translatedViews.isNotEmpty() &&
-            translatedViews.all { it.isAttachedToWindow && it.isShown &&
-                it.width > 0 && it.height > 0 && (it.layout?.lineCount ?: 0) > 0
+        val sampleAll = AppleOverlayClipSamplePolicy.shouldSample(
+            BuildConfig.DEBUG, sampledClip,
+        ) && translatedViews.isNotEmpty() &&
+            translatedViews.all {
+                AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+                    attached = it.isAttachedToWindow,
+                    shown = it.isShown,
+                    width = it.width,
+                    height = it.height,
+                    lineCount = it.layout?.lineCount ?: 0,
+                )
             } && canvas.getClipBounds(inheritedClip)
         var fragmentCount = 0
         var firstInkTop = Int.MAX_VALUE
         var lastInkBottom = Int.MIN_VALUE
         var maxTransformedAncestors = 0
-        for (text in translatedViews) {
-            if (!text.isAttachedToWindow || !text.isShown) continue
+        for (index in translatedViews.indices) {
+            val text = translatedViews[index]
+            val motionWatcher = motionWatchers[index]
+            if (!AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+                    attached = text.isAttachedToWindow,
+                    shown = text.isShown,
+                    width = text.width,
+                    height = text.height,
+                    lineCount = text.layout?.lineCount ?: 0,
+                )
+            ) continue
             val layout = text.layout ?: continue
-            if (text.width <= 0 || text.height <= 0) continue
-            val local = Rect(0, 0, text.width, text.height)
+            // Reuse one Rect for all fragments; draw() may run every frame
+            // while Apple's lyric Flexbox animates its baseline positions.
+            val local = mappedFragmentRect
+            local.set(0, 0, text.width, text.height)
             if (!runCatching {
                     parent.offsetDescendantRectToMyCoords(text, local)
                 }.isSuccess
             ) continue
+            val additiveTranslation = runCatching {
+                translationOffset.capture(text, parent)
+            }.getOrDefault(false)
+            // Native scale/rotation would move this source along a matrix
+            // our holder-level copied Layout cannot reconstruct. Wait for
+            // the shared owner refresh to restore the real native painter.
+            if (!additiveTranslation) continue
+            val dx = translationOffset.dx
+            val dy = translationOffset.dy
+            val paintedX = AppleOverlayMappedTextOrigin.paintedLeft(
+                local.left, text.compoundPaddingLeft, dx,
+            )
+            val paintedY = AppleOverlayMappedTextOrigin.paintedTop(
+                local.top, text.totalPaddingTop, dy,
+            )
             val save = canvas.save()
             try {
                 // A tightly measured native TextView does not necessarily
                 // include the ink overhang of its first/last glyph. Clip to
                 // this lyric holder, as the Hangul-reading foreground does,
                 // so no ascender/descender is cut at the TextView border.
-                canvas.clipRect(0, 0, holderRoot.width, holderRoot.height)
+                canvas.clipRect(viewport.left, viewport.top, viewport.right, viewport.bottom)
                 if (sampleAll && canvas.getClipBounds(appliedClip)) {
                     val metrics = text.paint.fontMetricsInt
-                    val origin = AppleOverlayMappedTextOrigin.top(
-                        local.top, text.totalPaddingTop,
-                    )
                     firstInkTop = minOf(
-                        firstInkTop, origin + layout.getLineBaseline(0) + metrics.top,
+                        firstInkTop,
+                        floor(paintedY + layout.getLineBaseline(0) + metrics.top).toInt(),
                     )
                     lastInkBottom = maxOf(
                         lastInkBottom,
-                        origin + layout.getLineBaseline(layout.lineCount - 1) + metrics.bottom,
+                        ceil(paintedY + layout.getLineBaseline(layout.lineCount - 1) +
+                            metrics.bottom).toInt(),
                     )
                     var transformed = 0
                     var ancestor: View? = text
@@ -96,14 +176,26 @@ internal class AppleKoreanTranslationForeground(
                     maxTransformedAncestors = maxOf(maxTransformedAncestors, transformed)
                     fragmentCount++
                 }
-                canvas.translate(
-                    AppleOverlayMappedTextOrigin.left(
-                        local.left, text.compoundPaddingLeft,
-                    ).toFloat(),
-                    AppleOverlayMappedTextOrigin.top(
-                        local.top, text.totalPaddingTop,
-                    ).toFloat(),
+                // The native translation Flexbox may fade independently
+                // of the lyric holder, but the holder ViewOverlay bypasses
+                // that ancestor. Never include text.alpha here: the pulse
+                // intentionally sets it to zero while this overlay owns ink.
+                val sharedOpacity = AppleReadingSharedFadePath.sample(
+                    text.parent as? View, holderRoot,
                 )
+                val sharedAlpha = AppleReadingOpacityPathPolicy.overlayLayerAlpha(sharedOpacity)
+                if (sharedAlpha == 0) {
+                    // Record this transparent frame so a subsequent native
+                    // flex fade-in wakes the same drawable, even at constant
+                    // foreground color and fixed text coordinates.
+                    motionWatcher.afterPaint(paintedX, paintedY, sharedOpacity)
+                    continue
+                }
+                if (sharedAlpha < 255) canvas.saveLayerAlpha(
+                    viewport.left.toFloat(), viewport.top.toFloat(),
+                    viewport.right.toFloat(), viewport.bottom.toFloat(), sharedAlpha,
+                )
+                canvas.translate(paintedX, paintedY)
                 // Layout.draw uses TextView's TextPaint; restore its state
                 // immediately so Apple's native next frame is unaffected.
                 val paint = layout.paint
@@ -115,6 +207,7 @@ internal class AppleKoreanTranslationForeground(
                     paint.color = foregroundColor
                     paint.alpha = opacity
                     layout.draw(canvas)
+                    motionWatcher.afterPaint(paintedX, paintedY, sharedOpacity)
                 } finally {
                     paint.shader = previousShader
                     paint.color = previousColor
@@ -141,9 +234,20 @@ internal class AppleKoreanTranslationForeground(
                 "manualLostBottom=${added.bottomPx} " +
                 "transformedAncestors=$maxTransformedAncestors"
             holderRoot.post {
-                AppleLyricUiRuntimeProbe.record(
-                    "meaning_paint_clip", summary, holderRoot,
-                )
+                if (AppleOverlayPostedClipPolicy.shouldRecord(
+                        ownership.isCurrent(), holderRoot.isAttachedToWindow,
+                        translatedViews.all { text ->
+                            AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+                                text.isAttachedToWindow, text.isShown,
+                                text.width, text.height, text.layout?.lineCount ?: 0,
+                            )
+                        },
+                    )
+                ) {
+                    AppleLyricUiRuntimeProbe.record(
+                        "meaning_paint_clip", summary, holderRoot,
+                    )
+                }
             }
         }
     }

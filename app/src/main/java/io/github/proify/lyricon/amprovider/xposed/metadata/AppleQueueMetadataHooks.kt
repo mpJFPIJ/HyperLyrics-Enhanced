@@ -927,15 +927,19 @@ internal class AppleQueueMetadataHooks(
             "Apple Music 队列绑定: event=$event, source=$entrySource, position=$position, " +
                 "entryClass=${entry?.javaClass?.name}, itemClass=${item?.javaClass?.name}, " +
                 "metadataClass=${metadata?.javaClass?.name}, itemId=$itemId, bundleId=$bundleId, " +
-                "registeredId=$mediaId, rawTitle=$rawTitle, rawSubtitle=$rawSubtitle, " +
-                "alias=${alias?.title}/${alias?.artist}/${alias?.album}, " +
+                "registeredId=$mediaId, rawTitlePresent=${!rawTitle.isNullOrBlank()}, " +
+                "rawSubtitlePresent=${!rawSubtitle.isNullOrBlank()}, " +
+                "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                "aliasAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
                 "resolutionRequested=$resolutionRequested, shouldRequest=$shouldRequest, " +
                 "originalResolved=${mediaId != null && metadataStore.isOriginalResolved(mediaId)}, " +
                 "originalPending=${mediaId != null && metadataStore.isOriginalPending(mediaId)}, " +
                 "localizedResolved=${mediaId != null &&
                     metadataStore.hasConfiguredMetadata(mediaId)}, " +
                 "writeTarget=${metadata?.javaClass?.name ?: item?.javaClass?.name}, " +
-                "finalTitle=$finalTitle, finalSubtitle=$finalSubtitle"
+                "finalTitlePresent=${!finalTitle.isNullOrBlank()}, " +
+                "finalSubtitlePresent=${!finalSubtitle.isNullOrBlank()}"
         )
     }
 

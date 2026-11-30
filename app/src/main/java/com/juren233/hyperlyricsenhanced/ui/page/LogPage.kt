@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.juren233.hyperlyricsenhanced.R
 import com.juren233.hyperlyricsenhanced.ui.component.SimpleDialog
 import com.juren233.hyperlyricsenhanced.utils.LogManager
+import com.juren233.hyperlyricsenhanced.utils.LogExportDocument
 import com.juren233.hyperlyricsenhanced.ui.navigation.LocalNavigator
 import com.juren233.hyperlyricsenhanced.ui.page.log.LogEntry
 import com.juren233.hyperlyricsenhanced.ui.page.log.LogTabContent
@@ -163,9 +164,14 @@ fun LogPage() {
             if (request == null) return@rememberLauncherForActivityResult
             coroutineScope.launch(Dispatchers.IO) {
                 try {
-                    val output = context.contentResolver.openOutputStream(uri, "wt")
-                        ?: throw IOException("Unable to open the selected file")
-                    output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    LogExportDocument.write(
+                        cacheDir = context.cacheDir,
+                        openDestination = {
+                            val output = context.contentResolver.openOutputStream(uri, "wt")
+                                ?: throw IOException("Unable to open the selected file")
+                            output.bufferedWriter(Charsets.UTF_8)
+                        },
+                    ) { writer ->
                         writer.appendLine(exportHeader)
                         writer.appendLine(
                             String.format(

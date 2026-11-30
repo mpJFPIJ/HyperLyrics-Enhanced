@@ -624,12 +624,17 @@ internal fun NotificationMediaAodLyricHooker.createAodPluginOverlay(
     main.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         updateClassicLineSpacing(overlay)
     }
+    val overlayReference = WeakReference(overlay)
     val preDrawListener = ViewTreeObserver.OnPreDrawListener {
-        positionAodPluginOverlay(overlay)
+        overlayReference.get()?.takeIf { it.allowsUpdates }?.let { liveOverlay ->
+            positionAodPluginOverlay(liveOverlay)
+        }
         true
     }
     overlay.preDrawListener = preDrawListener
-    aodRoot.viewTreeObserver.addOnPreDrawListener(preDrawListener)
+    val observer = aodRoot.viewTreeObserver
+    overlay.preDrawObserver = observer
+    observer.addOnPreDrawListener(preDrawListener)
     positionAodPluginOverlay(overlay)
     HookLogger.i(
         TAG,

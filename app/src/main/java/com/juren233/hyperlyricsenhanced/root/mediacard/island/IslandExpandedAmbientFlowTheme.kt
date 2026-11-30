@@ -35,6 +35,7 @@ import com.juren233.hyperlyricsenhanced.root.island.IslandProbeUtils
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaAmbientFlowPalette
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaAmbientFlowPaletteExtractor
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaArtworkSampler
+import com.juren233.hyperlyricsenhanced.root.mediacard.submitOwnedMediaSample
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaFlowArtwork
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaFlowBackgroundView
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaFlowOverlayLayout
@@ -51,6 +52,7 @@ import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.HookHandle
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
 import java.lang.reflect.Executable
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -380,14 +382,34 @@ internal fun IslandExpandedMediaAmbientFlowHooker.applyLightExpandedBackground(
     target: IslandExpandedBackgroundTarget,
     notificationLightContext: Context
 ) {
-    val state = themeStates.getOrPut(target.owner) {
-        val miniBar = api.getMiniBar(target)
-        ViewThemeState(
-            target = target,
-            miniBar = miniBar,
-            originalMiniBarTint = miniBar?.backgroundTintList,
-            notificationLightContext = notificationLightContext
-        )
+    // An expanded content owner may survive a native rebind while its
+    // expanded child or mini bar is replaced. Never reuse their old restore
+    // snapshots for the new View hierarchy.
+    val miniBar = api.getMiniBar(target)
+    val state = synchronized(themeStates) {
+        val existing = themeStates[target.owner]?.get()
+        if (
+            existing != null &&
+            existing.target.expandedView === target.expandedView &&
+            existing.miniBar === miniBar
+        ) {
+            existing
+        } else {
+            if (existing != null) {
+                existing.detachFromOwner()
+                existing.miniBar?.backgroundTintList = existing.originalMiniBarTint
+                lightBackgroundModes.remove(existing.target.expandedView)
+            }
+            ViewThemeState(
+                target = target,
+                miniBar = miniBar,
+                originalMiniBarTint = miniBar?.backgroundTintList,
+                notificationLightContext = notificationLightContext
+            ).also { created ->
+                created.attachToOwner()
+                themeStates[target.owner] = WeakReference(created)
+            }
+        }
     }
     state.notificationLightContext = notificationLightContext
     val islandLightContext = target.expandedView.context.withNightMode(
@@ -413,8 +435,29 @@ internal fun IslandExpandedMediaAmbientFlowHooker.shouldUseLightTheme(binder: An
 internal fun IslandExpandedMediaAmbientFlowHooker.reapplyTrackedLightTheme(view: View) {
     if (IslandExpandedMediaBackgroundController.isActive()) return
     val api = nativeApi ?: return
-    val state = themeStates.values.firstOrNull { it.target.expandedView === view } ?: return
-    applyLightExpandedBackground(api, state.target, state.notificationLightContext)
+    // Host reflection must not run while iterating our weak map: a reentrant
+    // native callback is allowed to replace a state during the lookup.
+    val candidates = synchronized(themeStates) {
+        themeStates.values.mapNotNull { it.get() }
+    }
+    val tracked = candidates.firstNotNullOfOrNull { state ->
+        if (
+            generateSequence(view) { it.parent as? View }
+                .none { it === state.target.owner }
+        ) return@firstNotNullOfOrNull null
+        // The native background-update hook can be the first callback
+        // after a reused owner receives a different expanded child.
+        val currentTarget = runCatching {
+            api.findContentBackgroundTarget(state.target.owner)
+        }.getOrNull()
+        val target = when {
+            currentTarget?.expandedView === view -> currentTarget
+            currentTarget == null && state.target.expandedView === view -> state.target
+            else -> null
+        }
+        target?.let { it to state.notificationLightContext }
+    } ?: return
+    applyLightExpandedBackground(api, tracked.first, tracked.second)
 }
 
 internal fun IslandExpandedMediaAmbientFlowHooker.shouldUseLightTheme(context: Context): Boolean {
@@ -426,10 +469,19 @@ internal fun IslandExpandedMediaAmbientFlowHooker.shouldUseLightTheme(context: C
 }
 
 internal fun IslandExpandedMediaAmbientFlowHooker.restoreTrackedTheme(view: View, api: NativeApi) {
-    themeStates.remove(view)?.let { state ->
+    themeStates.remove(view)?.get()?.let { state ->
+        state.detachFromOwner()
         IslandExpandedMediaAmbientFlowHooker.lightBackgroundModes.remove(state.target.expandedView)
         state.miniBar?.backgroundTintList = state.originalMiniBarTint
-        api.restoreNativeExpandedBackground(state.target)
+        // The owner can outlive its expanded child. Resolve the current child
+        // for native restoration; only fall back to the saved one when it is
+        // still in this owner's actual ancestor chain.
+        val currentTarget = runCatching { api.findContentBackgroundTarget(view) }.getOrNull()
+        val restoreTarget = currentTarget ?: state.target.takeIf { saved ->
+            generateSequence(saved.expandedView) { it.parent as? View }
+                .any { it === view }
+        }
+        restoreTarget?.let(api::restoreNativeExpandedBackground)
     }
 }
 
@@ -663,35 +715,39 @@ internal fun IslandExpandedMediaAmbientFlowHooker.scheduleCustomFlowColors(
         return
     }
     val bitmap = MediaArtworkSampler.sample(drawable) ?: return
-    state.customColorToken = token
-    // Keep the displayed artwork while the next request is prepared.
-    val request = state.request.incrementAndGet()
-    runCatching {
-        colorExecutor.execute {
-            if (binderStates[binder] !== state || state.request.get() != request) {
-                bitmap.recycle()
-                return@execute
-            }
-            val artwork = runCatching { MediaFlowArtwork.prepare(bitmap, blur = false) }
-                .onFailure { HookLogger.e(TAG, "提取展开态媒体柔光颜色失败", it) }
-                .getOrNull()
-            bitmap.recycle()
-            Handler(Looper.getMainLooper()).post {
-                if (binderStates[binder] !== state || state.request.get() != request) return@post
-                if (!isCustomMode(currentMode()) || artwork == null) {
-                    if (artwork == null) state.customColorToken = null
-                    return@post
+    submitOwnedMediaSample(
+        sample = bitmap,
+        submit = { sample ->
+            state.customColorToken = token
+            // Keep the displayed artwork while the next request is prepared.
+            val request = state.request.incrementAndGet()
+            colorExecutor.execute {
+                val artwork = try {
+                    if (binderStates[binder] !== state || state.request.get() != request) return@execute
+                    runCatching { MediaFlowArtwork.prepare(sample, blur = false) }
+                        .onFailure { failure ->
+                            runCatching { HookLogger.e(TAG, "提取展开态媒体柔光颜色失败", failure) }
+                        }
+                        .getOrNull()
+                } finally {
+                    runCatching { if (!sample.isRecycled) sample.recycle() }
                 }
-                state.customArtwork = artwork
-                state.customViews.values.toList().forEach {
-                    configureCustomFlowView(binder, state, it, api)
+                Handler(Looper.getMainLooper()).post {
+                    if (binderStates[binder] !== state || state.request.get() != request) return@post
+                    if (!isCustomMode(currentMode()) || artwork == null) {
+                        if (artwork == null) state.customColorToken = null
+                        return@post
+                    }
+                    state.customArtwork = artwork
+                    state.customViews.values.toList().forEach {
+                        configureCustomFlowView(binder, state, it, api)
+                    }
                 }
             }
-        }
-    }.onFailure { error ->
-        bitmap.recycle()
-        HookLogger.e(TAG, "调度展开态媒体柔光取色失败", error)
-    }
+        },
+        discard = { sample -> if (!sample.isRecycled) sample.recycle() },
+        reportFailure = { failure -> HookLogger.e(TAG, "调度展开态媒体柔光取色失败", failure) },
+    )
 }
 
 internal fun IslandExpandedMediaAmbientFlowHooker.removeCustomFlow(binder: Any) {
@@ -735,45 +791,48 @@ internal fun IslandExpandedMediaAmbientFlowHooker.scheduleCoverColors(binder: An
         )
     }
     val bitmap = MediaArtworkSampler.sample(drawable) ?: return
-    state.colorToken = token
-    state.palette = null
-    val request = state.request.incrementAndGet()
-
-    runCatching {
-        colorExecutor.execute {
-            if (binderStates[binder] !== state || state.request.get() != request) {
-                bitmap.recycle()
-                return@execute
-            }
-            val palette = runCatching {
-                MediaAmbientFlowPaletteExtractor.extractCoverMainColor(bitmap)
-                    ?.let(api::createPalette)
-            }
-                .onFailure { HookLogger.e(TAG, "提取展开态媒体颜色失败", it) }
-                .getOrNull()
-            bitmap.recycle()
-            primaryView.post {
-                val current = binderStates[binder]
-                if (current !== state || current.request.get() != request) return@post
-                if (palette == null) {
-                    current.colorToken = null
-                    return@post
+    submitOwnedMediaSample(
+        sample = bitmap,
+        submit = { sample ->
+            state.colorToken = token
+            state.palette = null
+            val request = state.request.incrementAndGet()
+            colorExecutor.execute {
+                val palette = try {
+                    if (binderStates[binder] !== state || state.request.get() != request) return@execute
+                    runCatching {
+                        MediaAmbientFlowPaletteExtractor.extractCoverMainColor(sample)
+                            ?.let(api::createPalette)
+                    }
+                        .onFailure { failure ->
+                            runCatching { HookLogger.e(TAG, "提取展开态媒体颜色失败", failure) }
+                        }
+                        .getOrNull()
+                } finally {
+                    runCatching { if (!sample.isRecycled) sample.recycle() }
                 }
-                if (currentMode() !=
-                    RootConstants.ISLAND_EXPANDED_MEDIA_AMBIENT_FLOW_MODE_COVER_COLOR
-                ) return@post
-                val currentPrimary = api.getMusicBgViews(binder).firstOrNull() ?: return@post
-                current.palette = palette
-                if (BuildConfig.DEBUG) {
-                    HookLogger.d(TAG, "流光取色应用: mainColor=#%06X".format(palette.mainColor))
+                primaryView.post {
+                    val current = binderStates[binder]
+                    if (current !== state || current.request.get() != request) return@post
+                    if (palette == null) {
+                        current.colorToken = null
+                        return@post
+                    }
+                    if (currentMode() !=
+                        RootConstants.ISLAND_EXPANDED_MEDIA_AMBIENT_FLOW_MODE_COVER_COLOR
+                    ) return@post
+                    val currentPrimary = api.getMusicBgViews(binder).firstOrNull() ?: return@post
+                    current.palette = palette
+                    if (BuildConfig.DEBUG) {
+                        HookLogger.d(TAG, "流光取色应用: mainColor=#%06X".format(palette.mainColor))
+                    }
+                    api.setGradientColor(currentPrimary, palette.mainColor, palette.colors)
                 }
-                api.setGradientColor(currentPrimary, palette.mainColor, palette.colors)
             }
-        }
-    }.onFailure { error ->
-        bitmap.recycle()
-        HookLogger.e(TAG, "调度展开态媒体取色任务失败", error)
-    }
+        },
+        discard = { sample -> if (!sample.isRecycled) sample.recycle() },
+        reportFailure = { failure -> HookLogger.e(TAG, "调度展开态媒体取色任务失败", failure) },
+    )
 }
 
 /**
@@ -794,36 +853,43 @@ internal fun IslandExpandedMediaAmbientFlowHooker.onIslandAlbumIconUpdated(iconD
     }
     // 图标是视图持有的 Drawable，生命周期不受控，同步采样成小图后再异步取色。
     val bitmap = MediaArtworkSampler.sample(iconDrawable) ?: return
-    iconColorToken = token
-    iconColorPalette = null
-    val request = iconColorRequest.incrementAndGet()
-    if (BuildConfig.DEBUG) {
-        HookLogger.d(TAG, "流光取色(图标): 调度 token=$token bitmap=${bitmap.width}x${bitmap.height}")
-    }
-    runCatching {
-        colorExecutor.execute {
-            val palette = runCatching {
-                MediaAmbientFlowPaletteExtractor.extractCoverMainColor(bitmap)
-                    ?.let { nativeApi?.createPalette(it) }
+    submitOwnedMediaSample(
+        sample = bitmap,
+        submit = { sample ->
+            iconColorToken = token
+            iconColorPalette = null
+            val request = iconColorRequest.incrementAndGet()
+            if (BuildConfig.DEBUG) {
+                HookLogger.d(TAG, "流光取色(图标): 调度 token=$token bitmap=${sample.width}x${sample.height}")
             }
-                .onFailure { HookLogger.e(TAG, "提取展开态媒体图标颜色失败", it) }
-                .getOrNull()
-            bitmap.recycle()
-            if (palette == null || iconColorRequest.get() != request) return@execute
-            iconColorPalette = palette
-            Handler(Looper.getMainLooper()).post {
-                if (iconColorRequest.get() != request) return@post
-                if (currentMode() != RootConstants.ISLAND_EXPANDED_MEDIA_AMBIENT_FLOW_MODE_COVER_COLOR) return@post
-                if (BuildConfig.DEBUG) {
-                    HookLogger.d(TAG, "流光取色应用(图标): mainColor=#%06X".format(palette.mainColor))
+            colorExecutor.execute {
+                val palette = try {
+                    runCatching {
+                        MediaAmbientFlowPaletteExtractor.extractCoverMainColor(sample)
+                            ?.let { nativeApi?.createPalette(it) }
+                    }
+                        .onFailure { failure ->
+                            runCatching { HookLogger.e(TAG, "提取展开态媒体图标颜色失败", failure) }
+                        }
+                        .getOrNull()
+                } finally {
+                    runCatching { if (!sample.isRecycled) sample.recycle() }
                 }
-                applyCoverPalette(palette)
+                if (palette == null || iconColorRequest.get() != request) return@execute
+                iconColorPalette = palette
+                Handler(Looper.getMainLooper()).post {
+                    if (iconColorRequest.get() != request) return@post
+                    if (currentMode() != RootConstants.ISLAND_EXPANDED_MEDIA_AMBIENT_FLOW_MODE_COVER_COLOR) return@post
+                    if (BuildConfig.DEBUG) {
+                        HookLogger.d(TAG, "流光取色应用(图标): mainColor=#%06X".format(palette.mainColor))
+                    }
+                    applyCoverPalette(palette)
+                }
             }
-        }
-    }.onFailure { error ->
-        bitmap.recycle()
-        HookLogger.e(TAG, "调度展开态媒体图标取色任务失败", error)
-    }
+        },
+        discard = { sample -> if (!sample.isRecycled) sample.recycle() },
+        reportFailure = { failure -> HookLogger.e(TAG, "调度展开态媒体图标取色任务失败", failure) },
+    )
 }
 
 internal fun IslandExpandedMediaAmbientFlowHooker.applyCoverPalette(palette: MediaAmbientFlowPalette) {

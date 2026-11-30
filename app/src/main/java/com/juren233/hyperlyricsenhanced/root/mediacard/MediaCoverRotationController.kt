@@ -1,12 +1,13 @@
 package com.juren233.hyperlyricsenhanced.root.mediacard
 
-import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.animation.LinearInterpolator
 import android.widget.ImageView
+import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
 internal object MediaCoverRotationController {
@@ -44,7 +45,8 @@ internal object MediaCoverRotationController {
     fun detach(view: ImageView) {
         runOnMain {
             val state = states.remove(view) ?: return@runOnMain
-            view.removeOnAttachStateChangeListener(attachStateListener)
+            runCatching { view.removeOnAttachStateChangeListener(attachStateListener) }
+                .onFailure { logCleanupFailure("remove attach listener", it) }
             stopAnimator(view, state, resetRotation = true)
         }
     }
@@ -52,8 +54,10 @@ internal object MediaCoverRotationController {
     fun cleanup() {
         runOnMain {
             states.toList().forEach { (view, state) ->
-                view.removeOnAttachStateChangeListener(attachStateListener)
-                stopAnimator(view, state, resetRotation = true)
+                runCatching { view.removeOnAttachStateChangeListener(attachStateListener) }
+                    .onFailure { logCleanupFailure("cleanup attach listener", it) }
+                runCatching { stopAnimator(view, state, resetRotation = true) }
+                    .onFailure { logCleanupFailure("cleanup animator", it) }
             }
             states.clear()
         }
@@ -66,16 +70,21 @@ internal object MediaCoverRotationController {
             if (animator.isPaused) animator.resume()
             return
         }
-        state.animator = ObjectAnimator.ofFloat(
-            view,
-            View.ROTATION,
-            view.rotation,
-            view.rotation + 360f
-        ).apply {
+        val viewReference = WeakReference(view)
+        state.animator = ValueAnimator.ofFloat(view.rotation, view.rotation + 360f).apply {
             duration = ROTATION_DURATION_MS
             interpolator = LinearInterpolator()
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.RESTART
+            addUpdateListener { animation ->
+                val liveView = viewReference.get() ?: run {
+                    if (state.animator === animation) state.animator = null
+                    runCatching { animation.removeAllUpdateListeners() }
+                    runCatching { animation.cancel() }
+                    return@addUpdateListener
+                }
+                liveView.rotation = animation.animatedValue as Float
+            }
             start()
         }
     }
@@ -89,9 +98,20 @@ internal object MediaCoverRotationController {
         state: RotationState,
         resetRotation: Boolean
     ) {
-        state.animator?.cancel()
+        val animator = state.animator
         state.animator = null
-        if (resetRotation) view.rotation = 0f
+        runCatching { animator?.removeAllUpdateListeners() }
+            .onFailure { logCleanupFailure("remove animator update listener", it) }
+        runCatching { animator?.cancel() }
+            .onFailure { logCleanupFailure("cancel animator", it) }
+        if (resetRotation) {
+            runCatching { view.rotation = 0f }
+                .onFailure { logCleanupFailure("reset native rotation", it) }
+        }
+    }
+
+    private fun logCleanupFailure(stage: String, error: Throwable) {
+        runCatching { HookLogger.e("MediaCoverRotationController", "媒体封面旋转清理失败: $stage", error) }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -101,6 +121,6 @@ internal object MediaCoverRotationController {
 
     private data class RotationState(
         var playbackActive: Boolean = false,
-        var animator: ObjectAnimator? = null
+        var animator: ValueAnimator? = null
     )
 }

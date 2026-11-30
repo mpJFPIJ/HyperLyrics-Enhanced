@@ -249,18 +249,32 @@ object MediaMetadataHelper {
 
     /**
      * Return only the artwork cached for the currently active media identity.
-     * The title check prevents a rebuilt island from borrowing the previous track's cover
-     * while MediaSession and lyric callbacks are crossing during a track change.
+     * A rebuilt island must still belong to the same full media identity. Equal song titles
+     * alone are insufficient when two tracks have different media IDs or artists.
      */
     fun currentCachedArtwork(
         context: Context,
         packageName: String,
         expectedTitle: String?,
+        expectedCacheKey: String?,
     ): Bitmap? {
-        val expected = expectedTitle?.takeIf(String::isNotBlank) ?: return null
         val token = currentArtworkCaptureToken(context, packageName) ?: return null
-        if (!artworkTitlesMatch(token.title, expected)) return null
+        if (!artworkIdentityMatches(token.title, token.cacheKey, expectedTitle, expectedCacheKey)) {
+            return null
+        }
         return cachedArtwork(token.cacheKey)?.bitmap
+    }
+
+    internal fun artworkIdentityMatches(
+        actualTitle: String,
+        actualCacheKey: String,
+        expectedTitle: String?,
+        expectedCacheKey: String?,
+    ): Boolean {
+        val title = expectedTitle?.takeIf(String::isNotBlank) ?: return false
+        val key = expectedCacheKey?.takeIf(String::isNotBlank) ?: return false
+        return actualCacheKey.isNotBlank() && actualCacheKey == key &&
+            artworkTitlesMatch(actualTitle, title)
     }
 
     internal fun artworkTitlesMatch(actualTitle: String, expectedTitle: String): Boolean {
@@ -278,19 +292,40 @@ object MediaMetadataHelper {
         if (!isUsableArtwork(bitmap)) return false
         val currentToken = currentArtworkCaptureToken(context, token.packageName) ?: return false
         if (currentToken.cacheKey != token.cacheKey) return false
-        val changed = cacheArtwork(
-            cacheKey = token.cacheKey,
-            bitmap = bitmap,
-            source = ArtworkSource.NATIVE_ISLAND_DRAWABLE,
-        )
-        if (changed) {
-            debugLog(
-                logger,
-                "原生超级岛封面已缓存: package=${token.packageName}, " +
-                    "key=${token.cacheKey.hashCode().toUInt().toString(16)}, " +
-                    "size=${bitmap.width}x${bitmap.height}",
+        var inserted = false
+        val changed = runCatching {
+            cacheArtwork(
+                cacheKey = token.cacheKey,
+                bitmap = bitmap,
+                source = ArtworkSource.NATIVE_ISLAND_DRAWABLE,
+                onInserted = { inserted = true },
             )
-            notifyArtworkResolved()
+        }.getOrElse { failure ->
+            // Cache maintenance can fail *after* inserting the sample.
+            // Even if another thread already replaced the map entry,
+            // an observed insertion may have escaped to a live consumer.
+            val retained = retainArtworkAfterFailedCacheWrite(inserted) {
+                synchronized(artworkLock) { artworkCache[token.cacheKey]?.bitmap === bitmap }
+            }
+            runCatching {
+                logger?.w(ARTWORK_LOG_TAG, "原生封面缓存提交异常: retained=$retained", failure)
+            }
+            retained
+        }
+        if (changed) {
+            runCatching {
+                debugLog(
+                    logger,
+                    "原生超级岛封面已缓存: package=${token.packageName}, " +
+                        "key=${token.cacheKey.hashCode().toUInt().toString(16)}, " +
+                        "size=${bitmap.width}x${bitmap.height}",
+                )
+            }.onFailure { failure ->
+                runCatching { logger?.w(ARTWORK_LOG_TAG, "原生封面缓存日志失败", failure) }
+            }
+            runCatching { notifyArtworkResolved() }.onFailure { failure ->
+                runCatching { logger?.w(ARTWORK_LOG_TAG, "原生封面缓存通知失败", failure) }
+            }
         }
         return changed
     }
@@ -881,6 +916,7 @@ object MediaMetadataHelper {
         cacheKey: String,
         bitmap: Bitmap,
         source: ArtworkSource,
+        onInserted: (() -> Unit)? = null,
     ): Boolean {
         if (!isUsableArtwork(bitmap)) return false
         val fingerprint = artworkFingerprint(bitmap)
@@ -896,6 +932,7 @@ object MediaMetadataHelper {
                 return@synchronized false
             }
             artworkCache[cacheKey] = ArtworkCacheEntry(bitmap, source, fingerprint)
+            onInserted?.invoke()
             trimArtworkCache()
             true
         }

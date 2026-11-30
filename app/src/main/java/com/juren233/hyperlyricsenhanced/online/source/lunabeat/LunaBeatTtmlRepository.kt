@@ -7,7 +7,10 @@
 package com.juren233.hyperlyricsenhanced.online.source.lunabeat
 
 import android.content.Context
+import android.util.AtomicFile
 import com.juren233.hyperlyricsenhanced.BuildConfig
+import com.juren233.hyperlyricsenhanced.online.OnlineAtomicCacheFilePolicy
+import com.juren233.hyperlyricsenhanced.online.OnlineBytePayloadLimit
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,6 +48,27 @@ internal inline fun <T> resolveLunaBeatCatalogEntry(
     return refreshAfterMiss()
 }
 
+internal object LunaBeatEtagPolicy {
+    fun canRevalidate(
+        etag: String?,
+        etagIndexRevision: String?,
+        durableIndexRevision: String?,
+    ): Boolean = !etag.isNullOrBlank() && !etagIndexRevision.isNullOrBlank() &&
+        etagIndexRevision == durableIndexRevision
+}
+
+/** Catalog IDs are remote data, never filesystem path components. */
+internal object LunaBeatCacheFilePolicy {
+    private val safeId = Regex("[A-Za-z0-9_-]{1,128}")
+    private val reservedHashedId = Regex("id_[0-9a-f]{64}")
+
+    fun fileName(id: String): String {
+        if (safeId.matches(id) && !reservedHashedId.matches(id)) return "$id.ttml"
+        val digest = MessageDigest.getInstance("SHA-256").digest(id.toByteArray(Charsets.UTF_8))
+        return "id_" + digest.joinToString("") { "%02x".format(it.toInt() and 0xff) } + ".ttml"
+    }
+}
+
 /** Revisioned, local-first client for LunaBeat TTML Hub's public static catalog. */
 internal object LunaBeatTtmlRepository {
     private const val TAG = "LunaBeatTtml"
@@ -58,6 +82,7 @@ internal object LunaBeatTtmlRepository {
     private const val PREFS_NAME = "lunabeat_ttml_hub"
     private const val KEY_LAST_CHECK = "last_check"
     private const val KEY_ETAG = "manifest_etag"
+    private const val KEY_ETAG_INDEX_REVISION = "manifest_etag_index_revision"
     private const val INDEX_FILE_NAME = "songs-v2.json"
 
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
@@ -145,8 +170,11 @@ internal object LunaBeatTtmlRepository {
             .header("Accept", "application/json")
             .header("User-Agent", "HyperLyrics-Enhanced/${BuildConfig.VERSION_NAME}")
             .apply {
-                prefs.getString(KEY_ETAG, null)?.takeIf(String::isNotBlank)?.let {
-                    header("If-None-Match", it)
+                val etag = prefs.getString(KEY_ETAG, null)
+                val validatedRevision = prefs.getString(KEY_ETAG_INDEX_REVISION, null)
+                val durableRevision = loadCachedIndex(context)?.revision
+                if (LunaBeatEtagPolicy.canRevalidate(etag, validatedRevision, durableRevision)) {
+                    header("If-None-Match", requireNotNull(etag))
                 }
             }
             .build()
@@ -155,7 +183,16 @@ internal object LunaBeatTtmlRepository {
             .getOrNull() ?: return cachedAfterNetworkCheck()
         manifestResponse.use { response ->
             prefs.edit().putLong(KEY_LAST_CHECK, now).apply()
-            if (response.code == 304) return cachedAfterNetworkCheck()
+            if (response.code == 304) {
+                val validRevision = prefs.getString(KEY_ETAG_INDEX_REVISION, null)
+                if (loadCachedIndex(context)?.revision != validRevision || validRevision == null) {
+                    // A disk failure between request and 304 invalidates the
+                    // validator. Allow the next lookup to retry immediately.
+                    prefs.edit().remove(KEY_ETAG).remove(KEY_ETAG_INDEX_REVISION)
+                        .remove(KEY_LAST_CHECK).apply()
+                }
+                return cachedAfterNetworkCheck()
+            }
             if (!response.isSuccessful) return cachedAfterNetworkCheck()
             val manifestBytes = response.body?.readLimited(MAX_MANIFEST_BYTES)
                 ?: return cachedAfterNetworkCheck()
@@ -165,8 +202,11 @@ internal object LunaBeatTtmlRepository {
             if (manifest.schemaVersion != 2 || manifest.index.isBlank()) {
                 return cachedAfterNetworkCheck()
             }
-            if (cached?.revision == manifest.revision) {
-                prefs.edit().putString(KEY_ETAG, response.header("ETag")).apply()
+            if (cached?.revision == manifest.revision &&
+                loadCachedIndex(context)?.revision == manifest.revision
+            ) {
+                prefs.edit().putString(KEY_ETAG, response.header("ETag"))
+                    .putString(KEY_ETAG_INDEX_REVISION, manifest.revision).apply()
                 return cachedAfterNetworkCheck()
             }
             val indexUrl = BASE_URL + "api/v1/" + manifest.index.trimStart('/')
@@ -186,8 +226,15 @@ internal object LunaBeatTtmlRepository {
             }
             val downloaded = parseIndex(indexBytes) ?: return cachedAfterNetworkCheck()
             if (downloaded.revision != manifest.revision) return cachedAfterNetworkCheck()
-            writeAtomically(indexFile(context), indexBytes)
-            prefs.edit().putString(KEY_ETAG, response.header("ETag")).apply()
+            if (writeAtomically(indexFile(context), indexBytes)) {
+                // ETag 304 is safe only when matching index bytes survive a
+                // process restart; an in-memory update alone is not enough.
+                prefs.edit().putString(KEY_ETAG, response.header("ETag"))
+                    .putString(KEY_ETAG_INDEX_REVISION, manifest.revision).apply()
+            } else {
+                prefs.edit().remove(KEY_ETAG).remove(KEY_ETAG_INDEX_REVISION)
+                    .remove(KEY_LAST_CHECK).apply()
+            }
             rememberIndex(downloaded)
             return CatalogIndexSnapshot(downloaded, networkChecked = true)
         }
@@ -195,8 +242,12 @@ internal object LunaBeatTtmlRepository {
 
     private fun loadCachedIndex(context: Context): CatalogIndex? {
         val file = indexFile(context)
-        if (!file.isFile || file.length() !in 1..MAX_INDEX_BYTES.toLong()) return null
-        return runCatching { parseIndex(file.readBytes()) }.getOrNull()
+        val readableFile = OnlineAtomicCacheFilePolicy.readableSource(file) ?: return null
+        if (readableFile.length() !in 1..MAX_INDEX_BYTES.toLong()) return null
+        return runCatching {
+            OnlineAtomicCacheFilePolicy.openRead(file) { AtomicFile(file).openRead() }
+                .use { parseIndex(OnlineBytePayloadLimit.read(it, MAX_INDEX_BYTES)) }
+        }.getOrNull()
     }
 
     private fun parseIndex(bytes: ByteArray): CatalogIndex? {
@@ -229,11 +280,17 @@ internal object LunaBeatTtmlRepository {
     }
 
     private fun loadTtml(context: Context, song: CatalogSong): ByteArray? {
-        val cacheFile = File(cacheDir(context), "${song.id}.ttml")
-        if (cacheFile.isFile && cacheFile.length() in 1..MAX_TTML_BYTES.toLong()) {
-            val cached = runCatching { cacheFile.readBytes() }.getOrNull()
-            if (cached != null && sha256(cached).equals(song.sha256, ignoreCase = true)) return cached
-            cacheFile.delete()
+        val cacheFile = File(cacheDir(context), LunaBeatCacheFilePolicy.fileName(song.id))
+        val readableFile = OnlineAtomicCacheFilePolicy.readableSource(cacheFile)
+        if (readableFile != null) {
+            if (readableFile.length() in 1..MAX_TTML_BYTES.toLong()) {
+                val cached = runCatching {
+                    OnlineAtomicCacheFilePolicy.openRead(cacheFile) { AtomicFile(cacheFile).openRead() }
+                        .use { OnlineBytePayloadLimit.read(it, MAX_TTML_BYTES) }
+                }.getOrNull()
+                if (cached != null && sha256(cached).equals(song.sha256, ignoreCase = true)) return cached
+            }
+            AtomicFile(cacheFile).delete()
         }
         val normalizedPath = song.path.trimStart('/')
         if (!normalizedPath.startsWith("lyrics/") || ".." in normalizedPath) return null
@@ -258,16 +315,19 @@ internal object LunaBeatTtmlRepository {
 
     private fun indexFile(context: Context): File = File(cacheDir(context), INDEX_FILE_NAME)
 
-    private fun writeAtomically(target: File, bytes: ByteArray) {
-        runCatching {
+    private fun writeAtomically(target: File, bytes: ByteArray): Boolean {
+        return runCatching {
             target.parentFile?.mkdirs()
-            val temporary = File(target.parentFile, target.name + ".tmp")
-            temporary.writeBytes(bytes)
-            if (!temporary.renameTo(target)) {
-                target.writeBytes(bytes)
-                temporary.delete()
+            val atomic = AtomicFile(target)
+            val stream = atomic.startWrite()
+            try {
+                stream.write(bytes)
+                atomic.finishWrite(stream)
+            } catch (failure: Exception) {
+                atomic.failWrite(stream)
+                throw failure
             }
-        }.onFailure { debug("cache write failed: ${it.javaClass.simpleName}") }
+        }.onFailure { debug("cache write failed: ${it.javaClass.simpleName}") }.isSuccess
     }
 
     private fun okhttp3.ResponseBody.readLimited(maxBytes: Int): ByteArray? {

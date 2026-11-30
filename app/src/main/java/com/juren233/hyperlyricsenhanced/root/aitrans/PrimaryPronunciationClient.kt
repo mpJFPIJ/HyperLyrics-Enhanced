@@ -132,7 +132,7 @@ trans는 항상 빈 문자열이며 roma에는 발음만 한글로 적는다.
                     val status = conn.responseCode
                     if (status == 200) {
                         response = conn.inputStream.bufferedReader(Charsets.UTF_8)
-                            .use { it.readText().take(128 * 1024) }
+                            .use { BoundedHttpBodyReader.readPrefix(it, 128 * 1024) }
                         break
                     }
                     LogManager.w("AppleMusicAiService",

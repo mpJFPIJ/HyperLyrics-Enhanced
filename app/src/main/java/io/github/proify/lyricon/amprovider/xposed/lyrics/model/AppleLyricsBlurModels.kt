@@ -54,6 +54,11 @@ internal data class AppleLyricsFollowRecheck(
     /** Main-thread only; excluded from identity so callbacks can compare the pending instance. */
     var transientRecheckCount: Int = 0
     var transientRecheckQueued: Boolean = false
+    /** A cooldown-expiry callback may arrive long after the original settle window. */
+    var transientWindowStartMs: Long = notBeforeMs
+    /** One-shot follow recheck at the previous active row's 4s cooldown end. */
+    var cooldownRecheckQueued: Boolean = false
+    var cooldownRecheckDelivered: Boolean = false
     /** Reflection returning normally is a sent scroll request, not a visible row. */
     var dispatchedTargetPosition: Int? = null
     var dispatchedAtMs: Long = 0L
@@ -125,7 +130,7 @@ internal object AppleLyricsFollowRecheckPolicy {
      * Layout/scroll/idle hooks may all arrive together; only one callback is queued at a time. */
     fun queueTransientRecheck(pending: AppleLyricsFollowRecheck, nowMs: Long): Long? {
         if (nowMs < pending.notBeforeMs ||
-            nowMs - pending.notBeforeMs > MAX_TRANSIENT_RECHECK_WINDOW_MS ||
+            nowMs - pending.transientWindowStartMs > MAX_TRANSIENT_RECHECK_WINDOW_MS ||
             pending.transientRecheckQueued ||
             pending.transientRecheckCount >= TRANSIENT_RECHECK_DELAYS_MS.size
         ) return null
@@ -137,6 +142,33 @@ internal object AppleLyricsFollowRecheckPolicy {
 
     fun onTransientRecheckDelivered(pending: AppleLyricsFollowRecheck) {
         pending.transientRecheckQueued = false
+    }
+
+    fun queueCooldownRecheck(
+        pending: AppleLyricsFollowRecheck, nowMs: Long, lastRecoveryAtMs: Long,
+    ): Long? {
+        if (pending.cooldownRecheckQueued || pending.cooldownRecheckDelivered ||
+            pending.dispatchedTargetPosition != null
+        ) return null
+        val remaining = AppleLyricsFollowRecoveryPolicy.cooldownRemainingMs(
+            nowMs, lastRecoveryAtMs,
+        ) ?: return null
+        pending.cooldownRecheckQueued = true
+        return remaining
+    }
+
+    fun onCooldownRecheckDelivered(pending: AppleLyricsFollowRecheck, nowMs: Long) {
+        pending.cooldownRecheckQueued = false
+        if (pending.cooldownRecheckDelivered) return
+        pending.cooldownRecheckDelivered = true
+        // The cooldown can outlive the entire initial 2.5s transient budget.
+        // Renew it exactly once when the new row becomes eligible, without
+        // extending it on arbitrary layout/scroll callbacks. Preserve any
+        // already-queued transient callback's deduplication flag.
+        if (pending.dispatchedTargetPosition == null) {
+            pending.transientWindowStartMs = maxOf(nowMs, pending.notBeforeMs)
+            pending.transientRecheckCount = 0
+        }
     }
 
     /** After a successful reflected method invocation, wait for the host to

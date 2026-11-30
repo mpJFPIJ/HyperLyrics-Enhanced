@@ -133,6 +133,20 @@ internal fun AppleLyricsSupplementHooks.ensureAppleLyricsScrollTracking(
             val currentRecycler = changedView as? ViewGroup ?: return@addOnLayoutChangeListener
             currentAppleLyricsSongId?.let { currentSongId ->
                 captureAppleLyricsScrollSnapshot(currentRecycler, currentSongId)
+                // A successful layout is not a replacement for verified
+                // adapter ownership. Capture currently cannot rebind an
+                // unknown adapter whose outgoing rows were still attached.
+                if (BuildConfig.DEBUG) {
+                    val currentAdapter = blurHooks.appleRecyclerAdapter(currentRecycler)
+                    if (currentAdapter != null &&
+                        !scrollPresentationState.ownsViewport(
+                            currentRecycler, currentAdapter, currentSongId,
+                        )
+                    ) AppleLyricUiRuntimeProbe.record(
+                        "scroll_viewport_unowned_layout",
+                        "attachedRows=${currentRecycler.childCount}", currentRecycler,
+                    )
+                }
             }
         }
         ProviderLogger.debug(
@@ -148,12 +162,18 @@ internal fun AppleLyricsSupplementHooks.ensureAppleLyricsScrollTracking(
         if (currentAppleLyricsSongId == songId && adapter === presentedAdapter &&
             blurHooks.isAppleLyricsRecyclerAdapter(adapter)
         ) {
-            scrollPresentationState.bindPresentedViewport(
+            val decision = scrollPresentationState.bindPresentedViewport(
                 recycler, adapter, songId, hasAttachedRows = recycler.childCount > 0,
             )
+            if (BuildConfig.DEBUG) AppleLyricUiRuntimeProbe.record(
+                "scroll_viewport_owner_bind",
+                "ownerDecision=${decision.code} attachedRows=${recycler.childCount}", recycler,
+            )
         }
-        // The outgoing children can survive the adapter swap until the next layout.
-        // The listeners will capture the newly presented viewport after that layout.
+        // Outgoing children may survive an adapter swap. The listeners only
+        // capture an already-owned viewport; they CANNOT safely admit an
+        // unknown populated adapter on a later layout without a new native
+        // song/row identity proof. The numeric decision trace records this gap.
         return
     }
     captureAppleLyricsScrollSnapshot(recycler, songId)
@@ -465,12 +485,16 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
             )
         ) {
             if (attempts == 2) {
-                AppleLyricUiRuntimeProbe.record(
-                    "scroll_restore_duplicate_suppressed",
-                    "attempt=$attempts target=$targetPosition " +
-                        "observed=${currentPosition ?: -1} " +
-                        "itemCount=$itemCount",
-                )
+                AppleLyricUiRuntimeProbe.recordLazy(
+                    "scroll_restore_duplicate_suppressed", recycler,
+                ) {
+                    // This refusal can explain a visibly stranded lyric
+                    // after a presentation restore. Route a real View root
+                    // so NPatch can receive it, without exporting native
+                    // target/observed offsets or an adapter identity.
+                    "attempt=$attempts position=$targetPosition " +
+                        "visibleCount=${recycler.childCount}"
+                }
             }
             if (attempts >= 8) finishRestore()
             return@OnPreDrawListener true

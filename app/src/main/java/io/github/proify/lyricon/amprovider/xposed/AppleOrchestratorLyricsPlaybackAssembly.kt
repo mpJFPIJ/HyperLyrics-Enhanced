@@ -70,6 +70,8 @@ import io.github.proify.lyricon.amprovider.xposed.hooks.AppleDebugNetworkHooks
 import io.github.proify.lyricon.amprovider.xposed.hooks.AppleAtmosVolumeDiagnostics
 import io.github.proify.lyricon.amprovider.xposed.hooks.AppleFrameworkMetadataHooks
 import io.github.proify.lyricon.amprovider.xposed.hooks.ApplePlaybackHooks
+import io.github.proify.lyricon.amprovider.xposed.hooks.ApplePlaybackSongIdentityPolicy
+import io.github.proify.lyricon.amprovider.xposed.hooks.ApplePlaybackSongIdentitySnapshot
 import io.github.proify.lyricon.amprovider.xposed.hooks.FunctionalAppleMusicHookModule
 import io.github.proify.lyricon.amprovider.xposed.lyrics.AppleOnlineSourceMenuHooks
 import io.github.proify.lyricon.amprovider.xposed.internal.ThreadLocalReentryGuard
@@ -433,7 +435,14 @@ internal class AppleOrchestratorLyricsPlaybackAssembly(
             currentLyricsSongId = lyricsHooks::currentSongId,
             onAcceptedSeek = { songId ->
                 runtime.mainHandler.post {
-                    if (lyricsHooks.currentSongId() == songId) {
+                    if (ApplePlaybackSongIdentityPolicy.mayDeliverPostedPresentationWake(
+                            requestedSongId = songId,
+                            now = ApplePlaybackSongIdentitySnapshot(
+                                lyricsSongId = lyricsHooks.currentSongId(),
+                                metadataSongId = playbackMetadataCoordinator.currentMetadataId(),
+                            ),
+                        )
+                    ) {
                         lyricsHooks.onAcceptedPlaybackSeek(songId)
                     }
                 }

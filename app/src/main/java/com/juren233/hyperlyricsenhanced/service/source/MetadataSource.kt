@@ -2,6 +2,7 @@ package com.juren233.hyperlyricsenhanced.service.source
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -21,6 +22,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
 class MetadataSource(
@@ -40,20 +42,22 @@ class MetadataSource(
     private var emptyStatePublished = false
     private var consecutiveMediaSessionAccessFailures = 0
     private var lastMediaSessionRecoveryElapsedRealtime = 0L
-    private var bitmapRetryCount = 0
     private val maxBitmapRetries = 5
     private val bitmapRetryDelayMs = 500L
     private var currentSongIdentifier = ""
+    private val songEpochCounter = AtomicLong(0L)
+    /** Independent of notification render timing: the UI may not have copied
+     * our emitted cover into DynamicLyricData when the next callback arrives. */
+    private var publishedCoverAvailable = false
     private var syncedSessionToken: MediaSession.Token? = null
-    private var lastEmittedDynamicTitle = ""
     private var lastPublishedActiveMediaPackages: Set<String>? = null
     private var lastActiveMediaPackagesPublishedAtMs = 0L
 
     val lyricUpdateFlow =
-        MutableSharedFlow<SyncData>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        MutableSharedFlow<SyncData>(replay = 1, extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     val newSongFlow =
-        MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        MutableSharedFlow<Long>(replay = 1, extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private val mediaCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -115,7 +119,7 @@ class MetadataSource(
 
     fun clearState() {
         currentSongIdentifier = ""
-        lastEmittedDynamicTitle = ""
+        publishedCoverAvailable = false
         cancelBitmapRetry()
         DynamicLyricData.updateLoadingAlbumArt(false)
         DynamicLyricData.updateFetchingLyrics(false)
@@ -200,6 +204,8 @@ class MetadataSource(
             unregisterAllControllers()
             clearState()
             emptyStatePublished = true
+            val songEpoch = songEpochCounter.incrementAndGet()
+            newSongFlow.tryEmit(songEpoch)
             lyricUpdateFlow.tryEmit(
                 SyncData(
                     identityTitle = "",
@@ -214,7 +220,8 @@ class MetadataSource(
                     albumBitmap = null,
                     notificationAlbumBitmap = null,
                     notificationAlbumBitmapCircular = null,
-                    identifier = ""
+                    identifier = "",
+                    songEpoch = songEpoch,
                 )
             )
             return
@@ -232,7 +239,7 @@ class MetadataSource(
                 unregisterAllControllers()
                 currentControllers.add(playingController)
                 playingController.registerCallback(mediaCallback)
-                syncToGlobalData(playingController)
+                if (!syncToGlobalData(playingController)) retireMissingSelectedController()
             } else if (hasTrackedMediaStateChanged(playingController)) {
                 // MIUI/部分播放器在息屏后可能不派发 MediaController 回调。
                 // 用当前会话对象补一次同步，确保切歌仍能刷新 AOD 焦点通知。
@@ -248,12 +255,37 @@ class MetadataSource(
                     currentControllers.add(controller)
                     controller.registerCallback(mediaCallback)
                 }
-                syncToGlobalData(preferredController)
+                if (!syncToGlobalData(preferredController)) retireMissingSelectedController()
             } else if (preferredController?.sessionToken != syncedSessionToken) {
                 // 会话集合未变但 SystemUI 确认的歌词来源播放器变了：改为同步该播放器。
+                if (!syncToGlobalData(preferredController)) retireMissingSelectedController()
+            } else if (preferredController != null &&
+                hasTrackedMediaStateChanged(preferredController)
+            ) {
+                // Poll while paused too: some players skip metadata callbacks.
                 syncToGlobalData(preferredController)
             }
         }
+    }
+
+    /** A selected controller may exist before its first metadata/playback
+     * state. Never leave the preceding controller's lyrics/artwork displayed. */
+    private fun retireMissingSelectedController() {
+        if (currentSongIdentifier.isEmpty() && !publishedCoverAvailable) return
+        currentSongIdentifier = ""
+        publishedCoverAvailable = false
+        syncedSessionToken = null
+        cancelBitmapRetry()
+        DynamicLyricData.clearBitmaps()
+        val epoch = songEpochCounter.incrementAndGet()
+        newSongFlow.tryEmit(epoch)
+        lyricUpdateFlow.tryEmit(SyncData(
+            identityTitle = "", identityArtist = "", identityAlbum = "",
+            dynamicTitle = "", duration = 0L, position = 0L, isPlaying = false,
+            currentPackageName = "", isNewSong = true,
+            albumBitmap = null, notificationAlbumBitmap = null,
+            notificationAlbumBitmapCircular = null, identifier = "", songEpoch = epoch,
+        ))
     }
 
     private fun isPlaying(controller: MediaController): Boolean =
@@ -286,11 +318,7 @@ class MetadataSource(
     private fun hasTrackedMediaStateChanged(controller: MediaController): Boolean {
         val metadata = controller.metadata ?: return false
         val playbackState = controller.playbackState
-        val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
-            ?.lines()
-            ?.firstOrNull { it.isNotBlank() }
-            ?.trim()
-            ?: "Playing~"
+        val title = MediaSongIdentity.canonicalTitle(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
         val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
         val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
@@ -307,6 +335,9 @@ class MetadataSource(
     }
 
     private fun unregisterAllControllers() {
+        // A retired controller must never publish a late cover when the newly
+        // selected controller does not yet expose metadata.
+        cancelBitmapRetry()
         for (controller in currentControllers) {
             try {
                 controller.unregisterCallback(mediaCallback)
@@ -317,28 +348,53 @@ class MetadataSource(
         currentControllers.clear()
     }
 
-    private fun syncToGlobalData(controller: MediaController?) {
+    private fun syncToGlobalData(
+        controller: MediaController?,
+        retryMetadata: MediaMetadata? = null,
+        retryBitmap: Bitmap? = null,
+        expectedIdentifier: String? = null,
+    ): Boolean {
         controller ?: run {
             LogManager.d(TAG, "syncToGlobalData 跳过: controller 为 null")
-            return
+            return false
         }
 
-        val metadata = controller.metadata ?: run {
+        val metadata = retryMetadata ?: controller.metadata ?: run {
             LogManager.d(TAG, "syncToGlobalData 跳过: metadata 为 null, pkg=${controller.packageName}")
-            return
+            return false
         }
         val playbackState = controller.playbackState ?: run {
             LogManager.d(TAG, "syncToGlobalData 跳过: playbackState 为 null, pkg=${controller.packageName}")
-            return
+            return false
+        }
+        if (expectedIdentifier != null) {
+            // The retry verified an earlier MediaMetadata snapshot. Revalidate
+            // the live selection and latest identity *before* any mutations;
+            // consume the snapshot with the copied artwork, not a second read.
+            val latestIdentifier = controller.metadata?.let { latest ->
+                MediaSongIdentity.buildFromRawMetadata(
+                    packageName = controller.packageName ?: "",
+                    rawTitle = latest.getString(MediaMetadata.METADATA_KEY_TITLE),
+                    artist = latest.getString(MediaMetadata.METADATA_KEY_ARTIST),
+                    album = latest.getString(MediaMetadata.METADATA_KEY_ALBUM),
+                    duration = latest.getLong(MediaMetadata.METADATA_KEY_DURATION),
+                )
+            }
+            if (!MediaSongIdentity.canApplyArtworkRetry(
+                    expectedIdentifier = expectedIdentifier,
+                    trackedIdentifier = currentSongIdentifier,
+                    latestIdentifier = latestIdentifier,
+                    selectedSessionMatches = selectTrackedController()?.sessionToken == controller.sessionToken,
+                )
+            ) {
+                LogManager.d(TAG, "封面重试同步跳过: 当前曲目或会话已变更")
+                return false
+            }
         }
         syncedSessionToken = controller.sessionToken
         val currentPackageName = controller.packageName ?: ""
 
-        val rawTitle = (metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
-            ?.lines()
-            ?.firstOrNull { it.isNotBlank() }
-            ?.trim()
-            ?: "Playing~")
+        val rawTitle = MediaSongIdentity.canonicalTitle(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
         val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
         val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
@@ -362,24 +418,42 @@ class MetadataSource(
             album = album,
             duration = duration,
         )
-        val isNewSong = (newIdentifier != currentSongIdentifier) || DynamicLyricData.currentState.albumBitmap == null
-        LogManager.d(TAG, "同步元数据: pkg=$currentPackageName, 标题=$rawTitle, 艺术家=$artist, 专辑=$album, 时长=${duration}ms, 新歌=$isNewSong")
+        val retainedCover = DynamicLyricData.currentState.albumBitmap
+        val recoveredNativeCover = if (!publishedCoverAvailable) {
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+        } else null
+        val isNewSong = MediaSongRefreshPolicy.needsNewSongPresentation(
+            currentIdentifier = newIdentifier,
+            previousIdentifier = currentSongIdentifier,
+            existingCoverPresent = publishedCoverAvailable,
+            nativeCoverAvailable = retryBitmap != null || recoveredNativeCover != null,
+        )
+        LogManager.d(
+            TAG,
+            "同步元数据: pkg=$currentPackageName, titlePresent=${rawTitle.isNotBlank()}, " +
+                "artistPresent=${artist.isNotBlank()}, albumPresent=${album.isNotBlank()}, " +
+                "durationMs=$duration, newSong=$isNewSong",
+        )
+        val songEpoch = if (isNewSong) songEpochCounter.incrementAndGet()
+            else songEpochCounter.get()
 
         if (isNewSong) {
             currentSongIdentifier = newIdentifier
-            DynamicLyricData.updateBitmaps(null, null)
+            DynamicLyricData.clearBitmaps()
 
             cancelBitmapRetry()
-            newSongFlow.tryEmit(Unit)
+            newSongFlow.tryEmit(songEpoch)
         }
 
         val albumBitmap = if (isNewSong) {
-            val raw = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            val raw = recoveredNativeCover ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                 ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            AlbumImageHelper.safeCopyBitmap(raw)
+            retryBitmap ?: AlbumImageHelper.safeCopyBitmap(raw)
         } else {
-            DynamicLyricData.currentState.albumBitmap
+            retainedCover
         }
+        if (isNewSong) publishedCoverAvailable = albumBitmap != null
 
         val notificationAlbumBitmap = if (isNewSong) {
             albumBitmap?.let { AlbumImageHelper.processAlbumBitmap(it) }
@@ -398,11 +472,9 @@ class MetadataSource(
 
         if (isNewSong && albumBitmap == null) {
             LogManager.d(TAG, "封面为空，正在启动重试")
-            lastEmittedDynamicTitle = rawTitle
-            scheduleBitmapRetry(controller)
+            scheduleBitmapRetry(controller, newIdentifier)
         } else if (isNewSong) {
             cancelBitmapRetry()
-            lastEmittedDynamicTitle = rawTitle
         }
 
         lyricUpdateFlow.tryEmit(
@@ -411,43 +483,71 @@ class MetadataSource(
                 duration, position, isPlaying,
                 currentPackageName, isNewSong, albumBitmap, notificationAlbumBitmap,
                 notificationAlbumBitmapCircular, newIdentifier,
-                lyricInfoRaw, lyricRaw
+                lyricInfoRaw, lyricRaw,
+                songEpoch = songEpoch,
             )
         )
+        return true
     }
 
-    private fun scheduleBitmapRetry(controller: MediaController) {
+    private fun scheduleBitmapRetry(controller: MediaController, expectedIdentifier: String) {
         cancelBitmapRetry()
-        bitmapRetryCount = 0
         DynamicLyricData.updateLoadingAlbumArt(true)
         bitmapRetryJob = scope.launch {
-            while (bitmapRetryCount < maxBitmapRetries) {
+            var attempts = 0
+            while (attempts < maxBitmapRetries) {
                 delay(bitmapRetryDelayMs.milliseconds)
-                bitmapRetryCount++
-                LogManager.d(TAG, "封面重试: 第${bitmapRetryCount}次/${maxBitmapRetries}次")
+                attempts++
+                LogManager.d(TAG, "封面重试: 第${attempts}次/${maxBitmapRetries}次")
+                if (selectTrackedController()?.sessionToken != controller.sessionToken) {
+                    LogManager.d(TAG, "封面重试中止: 播放会话已变更")
+                    break
+                }
                 val metadata = controller.metadata ?: continue
                 val bitmap = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                     ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
                 if (bitmap != null) {
-                    if (metadata.getString(MediaMetadata.METADATA_KEY_TITLE) != lastEmittedDynamicTitle) {
-                        LogManager.d(TAG, "封面重试中止: 标题已变更")
+                    val retryIdentifier = MediaSongIdentity.buildFromRawMetadata(
+                        packageName = controller.packageName ?: "",
+                        rawTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE),
+                        artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST),
+                        album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM),
+                        duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION),
+                    )
+                    if (retryIdentifier != expectedIdentifier) {
+                        LogManager.d(TAG, "封面重试中止: 曲目已变更")
                         break
                     }
-                    LogManager.d(TAG, "封面重试成功: 第${bitmapRetryCount}次")
-                    syncToGlobalData(controller)
-                    break
+                    val copiedBitmap = AlbumImageHelper.safeCopyBitmap(bitmap) ?: continue
+                    if (syncToGlobalData(
+                            controller,
+                            retryMetadata = metadata,
+                            retryBitmap = copiedBitmap,
+                            expectedIdentifier = expectedIdentifier,
+                        )
+                    ) {
+                        LogManager.d(TAG, "封面重试成功: 第${attempts}次")
+                        break
+                    }
+                    // The copied bitmap was not published; release its native
+                    // allocation before another retry (possibly several MB).
+                    copiedBitmap.recycle()
                 }
             }
-            if (bitmapRetryCount >= maxBitmapRetries) {
+            if (attempts >= maxBitmapRetries) {
                 LogManager.w(TAG, "封面重试超时: 已达最大次数 $maxBitmapRetries")
             }
-            DynamicLyricData.updateLoadingAlbumArt(false)
+            if (bitmapRetryJob === coroutineContext[Job]) {
+                bitmapRetryJob = null
+                DynamicLyricData.updateLoadingAlbumArt(false)
+            }
         }
     }
 
     private fun cancelBitmapRetry() {
         bitmapRetryJob?.cancel()
         bitmapRetryJob = null
+        DynamicLyricData.updateLoadingAlbumArt(false)
     }
 
     companion object {
@@ -462,6 +562,35 @@ class MetadataSource(
 
 internal object MediaSongIdentity {
     private const val SEPARATOR = '\u001F'
+
+    fun canonicalTitle(rawTitle: String?): String = rawTitle
+        ?.lines()
+        ?.firstOrNull { it.isNotBlank() }
+        ?.trim()
+        ?: "Playing~"
+
+    fun buildFromRawMetadata(
+        packageName: String,
+        rawTitle: String?,
+        artist: String?,
+        album: String?,
+        duration: Long,
+    ): String = build(
+        packageName = packageName,
+        title = canonicalTitle(rawTitle),
+        artist = artist.orEmpty(),
+        album = album.orEmpty(),
+        duration = duration,
+    )
+
+    fun canApplyArtworkRetry(
+        expectedIdentifier: String,
+        trackedIdentifier: String,
+        latestIdentifier: String?,
+        selectedSessionMatches: Boolean,
+    ): Boolean = selectedSessionMatches &&
+        expectedIdentifier == trackedIdentifier &&
+        expectedIdentifier == latestIdentifier
 
     fun build(
         packageName: String,

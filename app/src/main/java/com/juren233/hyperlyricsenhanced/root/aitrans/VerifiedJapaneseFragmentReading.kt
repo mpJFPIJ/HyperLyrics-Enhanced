@@ -9,6 +9,16 @@ package com.juren233.hyperlyricsenhanced.root.aitrans
  * No syllable counts, character widths, or time fractions are estimated.
  */
 internal object VerifiedJapaneseFragmentReading {
+    /** Keep delimiters in the ORIGINAL source when proving phonetic splits.
+     * JapaneseToHangul resets long-vowel state across these separators:
+     * こう means 코, but こ う means 코 우. */
+    private const val TRANSCRIBED_SEPARATORS = "、。，．!?！？・/()[]「」『』･"
+    private fun isTranscribedKanaOrSeparator(codePoint: Int): Boolean =
+        JapaneseToHangul.isLiteralKanaCodePoint(codePoint) ||
+            Character.isWhitespace(codePoint) || Character.isSpaceChar(codePoint) ||
+            (codePoint <= Char.MAX_VALUE.code &&
+                codePoint.toChar() in TRANSCRIBED_SEPARATORS)
+
     fun split(fragments: List<String>, fullSound: String): List<String>? {
         if (fragments.isEmpty() || fragments.any(String::isEmpty) ||
             fullSound.isEmpty() || fullSound.any { it !in '가'..'힣' } ||
@@ -18,7 +28,7 @@ internal object VerifiedJapaneseFragmentReading {
         ) return null
 
         val literal = fragments.map { fragment ->
-            if (fragment.any { !JapaneseToHangul.isLiteralKanaCodePoint(it.code) }) null
+            if (!fragment.codePoints().allMatch(::isTranscribedKanaOrSeparator)) null
             else JapaneseToHangul.fromKana(fragment)
                 ?.filter { it in '가'..'힣' }
                 ?.takeIf(String::isNotEmpty)

@@ -1,5 +1,6 @@
 package com.juren233.hyperlyricsenhanced.utils
 
+import com.juren233.hyperlyricsenhanced.online.OnlineBytePayloadLimit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -35,6 +36,8 @@ object ChangelogData {
     private const val RELEASES_API =
         "https://api.github.com/repos/juren233/HyperLyrics-Enhanced/releases"
     private const val PAGE_SIZE = 100
+    private const val MAX_RELEASE_PAGES = 20
+    private const val MAX_RELEASE_PAGE_BYTES = 4 * 1024 * 1024
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun fetchChangelog(
@@ -61,7 +64,7 @@ object ChangelogData {
         val releases = mutableListOf<GitHubRelease>()
         var page = 1
 
-        while (true) {
+        while (page <= MAX_RELEASE_PAGES) {
             val connection = URL("$RELEASES_API?per_page=$PAGE_SIZE&page=$page")
                 .openConnection() as HttpURLConnection
             try {
@@ -77,8 +80,9 @@ object ChangelogData {
                     throw IllegalStateException("GitHub Releases request failed: HTTP $responseCode")
                 }
 
-                val pageItems = connection.inputStream.bufferedReader().use { reader ->
-                    json.decodeFromString<List<GitHubRelease>>(reader.readText())
+                val pageItems = connection.inputStream.use { input ->
+                    val bytes = OnlineBytePayloadLimit.read(input, MAX_RELEASE_PAGE_BYTES)
+                    json.decodeFromString<List<GitHubRelease>>(bytes.toString(Charsets.UTF_8))
                 }
                 releases += pageItems
                 if (pageItems.size < PAGE_SIZE) break

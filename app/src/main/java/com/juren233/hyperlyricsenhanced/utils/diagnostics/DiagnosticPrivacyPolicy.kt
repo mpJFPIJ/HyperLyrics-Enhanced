@@ -10,6 +10,7 @@ internal object DiagnosticPrivacyPolicy {
     private val numericFields = setOf(
         "code", "attempt", "lines", "translated", "expected", "pronounced", "pronouncedLines",
         "read_timeout_ms", "duration_ms", "max_tokens", "cooldown_ms", "remaining_ms",
+        "tracked", "woken",
         "originalLines", "translationLines", "readingLines", "alignedLines", "lineWideLines",
         "missingLines", "rowBound", "rowOverflow", "holderWidth", "holderHeight",
         "holderChildren", "holderGroup", "position", "activeCount", "visibleCount",
@@ -21,6 +22,9 @@ internal object DiagnosticPrivacyPolicy {
         "sourceCells", "visualRows", "nativeTimedWords", "timedWords",
         "sourceSpans", "sourcePhoneticSpans", "readingChars",
         "uiViews", "meaningCells", "readingCells", "gradientParents",
+        // K: paint-owner booleans and native alpha takeover counts. Never
+        // emit text, song ID, a View identity or per-glyph color values.
+        "foregroundReady", "nativeVisible", "foregroundVisible", "nativeAlphaReclaims",
         "spannedTexts", "paintShaders",
         "fullSourceSpanLines", "partialSourceSpanLines", "missingSourceSpanLines",
         "alignedWordRows",
@@ -38,6 +42,43 @@ internal object DiagnosticPrivacyPolicy {
         "transformedAncestors",
         "nativeWordMinPm", "nativeWordMaxPm", "flexToHolderPm",
         "overlayWordMinPm", "overlayWordMaxPm", "sharedAlphaLayers", "alphaPathValid",
+        // Counts from Apple's 6.5.3 native gradient Flexbox; no row text or
+        // runtime object identities cross the rootless process boundary.
+        "injectedReadingRows", "hostFlexRows", "nativeOnlyFlexRows",
+        "nativeMaskEntries", "maskAvailable", "maskRectCount", "maskEdgeInkCells",
+        "maskMeasuredCells", "maskGeometryComplete", "maskLineEdgeRows",
+        "maskLineGeometryComplete",
+        // E-7: 6.5.3 mask-cache population comparison. No individual mask
+        // keys or row text are transferable across the NPatch boundary.
+        "flexLineKeys", "topCacheKeys", "bottomCacheKeys", "orphanTopKeys",
+        "orphanBottomKeys", "unpairedMaskKeys", "cacheKeyComplete", "probeClass",
+        // E-8: same-key immutable mask-geometry drift. Only aggregate counts;
+        // never transmit constructor coordinates or native cache identifiers.
+        "liveFlexLines", "topStoredMasks", "bottomStoredMasks",
+        "comparedTopMasks", "comparedBottomMasks", "topEdgeMismatch",
+        "bottomEdgeMismatch", "incomparableMasks", "immutableComplete",
+        // E-10: 6.5.3 cached draw-Rect/shader state. No actual Rect coordinate,
+        // native line key or gradient array is transferred.
+        "maskRectTopEntries", "maskRectBottomEntries", "maskRectCleanCompared",
+        "maskRectDirty", "maskRectMismatch", "maskRectEmpty",
+        "maskRectUnresolved", "maskRectComplete", "maskLayerActive",
+        // E-12: aggregate native DST_IN Rect / gradient-alpha potential.
+        // Actual gradient colors, stop offsets and Rect coordinates are never
+        // released across the rootless process boundary.
+        "compTopEntries", "compBottomEntries", "compDrawableRects",
+        "compOverlapPairs", "compTranslucentRects", "compTranslucentPairs",
+        "compDirtyEntries", "compMissingShaders", "compStopAnomalies",
+        "compComplete",
+        // Per-syllable counts only; no source/reading tokens or song identity.
+        "timingVariants", "timingSyllables", "timingWordMin", "timingGroupMax",
+        "timingCoarseVariants", "timingMissingMax",
+        "ownerDecision", "attachedRows",
+        // Numeric-only Korean meaning focus: no row text, song identifier,
+        // runtime view identity or raw playback telemetry is exported.
+        "timedCandidates", "paintOwnedCandidates", "verifiedRowKnown", "knownAdapterRows",
+        // C: incomplete JavaCPP word-vector reads and ambiguous native word
+        // identity are diagnosed with counts only, never raw keys or lyrics.
+        "enumeratedCells", "missingNativeKeys", "duplicateNativeKeys",
     )
     private val signedGeometryFields = setOf(
         "flexW", "readingTop", "firstInkTop", "lastInkBottom", "sourceTopSpan",
@@ -72,6 +113,52 @@ internal object DiagnosticPrivacyPolicy {
         "build", "sample", "sourceWords", "nativeWordMinPm", "nativeWordMaxPm",
         "flexToHolderPm", "overlayWordMinPm", "overlayWordMaxPm",
         "sharedAlphaLayers", "alphaPathValid",
+    )
+    // The IPC preserves at most twelve numeric fields. Prioritize actual
+    // mask-edge coverage over fields duplicated by measured-row diagnostics.
+    // There are two distinctly qualified measurements: shaped single-line
+    // glyph ink and nominal per-line rectangles (including wrapped source).
+    private val nativeMaskFieldPriority = listOf(
+        "build", "sample", "nativeCells", "injectedReadingRows",
+        "hostFlexRows", "nativeOnlyFlexRows", "nativeMaskEntries",
+        "maskRectCount", "maskEdgeInkCells", "maskGeometryComplete",
+        "maskLineEdgeRows", "maskLineGeometryComplete",
+    )
+    private val nativeMaskCacheKeyFieldPriority = listOf(
+        "build", "sample", "probeClass", "flexLineKeys", "topCacheKeys", "bottomCacheKeys",
+        "orphanTopKeys", "orphanBottomKeys", "unpairedMaskKeys",
+        "cacheKeyComplete",
+    )
+    private val nativeMaskImmutableFieldPriority = listOf(
+        "build", "sample", "liveFlexLines", "topStoredMasks", "bottomStoredMasks",
+        "comparedTopMasks", "comparedBottomMasks", "topEdgeMismatch",
+        "bottomEdgeMismatch", "incomparableMasks", "immutableComplete",
+    )
+    private val nativeMaskDrawRectFieldPriority = listOf(
+        "build", "sample", "maskRectTopEntries", "maskRectBottomEntries",
+        "maskRectCleanCompared", "maskRectDirty", "maskRectMismatch",
+        "maskRectEmpty", "maskRectUnresolved", "maskRectComplete",
+        "maskLayerActive",
+    )
+    private val nativeMaskCompositionFieldPriority = listOf(
+        "build", "sample", "compTopEntries", "compBottomEntries",
+        "compDrawableRects", "compOverlapPairs", "compTranslucentRects",
+        "compTranslucentPairs", "compDirtyEntries", "compMissingShaders",
+        "compStopAnomalies", "compComplete",
+    )
+    private val timingCoverageFieldPriority = listOf(
+        "build", "sample", "sourceCells", "visualRows", "timingVariants",
+        "timingSyllables", "timingWordMin", "timingGroupMax",
+        "timingCoarseVariants", "timingMissingMax",
+    )
+    private val meaningFocusFieldPriority = listOf(
+        "build", "sample", "ownerDecision", "position", "attachedRows",
+        "activeCount", "timedCandidates", "paintOwnedCandidates",
+        "verifiedRowKnown", "knownAdapterRows",
+    )
+    private val meaningOwnerFieldPriority = listOf(
+        "build", "sample", "foregroundReady", "nativeVisible", "foregroundVisible",
+        "nativeAlphaReclaims", "meaningCells",
     )
     private val safeType = Regex("[A-Za-z][A-Za-z0-9]{0,45}(?:Exception|Error)")
     private val safeReasons = setOf(
@@ -119,13 +206,29 @@ internal object DiagnosticPrivacyPolicy {
             "linewide_fallback_geometry" -> fallbackFieldPriority
             "linewide_multiwrap_geometry" -> multiWrapFieldPriority
             "linewide_alpha_path" -> alphaPathFieldPriority
+            "linewide_host_gradient_mask" -> nativeMaskFieldPriority
+            "linewide_host_mask_cache_keys" -> nativeMaskCacheKeyFieldPriority
+            "linewide_host_mask_immutable" -> nativeMaskImmutableFieldPriority
+            "linewide_host_mask_rect_state" -> nativeMaskDrawRectFieldPriority
+            "linewide_host_mask_composition" -> nativeMaskCompositionFieldPriority
+            "linewide_timing_coverage" -> timingCoverageFieldPriority
+            "meaning_focus_unresolved" -> meaningFocusFieldPriority
+            "translation_painter_active", "translation_painter_inactive",
+            "meaning_native_alpha_takeover" -> meaningOwnerFieldPriority
             "linewide_paint_clip" -> overlayClipFieldPriority
             "meaning_paint_clip" -> overlayClipFieldPriority
             "softwrap_paint_clip" -> overlayClipFieldPriority
             else -> emptyList()
         }
-        val prioritized = priority.mapNotNull { key -> safeFields.firstOrNull { it.first == key } } +
+        // E-8/E-10/E-12 expose only aggregate comparisons, even when a caller
+        // supplies another globally allowed numeric coordinate field.
+        val aggregateOnly = stage == "linewide_host_mask_immutable" ||
+            stage == "linewide_host_mask_rect_state" ||
+            stage == "linewide_host_mask_composition"
+        val extraFields = if (aggregateOnly) emptyList() else
             safeFields.filter { it.first !in priority }
+        val prioritized = priority.mapNotNull { key -> safeFields.firstOrNull { it.first == key } } +
+            extraFields
         val extras = prioritized.take(12).joinToString(" ") { it.second }
         return "stage=$stage" + if (extras.isEmpty()) "" else " $extras"
     }

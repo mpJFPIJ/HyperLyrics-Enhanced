@@ -3,6 +3,7 @@ package com.juren233.hyperlyricsenhanced.utils.diagnostics
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import com.juren233.hyperlyricsenhanced.online.OnlineBytePayloadLimit
 import com.juren233.hyperlyricsenhanced.utils.LogManager
 import java.net.HttpURLConnection
 import java.net.URL
@@ -20,6 +21,7 @@ import kotlinx.serialization.json.Json
 /** Private-only GitHub Contents upload. The body contains structured diagnostics, not raw logs. */
 internal object DiagnosticGitHubUploader {
     private const val MIN_INTERVAL_MS = 15 * 60 * 1000L
+    private const val MAX_GITHUB_METADATA_BYTES = 512 * 1024
     private const val CONTENT_PATH = "diagnostics/latest.txt"
     private val mutex = Mutex()
     private val json = Json { explicitNulls = false; encodeDefaults = false }
@@ -103,8 +105,9 @@ internal object DiagnosticGitHubUploader {
         val conn = open(url, token)
         return try {
             val code = conn.responseCode
-            val body = if (code == 200) conn.inputStream.bufferedReader(Charsets.UTF_8)
-                .use { it.readText().take(512 * 1024) } else ""
+            val body = if (code == 200) conn.inputStream.use {
+                OnlineBytePayloadLimit.read(it, MAX_GITHUB_METADATA_BYTES).toString(Charsets.UTF_8)
+            } else ""
             code to body
         } finally { conn.disconnect() }
     }

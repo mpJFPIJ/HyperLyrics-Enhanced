@@ -52,6 +52,46 @@ class LrcParserUtilsTest {
         )
     }
 
+    @Test
+    fun `exact translation is reserved for later source before approximate first match`() {
+        val original = listOf(line(1_000L, "First"), line(1_800L, "Second"))
+        val translations = listOf(line(1_800L, "Exact second"))
+
+        assertEquals(
+            listOf("", "Exact second"),
+            LrcParserUtils.lyricsMerge(original, translations)
+                ?.map { row -> row.words.single().text },
+        )
+        // An exact romanization-like candidate at the earlier row still wins
+        // while the later row may consume the remaining nearby candidate.
+        assertEquals(
+            listOf("First", "Second"),
+            LrcParserUtils.lyricsMerge(
+                original,
+                listOf(line(1_000L, "First"), line(1_780L, "Second")),
+            )?.map { row -> row.words.single().text },
+        )
+    }
+
+    @Test
+    fun `globally closest approximate source wins even when listed later`() {
+        val originals = listOf(line(1_000L, "First"), line(1_800L, "Second"))
+        assertEquals(
+            listOf("", "Near second"),
+            LrcParserUtils.lyricsMerge(originals, listOf(line(1_790L, "Near second")))
+                ?.map { it.words.single().text },
+        )
+    }
+
+    @Test
+    fun `dense same time annotations are matched without quadratic candidate storage`() {
+        val original = (0 until 3_000).map { index -> line(1_000L, "source $index") }
+        val trans = (0 until 3_000).map { index -> line(1_010L, "translation $index") }
+        val merged = requireNotNull(LrcParserUtils.lyricsMerge(original, trans))
+        assertEquals(3_000, merged.size)
+        assertEquals(3_000, merged.count { it.words.single().text.isNotEmpty() })
+    }
+
     private fun line(start: Long, text: String) = LyricsLine(
         start = start,
         end = start + 1_000L,

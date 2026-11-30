@@ -7,6 +7,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AiCachedSongCatalogTest {
+    @Test fun injectedMetadataDelimitersDoNotAliasDeletionGroups() {
+        val lyrics = listOf("same lyric")
+        val a = AiCachedSongCatalog.groupId("A", "X\nartist=Y", lyrics)
+        val b = AiCachedSongCatalog.groupId("A\nartist=X", "Y", lyrics)
+        assertNotEquals(a, b)
+        val rows = listOf(
+            AiCachedSongRow("cache-a", a, "A", "X\nartist=Y", 10L),
+            AiCachedSongRow("cache-b", b, "A\nartist=X", "Y", 20L),
+        )
+        assertEquals(setOf("cache-a"), AiCachedSongCatalog.deletionScope(a, rows).keys)
+        assertEquals(setOf("cache-b"), AiCachedSongCatalog.deletionScope(b, rows).keys)
+    }
+
     @Test fun lyricRowBoundariesArePartOfTheCacheGroupIdentity() {
         val combined = AiCachedSongCatalog.groupId("song", "artist", listOf("ありがとう\n1:사랑해"))
         val split = AiCachedSongCatalog.groupId("song", "artist", listOf("ありがとう", "사랑해"))

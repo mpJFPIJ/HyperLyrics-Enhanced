@@ -176,9 +176,10 @@ internal class GradientCoverState(
     val originalModuleParentClipChildren: Boolean,
     val originalModuleParentClipToPadding: Boolean,
     val originalLeftContentTextShadows: MutableList<TextShadowTargetSnapshot>,
-) {
+) : View.OnAttachStateChangeListener {
     var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
-    var observedRoot: View? = null
+    private var preDrawObserver: WeakReference<ViewTreeObserver>? = null
+    private var resumeLayoutOnAttach = false
     var observationFrames: Int = 0
     var stableGeometry: IslandGradientGeometryCandidate? = null
     var stableGeometryFrames: Int = 0
@@ -191,18 +192,58 @@ internal class GradientCoverState(
     private var lastTextShadowPostDiagnostic: String? = null
     private val loggedGeometryDiagnosticCategories = HashSet<String>()
 
+    /** The still-live native image owns its state, not the singleton weak map. */
+    fun attachToIcon() {
+        fixIcon.addOnAttachStateChangeListener(this)
+    }
+
+    /** Quiesce geometry callbacks without relinquishing the native View owner. */
+    fun suspendLayoutForRestore() {
+        resumeLayoutOnAttach = false
+        removePreDrawObserver()
+    }
+
+    fun detachFromIcon() {
+        suspendLayoutForRestore()
+        fixIcon.removeOnAttachStateChangeListener(this)
+    }
+
+    override fun onViewAttachedToWindow(view: View) {
+        if (view !== fixIcon || !resumeLayoutOnAttach) return
+        resumeLayoutOnAttach = false
+        if (IslandAlbumCoverStyleHooker.currentStyleForPackage(packageName) ==
+            RootConstants.ISLAND_ALBUM_COVER_STYLE_GRADIENT
+        ) scheduleLayout()
+    }
+
+    override fun onViewDetachedFromWindow(view: View) {
+        if (view !== fixIcon) return
+        // An old icon can otherwise stay reachable through a live root's observer.
+        resumeLayoutOnAttach = preDrawListener != null
+        removePreDrawObserver()
+    }
+
     fun scheduleLayout() {
         if (preDrawListener != null) return
         removePreDrawObserver()
+        if (!fixIcon.isAttachedToWindow) {
+            resumeLayoutOnAttach = true
+            return
+        }
         observationFrames = 0
         stableGeometry = null
         stableGeometryFrames = 0
         loggedGeometryDiagnosticCategories.clear()
 
         val root = fixIcon.rootView
+        val observer = root.viewTreeObserver
+        if (!observer.isAlive) {
+            resumeLayoutOnAttach = true
+            return
+        }
         val listener = ViewTreeObserver.OnPreDrawListener {
             val stillTracked = synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
-                IslandAlbumCoverStyleHooker.gradientStates[fixIcon] === this
+                IslandAlbumCoverStyleHooker.gradientStates[fixIcon]?.get() === this
             }
             if (!stillTracked || IslandAlbumCoverStyleHooker.currentStyleForPackage(packageName) != RootConstants.ISLAND_ALBUM_COVER_STYLE_GRADIENT) {
                 removePreDrawObserver()
@@ -237,18 +278,18 @@ internal class GradientCoverState(
             }
             true
         }
-        observedRoot = root
+        preDrawObserver = WeakReference(observer)
         preDrawListener = listener
-        root.viewTreeObserver.takeIf { it.isAlive }?.addOnPreDrawListener(listener)
+        observer.addOnPreDrawListener(listener)
     }
 
     fun removePreDrawObserver() {
-        val root = observedRoot
+        val observer = preDrawObserver?.get()
         val listener = preDrawListener
-        if (root != null && listener != null) {
-            root.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
+        if (observer?.isAlive == true && listener != null) {
+            observer.removeOnPreDrawListener(listener)
         }
-        observedRoot = null
+        preDrawObserver = null
         preDrawListener = null
     }
 

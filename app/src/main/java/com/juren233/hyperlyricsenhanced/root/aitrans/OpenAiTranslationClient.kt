@@ -22,6 +22,8 @@ import kotlin.random.Random
 
 /** OpenAI-compatible Chat Completions client for lyric translation. */
 internal object OpenAiTranslationClient {
+    private const val MAX_NONSTREAM_HTTP_BODY_CHARS = 1024 * 1024
+
     suspend fun request(
         configs: AiTranslationConfigs,
         song: Song? = null,
@@ -234,7 +236,7 @@ internal object OpenAiTranslationClient {
                         }
                     } else {
                         val responseBody = connection.inputStream.bufferedReader(Charsets.UTF_8)
-                            .use { it.readText() }
+                            .use { BoundedHttpBodyReader.readBounded(it, MAX_NONSTREAM_HTTP_BODY_CHARS) }
                         if (isCohereNative) {
                             val (content, finishReason) = CohereNativeChatPolicy.parseResponse(responseBody)
                             OpenAiStreamResponseParser.Completion(content, finishReason)
@@ -287,7 +289,9 @@ internal object OpenAiTranslationClient {
 
                 // Never log or persist a provider error body. It may echo private lyrics.
                 val errorBody = runCatching {
-                    connection.errorStream?.bufferedReader()?.use { it.readText().take(8_192) }
+                    connection.errorStream?.bufferedReader()?.use {
+                        BoundedHttpBodyReader.readPrefix(it, 8_192)
+                    }
                 }.getOrNull()
                 val reason = OpenAiRequestCompatibility.classifyHttpError(errorBody)
                 retryDelayMs = OpenAiHttpRetryPolicy.nextDelayMillis(

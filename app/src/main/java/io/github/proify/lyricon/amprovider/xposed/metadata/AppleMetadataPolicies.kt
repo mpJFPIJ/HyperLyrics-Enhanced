@@ -708,6 +708,21 @@ internal object AppleLyricsBlurOwnershipPolicy {
 /** Recovery is permitted only after the native follow has failed to settle;
  * never override a lyric list being scrolled or browsed by the listener. */
 internal object AppleLyricsFollowRecoveryPolicy {
+    private const val RECOVERY_COOLDOWN_MS = 4_000L
+
+    /** A different native row can become active while an earlier automatic
+     * recovery still owns its cooldown. Its one settled check must wake once
+     * that cooldown expires, even if Apple emits no more Recycler callbacks.
+     * Return null when no cooldown remains. A reversed monotonic timestamp
+     * cannot authorize a premature second scroll. */
+    fun cooldownRemainingMs(nowMs: Long, lastRecoveryAtMs: Long): Long? {
+        if (lastRecoveryAtMs <= 0L) return null
+        val elapsed = nowMs - lastRecoveryAtMs
+        return if (elapsed >= RECOVERY_COOLDOWN_MS) null
+            else if (elapsed < 0L) RECOVERY_COOLDOWN_MS
+            else RECOVERY_COOLDOWN_MS - elapsed
+    }
+
     fun shouldRecover(
         active: Set<Int>,
         visible: Set<Int>,
@@ -722,7 +737,7 @@ internal object AppleLyricsFollowRecoveryPolicy {
     ): Boolean = playing && !suspendedForBrowse && scrollState == 0 &&
         active.isNotEmpty() && visible.isNotEmpty() &&
         focusTarget != null && focusTarget in active && focusTarget !in visible &&
-        (lastRecoveryAtMs == 0L || nowMs - lastRecoveryAtMs >= 4_000L)
+        cooldownRemainingMs(nowMs, lastRecoveryAtMs) == null
 }
 
 internal fun shouldDeferAppleLyricsOutgoingBlur(

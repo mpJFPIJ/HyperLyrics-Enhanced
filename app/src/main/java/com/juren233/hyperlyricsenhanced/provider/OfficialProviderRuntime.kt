@@ -68,7 +68,7 @@ object OfficialProviderRuntime {
             )
             val packBytes = ParcelFileDescriptor.AutoCloseInputStream(
                 module.openRemoteFile(remoteName),
-            ).use { it.readBytes() }
+            ).use { ProviderPackReadLimit.read(it) }
             val verified = ProviderPackVerifier.verify(
                 packBytes = packBytes,
                 expectedTargetPackage = packageName,

@@ -82,7 +82,7 @@ internal fun IslandAlbumCoverStyleHooker.applyInitializedContainer(
 
     val trackedTargets = IslandAlbumCoverStyleHooker.collectCoverImageViews(target).mapNotNull { (imageView, _) ->
         val state = synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
-            IslandAlbumCoverStyleHooker.gradientStates[imageView]
+            IslandAlbumCoverStyleHooker.gradientStates[imageView]?.get()
         } ?: return@mapNotNull null
         imageView to state
     }
@@ -337,12 +337,11 @@ internal fun IslandAlbumCoverStyleHooker.syncRealTransitionCover(
     val targets = IslandAlbumCoverStyleHooker.collectCoverImageViews(root)
     val selected = selectFakeCoverTarget(root, targets, smallIsland) ?: return false
     val imageView = selected.first
-    val sharedIdentity = synchronized(artworkIdentityByView) {
-        artworkIdentityByView[imageView]
-            ?: targets.firstNotNullOfOrNull { (target, _) -> artworkIdentityByView[target] }
-    }
-    if (sharedIdentity != null) {
-        synchronized(artworkIdentityByView) {
+    synchronized(artworkIdentityByView) {
+        val sharedIdentity = selectSharedArtworkIdentity(
+            targets.map { (target, _) -> artworkIdentityByView[target] },
+        )
+        if (sharedIdentity != null) {
             artworkIdentityByView.putIfAbsent(imageView, sharedIdentity)
         }
     }
@@ -353,7 +352,9 @@ internal fun IslandAlbumCoverStyleHooker.syncRealTransitionCover(
     ) ?: return false
     val embedded = EmbeddedIslandAlbumCoverController.apply(host, imageView, smallIsland)
     if (embedded) {
-        synchronized(IslandAlbumCoverStyleHooker.gradientStates) { IslandAlbumCoverStyleHooker.gradientStates[imageView] }?.let { state ->
+        synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
+            IslandAlbumCoverStyleHooker.gradientStates[imageView]?.get()
+        }?.let { state ->
             state.applyLeftContentTextShadow()
             state.removePreDrawObserver()
             state.restoreCoverVisuals()

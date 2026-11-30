@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.io.IOException
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.common.ServiceConstants
 import com.juren233.hyperlyricsenhanced.common.UIConstants
@@ -120,7 +121,9 @@ fun rememberBackupRestoreHelper(snackbarHostState: SnackbarHostState): BackupRes
                 try {
                     val jsonBytes = BackupRestoreManager.buildBackupJson(context).toByteArray(Charsets.UTF_8)
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use {
+                        (context.contentResolver.openOutputStream(uri) ?: throw IOException(
+                            "Cannot open backup destination for writing"
+                        )).use {
                             it.write(jsonBytes)
                             it.flush()
                         }
@@ -147,7 +150,7 @@ fun rememberBackupRestoreHelper(snackbarHostState: SnackbarHostState): BackupRes
                 try {
                     val json = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use {
-                            it.bufferedReader(Charsets.UTF_8).readText()
+                            BackupPayloadIo.readUtf8(it)
                         } ?: ""
                     }
                     if (json.isBlank()) {

@@ -86,7 +86,7 @@ object AITranslator {
             return AITranslationApplicator.apply(song, recovered, forceOverride)
         }
 
-        HookLogger.d("AITranslator", "正在翻译：${song.name}（共 ${song.lyrics?.size ?: 0} 行）")
+        HookLogger.d("AITranslator", "正在翻译：共 ${song.lyrics?.size ?: 0} 行")
         return try {
             translateSong(song, configs, forceOverride, originalLines, ticket, onProgress)
         } catch (e: CancellationException) {
@@ -176,7 +176,7 @@ object AITranslator {
         } else null
 
         cache.getFromMemory(songContentId)?.takeIf(::usableCache)?.let {
-            HookLogger.d("AITranslator", "缓存命中：从内存加载了 ${song.name} 的翻译")
+            HookLogger.d("AITranslator", "缓存命中：从内存加载翻译")
             val restored = maybeRepairCachedPhonetics(
                 songContentId, configs, song, originalLines, includePronunciation,
                 AiLyricComposition.merge(it, locallyRead), ticket,
@@ -190,7 +190,7 @@ object AITranslator {
         }
 
         cache.getFromDb(songContentId)?.takeIf(::usableCache)?.let {
-            HookLogger.d("AITranslator", "记录命中：从本地存储加载了 ${song.name} 的翻译")
+            HookLogger.d("AITranslator", "记录命中：从本地存储加载翻译")
             val restored = maybeRepairCachedPhonetics(
                 songContentId, configs, song, originalLines, includePronunciation,
                 AiLyricComposition.merge(it, locallyRead), ticket,
@@ -210,7 +210,7 @@ object AITranslator {
         ).await()
         cache.ensureCurrent(ticket)
         if (apiResults.isNullOrEmpty()) {
-            HookLogger.w("AITranslator", "翻译失败：未能获取到 ${song.name} 的 AI 翻译")
+            HookLogger.w("AITranslator", "翻译失败：未能获取到 AI 翻译")
             // A translation network error should never suppress pronunciation
             // already known locally or available from the independent key pool.
             val previous = AiLyricComposition.merge(legacyResults.orEmpty(), locallyRead)

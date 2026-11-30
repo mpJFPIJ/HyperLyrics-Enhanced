@@ -48,7 +48,8 @@ internal class AppleMedia3MetadataCoordinator(
         val artist = fieldValue(metadata, AppleMusicRuntimeMember.MEDIA3_METADATA_ARTIST_FIELD)
             ?.toString()
         val matches = accountMatches(metadata)
-        return "bundleId=$bundleId, title=$title, artist=$artist, " +
+        return "bundleId=$bundleId, titlePresent=${!title.isNullOrBlank()}, " +
+            "artistPresent=${!artist.isNullOrBlank()}, " +
             "accountMatches=$matches, matchCount=${matches.size}"
     }
 
@@ -85,7 +86,9 @@ internal class AppleMedia3MetadataCoordinator(
             "Apple Music 元数据链路: seq=$sequence, event=$event, " +
                 "selected=${identity.mediaId}, source=${identity.source}, " +
                 "candidates=${identity.candidates}, aliasHit=${alias != null}, " +
-                "alias=${alias?.title}/${alias?.artist}/${alias?.album}, $details"
+                "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                "aliasAlbumPresent=${!alias?.album.isNullOrBlank()}, $details"
         )
     }
 

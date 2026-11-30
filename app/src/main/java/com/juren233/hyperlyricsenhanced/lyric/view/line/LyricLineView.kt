@@ -209,6 +209,15 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
 
     private var ghostSpacing: Float = 40f.dp
     private var scrollStarted = false
+    private var marqueeStartGeneration = 0L
+    private var marqueeStartPending = false
+
+    private fun revokePendingMarqueeStart() {
+        if (!marqueeStartPending) return
+        marqueeStartGeneration++
+        marqueeStartPending = false
+        scrollStarted = false
+    }
     private var scrollUnlocked = false
     private var playbackActive = true
 
@@ -366,6 +375,7 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
 
     internal fun setLayoutRolePaused(paused: Boolean) {
         layoutRolePaused = paused
+        if (paused) revokePendingMarqueeStart()
         if (paused) animator.stop() else resumePlaybackAnimation()
     }
     private val switchTrace = if (BuildConfig.DEBUG) LyricSwitchTrace(this) else null
@@ -383,6 +393,7 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
         if (contentSwitchPaused) return
         traceSwitch("before_pause", dumpHistory = true)
         contentSwitchPaused = true
+        revokePendingMarqueeStart()
         animator.stop()
         invalidate()
     }
@@ -450,6 +461,7 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
         playbackActive = active
         interludeDotsRenderer.setPlaybackActive(active)
         if (!active) {
+            revokePendingMarqueeStart()
             animator.stop()
             (activeRenderer as? WordSyncRenderer)?.let { renderer ->
                 renderer.freeze(_model, lineState, scrollWidth)
@@ -512,6 +524,9 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
     }
 
     fun reset() {
+        marqueeStartGeneration++
+        marqueeStartPending = false
+        scrollStarted = false
         animator.stop()
         interludeDotsRenderer.reset()
         lineState.reset()
@@ -841,7 +856,7 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
     }
 
     private fun startScrolling() {
-        if (layoutRolePaused) return
+        if (contentSwitchPaused || layoutRolePaused) return
         // Do not latch before the overflow check: with dynamic island width the first
         // requestScroll can run before the final measured width exists. Latching there
         // permanently blocked scrolling even after the text really overflowed, so
@@ -866,8 +881,22 @@ open class LyricLineView(context: Context, attrs: AttributeSet? = null) :
         }
         scrollStarted = true
         lineState.reset()
+        marqueeStartPending = true
+        val queuedModel = _model
+        val queuedGeneration = ++marqueeStartGeneration
         post {
-            if (layoutRolePaused) return@post
+            if (queuedGeneration == marqueeStartGeneration) marqueeStartPending = false
+            if (!MarqueeStartPolicy.canDispatchQueuedStart(
+                    queuedModel, _model, queuedGeneration, marqueeStartGeneration,
+                    contentSwitchPaused, layoutRolePaused, playbackActive, scrollStarted,
+                    isAttachedToWindow, isShown,
+                )
+            ) {
+                if (queuedModel === _model && queuedGeneration == marqueeStartGeneration) {
+                    scrollStarted = false
+                }
+                return@post
+            }
             scrollRenderer.update(_model, lineState, 0, scrollWidth, measuredHeight)
             animator.stop()
             animator.startIfNeeded()

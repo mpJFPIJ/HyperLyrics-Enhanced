@@ -195,6 +195,45 @@ internal object AppleReadingPaintColorPolicy {
     }
 }
 
+/** A verified native word clock is not permission to fade *every* glyph of
+ * its Hangul sound in unison while the text Layout is being rebound. Until
+ * the actual glyph/word sweep widths are known, keep unfinished glyphs dim;
+ * completed native words remain lit, including through a real word rest.
+ * The explicitly coarse line fallback is not misrepresented as a word sweep. */
+internal object AppleReadingUnmeasuredSweepPolicy {
+    fun visibleProgress(
+        progress: Float,
+        coarseLineClock: Boolean,
+        hasMeasuredGlyph: Boolean,
+    ): Float {
+        val bounded = progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+        return if (!coarseLineClock && !hasMeasuredGlyph && bounded < 1f) 0f else bounded
+    }
+
+    /** Both real reading painters must keep the completed-word branch when
+     * a recycled TextView has not remeasured the glyphs yet. Passing zero
+     * from the caller erased that proof before updateDrawState saw it. */
+    fun wordCoverage(
+        nativeWordProgress: Float,
+        measured: AppleMeasuredReadingGlyph?,
+    ): Float = measured?.let { glyph ->
+        AppleReadingSweepGeometry.glyphCoverage(
+            nativeWordProgress, glyph.unitStartPx, glyph.glyphWidthPx, glyph.unitWidthPx,
+        )
+    } ?: visibleProgress(nativeWordProgress, coarseLineClock = false, hasMeasuredGlyph = false)
+
+    /** A one-percent paint threshold cannot discard the exact completed
+     * endpoint: without measured geometry, 0.995 is rendered as ZERO. */
+    fun shouldUpdateProgress(
+        previous: Float,
+        next: Float,
+        geometryChanged: Boolean,
+    ): Boolean = previous != next && (
+        !previous.isFinite() || !next.isFinite() || geometryChanged ||
+            next == 0f || next == 1f || abs(previous - next) > 0.01f
+        )
+}
+
 /**
  * The same paint owner for a regular full-width reading and a native soft-wrap
  * overlay. A partly sung glyph contains a horizontal shader: its *left pixels*
@@ -221,7 +260,9 @@ internal class AppleReadingKaraokeStyle : CharacterStyle(), UpdateAppearance {
     override fun updateDrawState(paint: TextPaint) {
         val lit = brightness.coerceIn(0f, 1f)
         val dim = lit * 0.56f
-        val fraction = progress.coerceIn(0f, 1f)
+        val fraction = AppleReadingUnmeasuredSweepPolicy.visibleProgress(
+            progress, coarseLineClock, measured != null,
+        )
         paint.shader = null
         if (coarseLineClock || measured == null || fraction <= 0f || fraction >= 1f) {
             val intensity = dim + (lit - dim) * fraction

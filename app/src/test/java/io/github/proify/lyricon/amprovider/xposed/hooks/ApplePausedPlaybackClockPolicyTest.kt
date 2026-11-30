@@ -220,4 +220,80 @@ class ApplePausedPlaybackClockPolicyTest {
             lastValidAgeMs = 100L,
         ))
     }
+
+    @Test fun pausedClampedMeasurementSurvivesLaterMissingAndZeroGetterSamples() {
+        // A host accepted 77s but Exo actually clamped playback to 75.5s.
+        // A later null/zero is not evidence that playback jumped to 77s.
+        var measuredMs: Long? = 40_000L
+        var measuredSequence: Long? = 1L
+        val seekSequence = 2L
+        val gate = ApplePlaybackClockEventGate()
+        gate.acceptSeek { }
+        gate.acceptSeek { }
+
+        fun sample(raw: Long?): Long? {
+            val fallback = ApplePausedPlaybackClockPolicy.newestFallback(
+                measuredMs, measuredSequence, 77_000L, seekSequence,
+            )
+            val selected = ApplePausedPlaybackClockPolicy.select(
+                currentMs = raw, lastValidMs = fallback.positionMs,
+                timelineAdvancing = false,
+                explicitSeekToZero = fallback.fromSeek && fallback.positionMs == 0L,
+            )
+            if (ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+                    raw, selected,
+                    newestFallbackIsZeroSeek = fallback.fromSeek && fallback.positionMs == 0L,
+                )
+            ) gate.publishIfCurrent(gate.readTicket(), stillCurrent = { true }) { sequence ->
+                measuredMs = selected
+                measuredSequence = sequence
+            }
+            return selected
+        }
+
+        assertEquals(75_500L, sample(75_500L))
+        assertEquals(75_500L, sample(null))
+        assertEquals(75_500L, sample(0L))
+    }
+
+    @Test fun unresolvedZeroSeekIsNotOverwrittenByLaggingPositiveGetter() {
+        val pendingSeekZero = ApplePausedPlaybackClockPolicy.newestFallback(
+            measuredMs = 40_000L, measuredSequence = 1L,
+            acceptedSeekMs = 0L, acceptedSeekSequence = 2L,
+        )
+        val stalePositive = ApplePausedPlaybackClockPolicy.select(
+            currentMs = 40_000L, lastValidMs = pendingSeekZero.positionMs,
+            timelineAdvancing = false, explicitSeekToZero = true,
+        )
+        assertEquals(40_000L, stalePositive)
+        assertEquals(false, ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+            40_000L, stalePositive, newestFallbackIsZeroSeek = true,
+        ))
+        val measuredZero = ApplePausedPlaybackClockPolicy.select(
+            currentMs = 0L, lastValidMs = pendingSeekZero.positionMs,
+            timelineAdvancing = false, explicitSeekToZero = true,
+        )
+        assertEquals(0L, measuredZero)
+        assertEquals(true, ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+            0L, measuredZero, newestFallbackIsZeroSeek = true,
+        ))
+        assertEquals(false, ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+            null, 0L, newestFallbackIsZeroSeek = false,
+        ))
+        assertEquals(false, ApplePausedPlaybackClockPolicy.shouldRememberPausedMeasurement(
+            0L, 40_000L, newestFallbackIsZeroSeek = false,
+        ))
+    }
+
+    @Test fun pausedObservedSampleNeverCountsTimeSpentPausedAsAdvancingInterpolation() {
+        assertNull(ApplePausedPlaybackClockPolicy.interpolationAgeMs(
+            ageMs = 300L, sampleWasPaused = true, timelineAdvancing = true,
+        ))
+        assertEquals(300L, ApplePausedPlaybackClockPolicy.interpolationAgeMs(
+            ageMs = 300L, sampleWasPaused = false, timelineAdvancing = true,
+        ))
+        assertEquals(300L, ApplePausedPlaybackClockPolicy.interpolationAgeMs(
+            ageMs = 300L, sampleWasPaused = true, timelineAdvancing = false,
+        ))
+    }
 }

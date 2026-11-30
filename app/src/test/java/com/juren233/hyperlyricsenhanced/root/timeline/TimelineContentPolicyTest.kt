@@ -98,6 +98,49 @@ class TimelineContentPolicyTest {
     }
 
     @Test
+    fun `one sided media id cannot prove a song when the content title is missing`() {
+        val unidentifiedContent = TrackIdentity(
+            packageName = "player.package", title = "", artist = "Artist",
+        )
+        assertFalse(unidentifiedContent.matchesAvailableFields(anchor))
+        assertEquals(
+            TimelineContentPolicy.Decision.DROP_WRONG_TRACK,
+            TimelineContentPolicy.decide(
+                "lyricon", anchor,
+                TimelineContent(sourceId = "lyricon", track = unidentifiedContent, song = null),
+            ),
+        )
+    }
+
+    @Test
+    fun `one sided media id cannot prove a song when the anchor title is missing`() {
+        val source = anchor.copy(mediaId = "source-only-id")
+        val blankAnchor = anchor.copy(mediaId = null, title = "", artist = "")
+        assertFalse(source.matchesAvailableFields(blankAnchor))
+        assertEquals(
+            TimelineContentPolicy.Decision.DROP_WRONG_TRACK,
+            TimelineContentPolicy.decide(
+                "lyricon", blankAnchor,
+                TimelineContent(sourceId = "lyricon", track = source, song = null),
+            ),
+        )
+    }
+
+    @Test
+    fun `partial title identity remains valid with only one media id`() {
+        val content = anchor.copy(mediaId = null, album = "", durationMs = 0L)
+        assertTrue(content.matchesAvailableFields(anchor))
+        assertTrue(anchor.copy(mediaId = null).matchesAvailableFields(content))
+        assertFalse(content.copy(title = "Other").matchesAvailableFields(anchor))
+    }
+
+    @Test
+    fun `matching media ids still outrank refreshed titles`() {
+        assertTrue(anchor.matchesAvailableFields(anchor.copy(title = "Renamed")))
+        assertFalse(anchor.matchesAvailableFields(anchor.copy(mediaId = "other-id")))
+    }
+
+    @Test
     fun `QQ HD treats changed title as a new track despite reused media session id`() {
         val previous = TrackIdentity(
             packageName = "com.tencent.qqmusicpad",

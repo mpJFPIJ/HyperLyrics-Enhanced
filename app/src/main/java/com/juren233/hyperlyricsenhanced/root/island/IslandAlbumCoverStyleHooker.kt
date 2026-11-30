@@ -35,6 +35,7 @@ import com.juren233.hyperlyricsenhanced.root.mediacard.island.onIslandAlbumIconU
 import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import com.juren233.hyperlyricsenhanced.root.utils.RuntimeResourceCleanup
 import com.juren233.hyperlyricsenhanced.lyric.view.line.LyricTextPaintOwner
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.Hooker
@@ -67,7 +68,7 @@ internal object IslandAlbumCoverStyleHooker {
     )
     internal val trackedHolders = WeakHashMap<Any, TrackedHolder>()
     internal val artworkCaptureRequests = NativeArtworkCaptureRequests<ImageView>()
-    internal val gradientStates = WeakHashMap<ImageView, GradientCoverState>()
+    internal val gradientStates = WeakHashMap<ImageView, WeakReference<GradientCoverState>>()
     private val fakeTransitionLogSignatures = WeakHashMap<ViewGroup, String>()
     private val artworkDiagnosticStates = WeakHashMap<ImageView, String>()
     internal val artworkIdentityByView = WeakHashMap<ImageView, ArtworkIdentity>()
@@ -209,7 +210,9 @@ internal object IslandAlbumCoverStyleHooker {
 
     fun refreshLeftContentTextShadows() {
         runOnMain {
-            val states = synchronized(gradientStates) { gradientStates.values.toList() }
+            val states = synchronized(gradientStates) {
+                gradientStates.values.mapNotNull(WeakReference<GradientCoverState>::get)
+            }
             if (BuildConfig.DEBUG) {
                 HookLogger.i(
                     TAG,
@@ -244,19 +247,18 @@ internal object IslandAlbumCoverStyleHooker {
         val imageView = selected.first
         val resourceName = selected.second
 
-        val sharedIdentity = synchronized(artworkIdentityByView) {
-            artworkIdentityByView[imageView]
-                ?: targets.firstNotNullOfOrNull { (target, _) -> artworkIdentityByView[target] }
-        }
-        if (sharedIdentity != null) {
-            synchronized(artworkIdentityByView) {
+        synchronized(artworkIdentityByView) {
+            val sharedIdentity = selectSharedArtworkIdentity(
+                targets.map { (target, _) -> artworkIdentityByView[target] },
+            )
+            if (sharedIdentity != null) {
                 artworkIdentityByView.putIfAbsent(imageView, sharedIdentity)
             }
         }
 
         ensureArtworkContinuity(imageView, "fake:$source")
         val state = synchronized(gradientStates) {
-            gradientStates[imageView]
+            gradientStates[imageView]?.get()
         }
         state?.applyLeftContentTextShadow()
         val embeddedHost = resolveFakeEmbeddedHost(imageView, fakeView, targetSmallIsland)
@@ -324,43 +326,54 @@ internal object IslandAlbumCoverStyleHooker {
             }
         }
         runOnMain {
-            IslandAlbumCoverRotationController.cleanup()
-            restoreAllGradientCovers()
+            val retirement = RuntimeResourceCleanup()
+            retirement.attempt("island cover rotation") {
+                IslandAlbumCoverRotationController.cleanup()
+            }
+            retirement.attempt("island gradient covers") { restoreAllGradientCovers() }
             restoringNative.set(true)
             try {
                 holders.forEach { (holder, data, accessor) ->
-                    runCatching { accessor.setFixIconMethod.invoke(holder, data) }
-                        .onFailure { HookLogger.e(TAG, "恢复原生超级岛封面失败", it) }
+                    retirement.attempt("native island album holder") {
+                        accessor.setFixIconMethod.invoke(holder, data)
+                    }
                 }
             } finally {
                 restoringNative.remove()
             }
+            retirement.throwIfFailed()
         }
     }
 
     fun cleanup() {
-        mainHandler.removeCallbacksAndMessages(null)
-        IslandAlbumCoverRotationController.cleanup()
-        restoreAllGradientCovers()
-        cachedBigVisual = null
-        cachedSmallVisual = null
-        synchronized(trackedHolders) {
-            trackedHolders.clear()
+        val retirement = RuntimeResourceCleanup()
+        retirement.attempt("island cover callbacks") { mainHandler.removeCallbacksAndMessages(null) }
+        retirement.attempt("island cover rotations") { IslandAlbumCoverRotationController.cleanup() }
+        retirement.attempt("island gradient covers") { restoreAllGradientCovers() }
+        retirement.attempt("island cover cached visuals") {
+            cachedBigVisual = null
+            cachedSmallVisual = null
         }
-        artworkCaptureRequests.clear()
-        synchronized(gradientStates) {
-            gradientStates.clear()
+        retirement.attempt("island cover tracked holders") {
+            synchronized(trackedHolders) { trackedHolders.clear() }
         }
-        synchronized(fakeTransitionLogSignatures) {
-            fakeTransitionLogSignatures.clear()
+        retirement.attempt("island cover artwork requests") { artworkCaptureRequests.clear() }
+        retirement.attempt("island cover gradient states") {
+            synchronized(gradientStates) { gradientStates.clear() }
         }
-        synchronized(artworkDiagnosticStates) {
-            artworkDiagnosticStates.clear()
+        retirement.attempt("island cover transition logs") {
+            synchronized(fakeTransitionLogSignatures) { fakeTransitionLogSignatures.clear() }
         }
-        synchronized(artworkIdentityByView) {
-            artworkIdentityByView.clear()
+        retirement.attempt("island cover diagnostic states") {
+            synchronized(artworkDiagnosticStates) { artworkDiagnosticStates.clear() }
         }
-        EmbeddedIslandAlbumCoverController.cleanup()
+        retirement.attempt("island cover identity cache") {
+            synchronized(artworkIdentityByView) { artworkIdentityByView.clear() }
+        }
+        retirement.attempt("embedded island album cover") {
+            EmbeddedIslandAlbumCoverController.cleanup()
+        }
+        retirement.throwIfFailed()
     }
 
     private fun applyStyle(
@@ -425,12 +438,19 @@ internal object IslandAlbumCoverStyleHooker {
             }
         }
         if (BuildConfig.DEBUG) {
-            val state = gradientStates[fixIcon]
-            HookLogger.d(
-                TAG,
-                "封面样式入口命中: method=$targetMethodName, style=$style, " +
-                    "target=${fixIcon.javaClass.simpleName}@${System.identityHashCode(fixIcon)}, " +
-                    "fake=${fakeContentView != null}, observing=${state?.preDrawListener != null}",
+            runIslandArtworkDiagnostic(
+                action = {
+                    val state = gradientStates[fixIcon]?.get()
+                    HookLogger.d(
+                        TAG,
+                        "封面样式入口命中: method=$targetMethodName, style=$style, " +
+                            "target=${fixIcon.javaClass.simpleName}@${System.identityHashCode(fixIcon)}, " +
+                            "fake=${fakeContentView != null}, observing=${state?.preDrawListener != null}",
+                    )
+                },
+                reportFailure = { failure ->
+                    HookLogger.w(TAG, "超级岛封面样式诊断失败", failure)
+                },
             )
         }
     }
@@ -522,34 +542,41 @@ internal object IslandAlbumCoverStyleHooker {
 
     internal fun logArtworkBindingState(imageView: ImageView, source: String, style: Int) {
         if (!BuildConfig.DEBUG) return
-        val drawable = imageView.drawable
-        val state = when (drawable) {
-            null -> "drawable=null"
-            is BitmapDrawable -> {
-                val bitmap = drawable.bitmap
-                if (bitmap == null || bitmap.isRecycled) {
-                    "drawable=BitmapDrawable(bitmap=${if (bitmap == null) "null" else "recycled"})"
-                } else {
-                    "drawable=BitmapDrawable(${bitmap.width}x${bitmap.height})"
+        runIslandArtworkDiagnostic(
+            action = {
+                val drawable = imageView.drawable
+                val state = when (drawable) {
+                    null -> "drawable=null"
+                    is BitmapDrawable -> {
+                        val bitmap = drawable.bitmap
+                        if (bitmap == null || bitmap.isRecycled) {
+                            "drawable=BitmapDrawable(bitmap=${if (bitmap == null) "null" else "recycled"})"
+                        } else {
+                            "drawable=BitmapDrawable(${bitmap.width}x${bitmap.height})"
+                        }
+                    }
+                    else -> "drawable=${drawable.javaClass.simpleName}"
+                } + ",visibility=${imageView.visibility},alpha=${imageView.alpha},size=${imageView.width}x${imageView.height}"
+                val signature = "$source|$style|$state"
+                val shouldLog = synchronized(artworkDiagnosticStates) {
+                    if (artworkDiagnosticStates[imageView] == signature) {
+                        false
+                    } else {
+                        artworkDiagnosticStates[imageView] = signature
+                        true
+                    }
                 }
-            }
-            else -> "drawable=${drawable.javaClass.simpleName}"
-        } + ",visibility=${imageView.visibility},alpha=${imageView.alpha},size=${imageView.width}x${imageView.height}"
-        val signature = "$source|$style|$state"
-        val shouldLog = synchronized(artworkDiagnosticStates) {
-            if (artworkDiagnosticStates[imageView] == signature) {
-                false
-            } else {
-                artworkDiagnosticStates[imageView] = signature
-                true
-            }
-        }
-        if (shouldLog) {
-            HookLogger.d(
-                TAG,
-                "超级岛封面资源诊断: source=$source, view=${System.identityHashCode(imageView)}, $state",
-            )
-        }
+                if (shouldLog) {
+                    HookLogger.d(
+                        TAG,
+                        "超级岛封面资源诊断: source=$source, view=${System.identityHashCode(imageView)}, $state",
+                    )
+                }
+            },
+            reportFailure = { failure ->
+                HookLogger.w(TAG, "超级岛封面资源诊断失败", failure)
+            },
+        )
     }
 
     private class SetIconHook(
@@ -580,16 +607,30 @@ internal object IslandAlbumCoverStyleHooker {
                 val data = chain.args.firstOrNull() ?: return@runCatching
                 val mediaAlbum = isMediaAlbum(accessor, holder)
                 if (BuildConfig.DEBUG && mediaAlbum) {
-                    HookLogger.d(
-                        TAG,
-                        "流光探测: 封面图标更新 method=$methodName " +
-                            "data=${data?.javaClass?.simpleName}@${System.identityHashCode(data)}"
+                    runIslandArtworkDiagnostic(
+                        action = {
+                            HookLogger.d(
+                                TAG,
+                                "流光探测: 封面图标更新 method=$methodName " +
+                                    "data=${data?.javaClass?.simpleName}@${System.identityHashCode(data)}",
+                            )
+                        },
+                        reportFailure = { failure ->
+                            HookLogger.w(TAG, "超级岛封面更新入口诊断失败", failure)
+                        },
                     )
                 }
                 // 在封面样式替换 Drawable 之前，把原生封面图标交给流光取色快速路径。
                 if (mediaAlbum) {
-                    val iconDrawable = (targetField.get(holder) as? ImageView)?.drawable
-                    IslandExpandedMediaAmbientFlowHooker.onIslandAlbumIconUpdated(iconDrawable)
+                    tryDispatchAmbientArtwork(
+                        read = { (targetField.get(holder) as? ImageView)?.drawable },
+                        dispatch = { iconDrawable ->
+                            IslandExpandedMediaAmbientFlowHooker.onIslandAlbumIconUpdated(iconDrawable)
+                        },
+                        reportFailure = { failure ->
+                            HookLogger.w(TAG, "原生封面流光取色快速路径失败", failure)
+                        },
+                    )
                 }
                 applyStyle(accessor, holder, data, targetField, methodName)
             }.onFailure { HookLogger.e(TAG, "应用超级岛封面样式失败", it) }

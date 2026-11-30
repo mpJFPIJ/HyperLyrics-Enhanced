@@ -69,10 +69,22 @@ internal object AppleNativeReadingProjection {
         if (spans.isNotEmpty()) {
             project(original, appleWords, spans, pronunciation)?.let { return it }
         }
-        // An entire native kana cell can be transcribed independently.
-        // Use only uniquely located sounds that do not conflict with the
-        // caller's independently supplied dictionary spans.
-        val kanaAnchors = unambiguousKanaWordAnchors(original, appleWords, pronunciation)
+        // A unique Hangul substring in a *mixed Kanji* line is not source
+        // provenance. The syllable may belong to the neighboring unknown
+        // Kanji (e.g. 愛/ﾊ/花 → 아이와하나, where ﾊ is spoken 와, not 하).
+        // Independently transcribed Kana cells are usable without source
+        // spans only when the ENTIRE original is Kana and its whole sound
+        // exactly matches the selected reading. Otherwise use only the
+        // caller's independently sourced, authenticated phonetic spans.
+        val fullyKana = original.codePoints().allMatch { codePoint ->
+            JapaneseToHangul.isLiteralKanaCodePoint(codePoint) ||
+                !JapaneseToHangul.isLyricSourceContent(codePoint)
+        }
+        val wholeKanaSound = if (fullyKana) JapaneseToHangul.fromKana(original)
+            ?.filter { it in '가'..'힣' } else null
+        val kanaAnchors = if (wholeKanaSound != null &&
+            wholeKanaSound == pronunciation.filter { it in '가'..'힣' }
+        ) unambiguousKanaWordAnchors(original, appleWords, pronunciation) else emptyList()
         val additions = kanaAnchors.filter { kana ->
             spans.none { span ->
                 kana.sourceStart < span.sourceEnd && kana.sourceEnd > span.sourceStart

@@ -209,6 +209,72 @@ class AppleLyricsFollowRecoveryPolicyTest {
         assertNull(AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 2_950L))
     }
 
+    @Test fun nextNativeFocusGetsOneRetryAtPriorRecoveryCooldownExpiry() {
+        val adapter = Any()
+        val next = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(18), nowMs = 1_500L,
+        )!!
+        val firstCheckMs = 2_250L
+        val previousRecoveryMs = 1_000L
+        assertTrue(AppleLyricsFollowRecheckPolicy.shouldEvaluate(
+            next, adapter, "song-a", setOf(18), firstCheckMs,
+        ))
+        assertFalse(AppleLyricsFollowRecoveryPolicy.shouldRecover(
+            active = setOf(18), visible = setOf(16, 17),
+            focusTarget = 18, scrollState = 0, suspendedForBrowse = false,
+            playing = true, nowMs = firstCheckMs, lastRecoveryAtMs = previousRecoveryMs,
+        ))
+        assertEquals(2_750L, AppleLyricsFollowRecoveryPolicy.cooldownRemainingMs(
+            firstCheckMs, previousRecoveryMs,
+        ))
+        assertEquals(2_750L, AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            next, firstCheckMs, previousRecoveryMs,
+        ))
+        // Layout/scroll/active-list callbacks can race before the delayed
+        // callback: never post multiple timers for this same pending owner.
+        assertNull(AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            next, firstCheckMs + 200L, previousRecoveryMs,
+        ))
+        AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(next, nowMs = 5_000L)
+        assertNull(AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            next, 5_000L, previousRecoveryMs,
+        ))
+        assertNull(AppleLyricsFollowRecoveryPolicy.cooldownRemainingMs(
+            5_000L, previousRecoveryMs,
+        ))
+        assertTrue(AppleLyricsFollowRecoveryPolicy.shouldRecover(
+            active = setOf(18), visible = setOf(16, 17),
+            focusTarget = 18, scrollState = 0, suspendedForBrowse = false,
+            playing = true, nowMs = 5_000L, lastRecoveryAtMs = previousRecoveryMs,
+        ))
+    }
+
+    @Test fun cooldownRecheckCannotDuplicateAHostDispatchOrReviveRetiredPending() {
+        val adapter = Any()
+        val old = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(17), nowMs = 1_500L,
+        )!!
+        assertEquals(2_750L, AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            old, 2_250L, 1_000L,
+        ))
+        val replacement = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(18), nowMs = 2_500L,
+        )!!
+        assertTrue(AppleLyricsFollowRecheckPolicy.isStale(
+            old, adapter, "song-a", setOf(18), userBrowsing = false,
+        ))
+        assertTrue(AppleLyricsFollowRecheckPolicy.shouldEvaluate(
+            replacement, adapter, "song-a", setOf(18), nowMs = 3_250L,
+        ))
+        AppleLyricsFollowRecheckPolicy.noteScrollDispatched(old, 17, 2_500L)
+        AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(old, nowMs = 5_000L)
+        assertNull(AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            old, 3_000L, 1_000L,
+        ))
+        assertFalse(AppleLyricsFollowRecheckPolicy.mayDispatchFollow(old))
+        assertTrue(AppleLyricsFollowRecheckPolicy.mayDispatchFollow(replacement))
+    }
+
     @Test fun oldPendingFollowCannotCreateLateRetryAndNewActiveRowGetsFreshBudget() {
         val adapter = Any()
         val old = AppleLyricsFollowRecheckPolicy.begin(
@@ -220,6 +286,90 @@ class AppleLyricsFollowRecoveryPolicyTest {
         )!!
         assertEquals(100L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(next, 5_050L))
         assertNull(AppleLyricsFollowRecheckPolicy.queueTransientRecheck(next, 5_050L))
+    }
+
+    @Test fun cooldownDeliveryRenewsTransientBudgetForOneOffscreenRow() {
+        val adapter = Any()
+        // Another native row was recovered at 10s. Row 18 becomes active
+        // shortly after, but cannot move until the shared 4s cooldown ends.
+        val pending = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(18), nowMs = 10_100L,
+        )!!
+        assertEquals(3_150L, AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            pending, nowMs = 10_850L, lastRecoveryAtMs = 10_000L,
+        ))
+        assertTrue(AppleLyricsFollowRecheckPolicy.shouldEvaluate(
+            pending, adapter, "song-a", setOf(18), nowMs = 14_000L,
+        ))
+        // 14s is past the original 10.85s + 2.5s transient window.
+        // An empty viewport or a temporarily missing host LayoutManager at
+        // cooldown expiry must still get one *bounded* retry sequence.
+        AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(pending, nowMs = 14_000L)
+        assertEquals(100L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 14_000L))
+        assertNull(AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 14_000L))
+        AppleLyricsFollowRecheckPolicy.onTransientRecheckDelivered(pending)
+        assertEquals(200L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 14_100L))
+        AppleLyricsFollowRecheckPolicy.onTransientRecheckDelivered(pending)
+        assertEquals(400L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 14_300L))
+        AppleLyricsFollowRecheckPolicy.onTransientRecheckDelivered(pending)
+        assertEquals(500L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 14_700L))
+        AppleLyricsFollowRecheckPolicy.onTransientRecheckDelivered(pending)
+        assertNull(AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 15_200L))
+        // A duplicate callback cannot restart the finite budget.
+        AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(pending, nowMs = 15_300L)
+        assertNull(AppleLyricsFollowRecheckPolicy.queueTransientRecheck(pending, 15_300L))
+        assertTrue(AppleLyricsFollowRecheckPolicy.mayDispatchFollow(pending))
+    }
+
+    @Test fun cooldownRenewalDoesNotCreateSecondDispatchOrResurrectRetiredOwner() {
+        val adapter = Any()
+        val old = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(17), nowMs = 10_100L,
+        )!!
+        assertEquals(3_150L, AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            old, 10_850L, 10_000L,
+        ))
+        AppleLyricsFollowRecheckPolicy.noteScrollDispatched(old, 17, 13_900L)
+        AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(old, nowMs = 14_000L)
+        assertFalse(AppleLyricsFollowRecheckPolicy.mayDispatchFollow(old))
+        val replacement = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-b", setOf(1), nowMs = 14_050L,
+        )!!
+        assertTrue(AppleLyricsFollowRecheckPolicy.isStale(
+            old, adapter, "song-b", setOf(1), userBrowsing = false,
+        ))
+        assertEquals(100L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(
+            replacement, nowMs = 14_800L,
+        ))
+    }
+
+    @Test fun temporarilyUnverifiedNativeFocusMayBeResampledButNeverGuessed() {
+        // Apple's active set can be ready before a same-row Exo clock window
+        // becomes readable. No target is safer than guessing max(adapterRow),
+        // but giving up at the 750-ms settle callback loses the next chance
+        // when no new active/list-layout notification arrives.
+        val adapter = Any()
+        val pending = AppleLyricsFollowRecheckPolicy.begin(
+            adapter, "song-a", setOf(17, 18), nowMs = 1_000L,
+        )!!
+        assertNull(AppleLyricsFollowRecheckPolicy.trustedTargetPosition(
+            setOf(17, 18), null,
+        ))
+        assertEquals(100L, AppleLyricsFollowRecheckPolicy.queueTransientRecheck(
+            pending, nowMs = 1_750L,
+        ))
+        AppleLyricsFollowRecheckPolicy.onTransientRecheckDelivered(pending)
+        assertEquals(17, AppleLyricsFollowRecheckPolicy.trustedTargetPosition(
+            setOf(17, 18), 17,
+        ))
+        assertTrue(AppleLyricsFollowRecheckPolicy.shouldEvaluate(
+            pending, adapter, "song-a", setOf(17, 18), 1_850L,
+        ))
+        // Even after all retries, unresolved overlap never permits a blind
+        // programmatic recenter to the last active row.
+        assertNull(AppleLyricsFollowRecheckPolicy.trustedTargetPosition(
+            setOf(17, 18), null,
+        ))
     }
 
     @Test fun pendingFollowCheckCannotMoveAReusedRecyclerToAnOldSong() {

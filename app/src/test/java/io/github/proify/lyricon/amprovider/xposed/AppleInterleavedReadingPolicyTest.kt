@@ -3,6 +3,7 @@ package io.github.proify.lyricon.amprovider.xposed
 import com.juren233.hyperlyricsenhanced.root.aitrans.AppleNativeReadingProjection
 import com.juren233.hyperlyricsenhanced.root.aitrans.SourceReadingSpan
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -16,6 +17,46 @@ class AppleInterleavedReadingPolicyTest {
         ApplePronunciationSourceToken(7, 9, "오보레", "溺れ"),
         ApplePronunciationSourceToken(9, 13, "시니소", "死にそう"),
     )
+
+    @Test fun uniqueKanaSubstringCannotAuthenticateMissingSourcePhoneticOwnership() {
+        // D review: a globally unique Hangul syllable is not evidence that
+        // the matching literal Kana owns it. In 問う歌, the selected 우 is
+        // part of 歌=우타 and may not be assigned to the separate う cell.
+        for ((source, reading, words) in listOf(
+            Triple("問う歌", "토 우타", listOf("問", "う", "歌")),
+            Triple("愛の野原", "아이 노하라", listOf("愛", "の", "野原")),
+            Triple("愛に虹", "아이 니지", listOf("愛", "に", "虹")),
+            Triple("愛ﾊ花", "아이와하나", listOf("愛", "ﾊ", "花")),
+            Triple("愛恋の夢", "아이코이노유메", listOf("愛", "恋", "の", "夢")),
+        )) {
+            val cells = words.mapIndexed { index, raw ->
+                AppleVisualSourceCell(raw, index * 55, index * 55 + 40)
+            }
+            assertEquals(false, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+                source, reading, emptyList(),
+            ))
+            assertNull(AppleInterleavedReadingPolicy.plan(
+                source, reading, cells, emptyList(),
+            ))
+        }
+    }
+
+    @Test fun sourceSeparatorCannotCreateInconsistentEligibilityForUntrustedKana() {
+        // A future D implementation must not plan two rows while reporting
+        // that no row projection can ever be available for late remeasure.
+        val source = "あ☆い"
+        val reading = "아 이"
+        val cells = listOf(
+            AppleVisualSourceCell("あ☆", 0, 40),
+            AppleVisualSourceCell("い", 54, 94),
+        )
+        assertEquals(false, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, reading, emptyList(),
+        ))
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, cells, emptyList(),
+        ))
+    }
 
     @Test fun missingRawSourceIdentityCannotAssignAnUnprovenKanjiSoundToVisualRows() {
         val source = "世あ"
@@ -81,6 +122,129 @@ class AppleInterleavedReadingPolicyTest {
         assertEquals(listOf(1_600L), projected[1].map { it.beginMs })
         assertEquals(listOf(1_950L), projected[1].map { it.endMs })
         assertEquals(listOf(2), projected[1].map { it.sourceWordIndex })
+    }
+
+    @Test fun multipleUniquelyAnchoredKanjiRowsKeepTheirOwnCompleteReading() {
+        // The two independently verified kana anchors make THREE separate
+        // residual sounds unambiguous. Each residual is confined to one
+        // measured source row. The previous one-gap restriction discarded
+        // this real row proof and pooled every Hangul syllable at the end.
+        val source = "愛の恋に夢"
+        val pronunciation = "아이 노 코이 니 유메"
+        val anchors = listOf(
+            ApplePronunciationSourceToken(1, 2, "노", "の"),
+            ApplePronunciationSourceToken(3, 4, "니", "に"),
+        )
+        val cells = listOf(
+            AppleVisualSourceCell("愛", 0, 40),
+            AppleVisualSourceCell("の", 52, 92),
+            AppleVisualSourceCell("恋", 104, 144),
+            AppleVisualSourceCell("に", 156, 196),
+            AppleVisualSourceCell("夢", 208, 248),
+        )
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, pronunciation, cells, anchors,
+        ))
+        assertEquals(listOf(0, 1, 2, 3, 4), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "노", "코이", "니", "유메"), rows.map { it.text })
+        assertEquals("아이노코이니유메", rows.joinToString("") { it.text })
+        assertEquals(true, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, pronunciation, anchors,
+        ))
+    }
+
+    @Test fun repeatedKanaAnchorsWithOneOrderedSoundAlignmentKeepFiveMeasuredRows() {
+        // A matching sound occurring twice is not ambiguous if the two
+        // source-backed の tokens together have the SAME earliest and latest
+        // ordered sound positions. The previous blanket duplicate rejection
+        // placed every Hangul sound under the final 夢 source cell.
+        val source = "愛の恋の夢"
+        val reading = "아이노코이노유메"
+        val anchors = listOf(
+            ApplePronunciationSourceToken(1, 2, "노", "の"),
+            ApplePronunciationSourceToken(3, 4, "노", "の"),
+        )
+        val cells = listOf("愛", "の", "恋", "の", "夢").mapIndexed { index, raw ->
+            AppleVisualSourceCell(raw, index * 52, index * 52 + 40)
+        }
+        assertEquals(true, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, reading, anchors,
+        ))
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, cells, anchors,
+        ))
+        assertEquals(listOf(0, 1, 2, 3, 4), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "노", "코이", "노", "유메"), rows.map { it.text })
+    }
+
+    @Test fun leadingSourceAnchorStaysPinnedWhenItsSoundRepeatsInUnknownHanTail() {
+        // The first source character IS の: a later 노 cannot replace its
+        // independently authenticated beginning-of-line sound. This already
+        // worked before adding repeated-anchor ordered uniqueness checks.
+        val source = "の野"
+        val reading = "노노"
+        val anchor = listOf(ApplePronunciationSourceToken(0, 1, "노", "の"))
+        assertEquals(true, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, reading, anchor,
+        ))
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, listOf(
+                AppleVisualSourceCell("の", 0, 40),
+                AppleVisualSourceCell("野", 52, 92),
+            ), anchor,
+        ))
+        assertEquals(listOf(0, 1), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("노", "노"), rows.map { it.text })
+    }
+
+    @Test fun adjacentSourceAnchorsKeepOneCombinedSoundPlacementDespiteRepeatedSuffix() {
+        // の/に are contiguous raw-source tokens. Once の owns its unique 노,
+        // に MUST own the immediately following 니, even though 恋 can also
+        // contain 니 in the provider's remaining complete pronunciation.
+        val source = "愛のに恋"
+        val reading = "아이노니니코이"
+        val anchors = listOf(
+            ApplePronunciationSourceToken(1, 2, "노", "の"),
+            ApplePronunciationSourceToken(2, 3, "니", "に"),
+        )
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+                AppleVisualSourceCell("に", 104, 144),
+                AppleVisualSourceCell("恋", 156, 196),
+            ), anchors,
+        ))
+        assertEquals(listOf("아이", "노", "니", "니코이"), rows.map { it.text })
+    }
+
+    @Test fun multipleKanjiGapsCannotBorrowRepeatedOrCrossRowSoundAnchors() {
+        // ONE source-backed の could own either occurrence of 노 here.
+        // No source-exact evidence determines where the surrounding Han
+        // readings stop; do not borrow either sound as the other's clock.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "愛の恋", "아이노노코이",
+            listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+                AppleVisualSourceCell("恋", 104, 144),
+            ),
+            listOf(
+                ApplePronunciationSourceToken(1, 2, "노", "の"),
+            ),
+        ))
+        // One unverified Han sound spans TWO measured rows, so the original
+        // Japanese cells cannot be assigned independent Hangul fragments.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "愛恋の夢", "아이코이노유메",
+            listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("恋", 52, 92),
+                AppleVisualSourceCell("の", 104, 144),
+                AppleVisualSourceCell("夢", 156, 196),
+            ),
+            listOf(ApplePronunciationSourceToken(2, 3, "노", "の")),
+        ))
     }
 
     @Test fun oneVisualKanjiRowCanBeReadWithoutDividingTwoUnknownNativeWordClocks() {
@@ -493,6 +657,154 @@ class AppleInterleavedReadingPolicyTest {
         ))
     }
 
+    @Test fun repeatedFullKanaWithSilentLongMarkKeepsEveryIndependentNativeCell() {
+        val source = "ダーダ"
+        val nativeWords = listOf("ダ", "ー", "ダ")
+        val sound = "다다"
+        // Substring uniqueness cannot distinguish two 다's. The whole
+        // Kana source still independently proves their ordered word sounds.
+        assertNull(AppleNativeReadingProjection.projectForNativeKaraoke(
+            source, nativeWords, emptyList(), sound,
+        ))
+        val recovered = AppleInterleavedReadingPolicy.verifiedKanaWords(
+            source, nativeWords, sound,
+        )
+        assertEquals(listOf("다", AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, "다"),
+            recovered?.map { it.hangul })
+        assertEquals(listOf("다", AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, "다"),
+            ApplePronunciationPolicy.verifiedNativeSegments(sound, nativeWords, recovered))
+    }
+
+    @Test fun silentLongMarksMixedWithKanaSeparatorsKeepRepeatedWordClocks() {
+        val source = "ダー・ーダ"
+        val nativeWords = listOf("ダ", "ー・ー", "ダ")
+        val pronunciation = "다다"
+        // Two identical syllables cannot be attributed by unique-string
+        // matching. Exact full-Kana transcription proves both native cells.
+        assertEquals(listOf("다", AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, "다"),
+            AppleInterleavedReadingPolicy.verifiedKanaWords(
+                source, nativeWords, pronunciation,
+            )?.map { it.hangul })
+        val timed = AppleTimedPronunciationHighlightPolicy.units(
+            source, pronunciation, listOf(
+                AppleTimedSourceWord("ダ", 100, 200),
+                AppleTimedSourceWord("ー・ー", 250, 300),
+                AppleTimedSourceWord("ダ", 350, 550),
+            ),
+        )
+        assertEquals(listOf(0, 2), timed.map { it.sourceWordIndex })
+        assertEquals(listOf(100L to 200L, 350L to 550L),
+            timed.map { it.beginMs to it.endMs })
+    }
+
+    @Test fun sourceFragmentWhitespaceMustResetKanaLongVowelProof() {
+        assertEquals(listOf("코우", "아이"),
+            AppleInterleavedReadingPolicy.verifiedFragmentSounds(
+                listOf("こ う", "愛"), "코우아이",
+            ))
+        assertEquals(listOf("코우", "아이"),
+            AppleInterleavedReadingPolicy.verifiedFragmentSounds(
+                listOf("こ\u00A0う", "愛"), "코우아이",
+            ))
+        assertNull(AppleInterleavedReadingPolicy.verifiedFragmentSounds(
+            listOf("こ う", "愛"), "코아이",
+        ))
+        assertEquals(listOf("코", "아이"),
+            AppleInterleavedReadingPolicy.verifiedFragmentSounds(
+                listOf("こう", "愛"), "코아이",
+            ))
+    }
+
+    @Test fun measuredKanaRowsIgnoreOnlySilentLongMarksAndSeparators() {
+        val source = "ダー・ーダ"
+        val pronunciation = "다다"
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, pronunciation, listOf(
+                AppleVisualSourceCell("ダ", 0, 40),
+                AppleVisualSourceCell("ー・ー", 52, 92),
+                AppleVisualSourceCell("ダ", 104, 144),
+            ), spans = emptyList(),
+        ))
+        assertEquals(listOf(0, 2), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("다", "다"), rows.map { it.text })
+        // Han or other independent spoken source must not be declared silent.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "ダ愛ダ", "다아이다", listOf(
+                AppleVisualSourceCell("ダ", 0, 40),
+                AppleVisualSourceCell("愛", 52, 92),
+                AppleVisualSourceCell("ダ", 104, 144),
+            ), spans = emptyList(),
+        ))
+    }
+
+    @Test fun independentlySilentLongMarkVisualRowNeedsNoInventedHangulRow() {
+        val source = "ダーダ"
+        val pronunciation = "다다"
+        val cells = listOf(
+            AppleVisualSourceCell("ダ", 0, 40),
+            AppleVisualSourceCell("ー", 52, 92),
+            AppleVisualSourceCell("ダ", 104, 144),
+        )
+        assertEquals(true, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, pronunciation, emptyList(),
+        ))
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, pronunciation, cells, emptyList(),
+        ))
+        assertEquals(listOf(0, 2), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("다", "다"), rows.map { it.text })
+        // Unknown Kanji cannot use the all-Kana silent-mark exception.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "愛ー花", "아이하나", listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("ー", 52, 92),
+                AppleVisualSourceCell("花", 104, 144),
+            ), emptyList(),
+        ))
+    }
+
+    @Test fun silentKanaVisualRowCannotBorrowItsNeighborsTimedSyllables() {
+        val original = "ダーダ"
+        val reading = "다다"
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            original, reading, listOf(
+                AppleVisualSourceCell("ダ", 0, 40),
+                AppleVisualSourceCell("ー", 52, 92),
+                AppleVisualSourceCell("ダ", 104, 144),
+            ), emptyList(),
+        ))
+        val timed = AppleTimedPronunciationHighlightPolicy.units(
+            original, reading, listOf(
+                AppleTimedSourceWord("ダ", 100, 200),
+                AppleTimedSourceWord("ー", 250, 300),
+                AppleTimedSourceWord("ダ", 350, 550),
+            ),
+        )
+        assertEquals(listOf(0, 2), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf(0, 2), timed.map { it.sourceWordIndex })
+        val rowClocks = rows.map { row ->
+            AppleInterleavedReadingTimingPolicy.project(
+                variants = listOf(timed), fullPronunciation = reading,
+                rows = rows, row = row, verifiedCrossRow = true,
+            ).single()
+        }
+        assertEquals(listOf(listOf(AppleTimedReadingUnit(0, 1, 100, 200, 0)),
+            listOf(AppleTimedReadingUnit(0, 1, 350, 550, 2))), rowClocks)
+    }
+
+    @Test fun punctuationOnlyNativeCellCannotEraseExactRepeatedKanaClocks() {
+        val source = "かな!かな"
+        val nativeWords = listOf("かな", "!", "かな")
+        val pronunciation = "카나카나"
+        val verified = AppleInterleavedReadingPolicy.verifiedKanaWords(
+            source, nativeWords, pronunciation,
+        )
+        assertEquals(listOf("카나", AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, "카나"),
+            verified?.map { it.hangul })
+        assertEquals(listOf("카나", AppleNativeReadingProjection.EMPTY_PRONUNCIATION_CELL, "카나"),
+            ApplePronunciationPolicy.verifiedNativeSegments(pronunciation, nativeWords, verified))
+    }
+
     @Test fun halfwidthKanaKeepsItsMeasuredRowsAndDictionaryCrossRowSound() {
         val source = "ｶﾞﾊﾛｰ"
         val words = listOf("ｶﾞ", "ﾊﾛｰ")
@@ -533,16 +845,21 @@ class AppleInterleavedReadingPolicyTest {
         ))
     }
 
-    @Test fun internallyWrappedNativeCellCannotStandForOneFlexRow() {
-        assertNull(AppleInterleavedReadingPolicy.plan(
+    @Test fun isolatedInternallyWrappedCellCanKeepItsWholeReadingBeforeTheNextFlexRow() {
+        // An internal Layout line still cannot receive a separate View child.
+        // But the complete wrapped native cell has its own measured Flex row,
+        // so its WHOLE sound belongs after that cell, before the next row.
+        val kana = requireNotNull(AppleInterleavedReadingPolicy.plan(
             "あいう", "아 이 우", listOf(
                 AppleVisualSourceCell("あい", 0, 90, nativeLineCount = 2),
                 AppleVisualSourceCell("う", 100, 142),
             ), emptyList(),
         ))
-        // Perfect phonetic spans still do not create a physical insertion
-        // point BETWEEN the two Layout lines inside the first native child.
-        assertNull(AppleInterleavedReadingPolicy.plan(
+        assertEquals(listOf(0, 1), kana.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아 이", "우"), kana.map { it.text })
+        // Verified phonetic tokens may divide their source sounds, but the
+        // whole first native Flex cell remains ONE reading insertion slot.
+        val dictionary = requireNotNull(AppleInterleavedReadingPolicy.plan(
             "駄目は", "다메와", listOf(
                 AppleVisualSourceCell("駄目", 0, 88, nativeLineCount = 2),
                 AppleVisualSourceCell("は", 90, 130, nativeLineCount = 1),
@@ -552,6 +869,7 @@ class AppleInterleavedReadingPolicyTest {
                 ApplePronunciationSourceToken(2, 3, "와", "は"),
             ),
         ))
+        assertEquals(listOf("다메", "와"), dictionary.map { it.text })
     }
 
     @Test fun soleTerminalWrappedCellPreservesEarlierMeasuredFlexRowReadings() {
@@ -592,24 +910,41 @@ class AppleInterleavedReadingPolicyTest {
         assertEquals(listOf("다메", "카나"), dictionary.map { it.text })
     }
 
-    @Test fun wrappedCellWithFinalRowPeerStillHasNoProvenInternalInsertionSlot() {
-        // Even though the Flex has two rows, the wrapped last word shares
-        // the final row with another source cell. Keep the guarded fallback.
-        assertNull(AppleInterleavedReadingPolicy.plan(
+    @Test fun peerSharedInnerWrapCanOnlyPlaceAWholeFlexRowReadingAfterItsLastPeer() {
+        // Two native source peers share the final Flex row. Its complete
+        // reading may follow the entire row, but NOT go between a TextView's
+        // internal Layout lines or before the final source peer.
+        val terminal = requireNotNull(AppleInterleavedReadingPolicy.plan(
             "あいうえ", "아이우에", listOf(
                 AppleVisualSourceCell("あ", 0, 40),
                 AppleVisualSourceCell("い", 54, 144),
                 AppleVisualSourceCell("うえ", 54, 144, nativeLineCount = 2),
             ), emptyList(),
         ))
-        // A wrapped cell before the terminal row also remains unsupported.
-        assertNull(AppleInterleavedReadingPolicy.plan(
-            "あいう", "아이우", listOf(
-                AppleVisualSourceCell("あ", 0, 95, nativeLineCount = 2),
-                AppleVisualSourceCell("い", 106, 146),
-                AppleVisualSourceCell("う", 158, 198),
+        assertEquals(listOf(0, 2), terminal.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아", "이우에"), terminal.map { it.text })
+        // An earlier wrapped cell with a source peer likewise has exactly
+        // one safe whole-Flex-row boundary AFTER that peer.
+        val earlier = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "あいうえ", "아이우에", listOf(
+                AppleVisualSourceCell("あい", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("う", 0, 90),
+                AppleVisualSourceCell("え", 102, 144),
             ), emptyList(),
         ))
+        assertEquals(listOf(1, 2), earlier.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이우", "에"), earlier.map { it.text })
+        // An earlier wrapped source cell alone on its own measured Flex row
+        // remains a second valid atomic insertion case.
+        val isolated = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "あいうえ", "아이우에", listOf(
+                AppleVisualSourceCell("あい", 0, 95, nativeLineCount = 2),
+                AppleVisualSourceCell("う", 106, 146),
+                AppleVisualSourceCell("え", 158, 198),
+            ), emptyList(),
+        ))
+        assertEquals(listOf(0, 1, 2), isolated.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "우", "에"), isolated.map { it.text })
         // A wrapped final cell made only of punctuation cannot own a
         // pronunciation row; neither can an earlier punctuation-only row.
         assertNull(AppleInterleavedReadingPolicy.plan(
@@ -623,6 +958,100 @@ class AppleInterleavedReadingPolicyTest {
             "!あ", "아", listOf(
                 AppleVisualSourceCell("!", 0, 40),
                 AppleVisualSourceCell("あ", 52, 144, nativeLineCount = 2),
+            ), emptyList(),
+        ))
+    }
+
+    @Test fun twoPeerSharedInnerWrappedFlexRowsStayAtomicAndSeparate() {
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "あいうえおか", "아이우에오카", listOf(
+                AppleVisualSourceCell("あい", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("う", 0, 90),
+                AppleVisualSourceCell("えお", 101, 192, nativeLineCount = 2),
+                AppleVisualSourceCell("か", 101, 192),
+            ), emptyList(),
+        ))
+        assertEquals(listOf(1, 3), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이우", "에오카"), rows.map { it.text })
+        // The prior terminal trailing-native-child gate is separate from
+        // source peers, and must still reject an overlapping translation.
+        assertFalse(AppleLineWidePronunciationRowPolicy
+            .wrappedSourceCellsHaveNoFollowingNativePeers(
+                listOf(0 to 90, 0 to 90, 101 to 192, 101 to 192),
+                listOf(2, 1, 2, 1), listOf(110 to 150),
+            ))
+        // A silent, internally wrapped ー-only cell must NOT acquire a
+        // phonetic row just because it shares the Flex row with audible ダ.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "ーーダダ", "다다", listOf(
+                AppleVisualSourceCell("ーー", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("ダ", 0, 90),
+                AppleVisualSourceCell("ダ", 101, 145),
+            ), emptyList(),
+        ))
+        // A standalone combining Kana voicing mark can alter the sound of
+        // an adjacent native cell, but it cannot own a wrapped spoken row.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "か\u3099あ", "가아", listOf(
+                AppleVisualSourceCell("か", 0, 90),
+                AppleVisualSourceCell("\u3099", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("あ", 101, 145),
+            ), emptyList(),
+        ))
+        // A wrapped mark run can mix a combining dakuten and a prolonged
+        // mark: neither supplies a spoken base, even though ー is a letter.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "か\u3099ーあ", "가아", listOf(
+                AppleVisualSourceCell("か", 0, 90),
+                AppleVisualSourceCell("\u3099ー", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("あ", 101, 145),
+            ), emptyList(),
+        ))
+    }
+
+    @Test fun twoPeerFreeInternallyWrappedNativeCellsKeepSeparateWholeReadings() {
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "あいうえ", "아이우에", listOf(
+                AppleVisualSourceCell("あい", 0, 96, nativeLineCount = 2),
+                AppleVisualSourceCell("うえ", 108, 204, nativeLineCount = 2),
+            ), emptyList(),
+        ))
+        assertEquals(listOf(0, 1), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "우에"), rows.map { it.text })
+    }
+
+    @Test fun soleAudibleWrappedRowCannotBorrowSilentSourceRowsAsEarlierSound() {
+        // A prolonged mark is a source-letter offset, but contributes no
+        // independent Hangul row. It is not evidence of earlier spoken text.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "ーあい", "아이", listOf(
+                AppleVisualSourceCell("ー", 0, 42),
+                AppleVisualSourceCell("あい", 55, 145, nativeLineCount = 2),
+            ), emptyList(),
+        ))
+        // Nor can an unrelated silent suffix make an earlier, solely
+        // audible wrapped source cell appear to be a multi-row pronunciation.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "あい!", "아이", listOf(
+                AppleVisualSourceCell("あい", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("!", 101, 145),
+            ), emptyList(),
+        ))
+        // The silent fragment itself must not be treated as a spoken wrapped
+        // cell merely because ー has a source offset.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "ーーあい", "아이", listOf(
+                AppleVisualSourceCell("ーー", 0, 90, nativeLineCount = 2),
+                AppleVisualSourceCell("あい", 100, 140),
+            ), emptyList(),
+        ))
+        // Even with TWO independently proven audible Kana rows, the
+        // intervening silent long-mark cell cannot claim a wrapped reading.
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "ダー・ーダ", "다다", listOf(
+                AppleVisualSourceCell("ダ", 0, 40),
+                AppleVisualSourceCell("ー・ー", 52, 145, nativeLineCount = 2),
+                AppleVisualSourceCell("ダ", 160, 200),
             ), emptyList(),
         ))
     }
@@ -1075,6 +1504,26 @@ class AppleInterleavedReadingPolicyTest {
         assertEquals(listOf(0, 1), rows.map { it.insertAfterSourceCell })
     }
 
+    @Test fun completeButMisleadingKanaSpansCannotOverrideIndependentVisualRowSounds() {
+        val source = "あいう"
+        val reading = "아이우"
+        val cells = listOf(
+            AppleVisualSourceCell("あ", 0, 40),
+            AppleVisualSourceCell("いう", 52, 92),
+        )
+        // Both source substrings and the concatenated Hangul match, but the
+        // provider has incorrectly shifted 이 into the first measured row.
+        val misleading = listOf(
+            ApplePronunciationSourceToken(0, 1, "아이", "あ"),
+            ApplePronunciationSourceToken(1, 3, "우", "いう"),
+        )
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, cells, misleading,
+        ))
+        assertEquals(listOf("아", "이우"), rows.map { it.text })
+        assertEquals(listOf(0, 1), rows.map { it.insertAfterSourceCell })
+    }
+
     @Test fun `only complete mixed source anchors warrant deferred measured row insertion`() {
         val partial = listOf(ApplePronunciationSourceToken(0, 2, "다메", "駄目"))
         assertEquals(false, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
@@ -1208,6 +1657,34 @@ class AppleInterleavedReadingPolicyTest {
         assertEquals(listOf(timing), AppleInterleavedReadingTimingPolicy.project(
             listOf(timing), text, listOf(unsplit), unsplit,
         ))
+    }
+
+    @Test fun `verified rows preserve only the existing native clock when its peer is missing`() {
+        val source = "脳みそ"
+        val reading = "노미소"
+        val spans = listOf(ApplePronunciationSourceToken(0, 3, reading, source))
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, listOf(
+                AppleVisualSourceCell("脳", 0, 42),
+                AppleVisualSourceCell("みそ", 55, 97),
+            ), spans,
+        ))
+        assertEquals(listOf("노", "미소"), rows.map { it.text })
+        val native = AppleTimedPronunciationHighlightPolicy.units(
+            source, reading, listOf(
+                AppleTimedSourceWord("脳", -1L, -1L),
+                AppleTimedSourceWord("みそ", 1300L, 1900L),
+            ), spans,
+        )
+        val projected = rows.map { row ->
+            AppleInterleavedReadingTimingPolicy.project(
+                listOf(native), reading, rows, row, verifiedCrossRow = true,
+            ).single()
+        }
+        assertEquals(emptyList<AppleTimedReadingUnit>(), projected[0])
+        assertEquals(listOf(AppleTimedReadingUnit(
+            start = 0, end = 2, beginMs = 1300L, endMs = 1900L, sourceWordIndex = 1,
+        )), projected[1])
     }
 
     @Test fun `unknown cross row word timing is never sliced into invented syllable clocks`() {

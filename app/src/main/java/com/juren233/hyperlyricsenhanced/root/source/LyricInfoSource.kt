@@ -156,7 +156,7 @@ class LyricInfoSource(private val context: Context) : LyricSource {
                 strictIdentity = true,
             )
         )
-        HookLogger.d(TAG, "完整歌词已提交: song=${track.title}, lines=${song.lyrics!!.size}")
+        HookLogger.d(TAG, "完整歌词已提交: lines=${song.lyrics!!.size}")
     }
 
     private fun clearSelection() {
@@ -169,10 +169,10 @@ class LyricInfoSource(private val context: Context) : LyricSource {
         val diagnosis = LyricInfoParser.diagnose(json) ?: return
         HookLogger.d(
             TAG,
-            "songName=${diagnosis.songName} | artist=${diagnosis.artist} | " +
-                "songId=${diagnosis.songId} | format=${diagnosis.format} | " +
-                "translation=${diagnosis.translationFormat} | lyric=${diagnosis.lyricLength}chars | " +
-                diagnosis.lyricPreview.joinToString(" | ")
+            "songPresent=${diagnosis.songName.isNotEmpty()} | " +
+                "artistPresent=${diagnosis.artist.isNotEmpty()} | " +
+                "songIdPresent=${diagnosis.songId.isNotEmpty()} | format=${diagnosis.format} | " +
+                "translation=${diagnosis.translationFormat} | lyric=${diagnosis.lyricLength}chars"
         )
     }
 

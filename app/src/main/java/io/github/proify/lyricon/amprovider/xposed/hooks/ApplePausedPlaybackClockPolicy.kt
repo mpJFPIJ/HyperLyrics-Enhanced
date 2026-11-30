@@ -42,6 +42,21 @@ internal object ApplePausedPlaybackClockPolicy {
         return ApplePausedClockFallback(if (useSeek) seek else measured, useSeek)
     }
 
+    /** Only an actual, selected paused Exo getter value may outrank an
+     * accepted seek in subsequent fallback reads. A lagging nonzero getter
+     * after seek-to-zero must NOT erase the unresolved zero-seek intent;
+     * otherwise the first real zero would be mistaken for a transient zero. */
+    fun shouldRememberPausedMeasurement(
+        rawMs: Long?, selectedMs: Long?, newestFallbackIsZeroSeek: Boolean,
+    ): Boolean = rawMs != null && rawMs >= 0L && selectedMs == rawMs &&
+        (!newestFallbackIsZeroSeek || rawMs == 0L)
+
+    /** Samples captured while paused are frozen positions, not advancing
+     * playback anchors. Never interpolate from their wall-clock age on resume. */
+    fun interpolationAgeMs(
+        ageMs: Long?, sampleWasPaused: Boolean, timelineAdvancing: Boolean,
+    ): Long? = if (sampleWasPaused && timelineAdvancing) null else ageMs
+
     fun select(
         currentMs: Long?,
         lastValidMs: Long?,

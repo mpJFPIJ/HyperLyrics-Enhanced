@@ -12,7 +12,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.TextView
+import com.juren233.hyperlyricsenhanced.BuildConfig
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import io.github.proify.lyricon.amprovider.xposed.internal.WeakIdentityMap
@@ -26,6 +28,159 @@ internal data class AppleTranslationPaintOwners(
 )
 
 internal enum class AppleTranslationBindResult { REUSE, REPLACE, STOP }
+
+internal enum class AppleTranslationLateLayoutDecision { IGNORE, REBIND, STOP }
+
+/** Installing a window-global layout observer requires evidence of a real
+ * meaning candidate. A blank native line must not accumulate observers just
+ * because the Korean translation toggle is enabled for the whole song. */
+internal object AppleTranslationLateWatchArmPolicy {
+    fun shouldWatch(
+        retry: Int,
+        attached: Boolean,
+        presentationKnown: Boolean,
+        contextKnown: Boolean,
+        namedMeaningPresent: Boolean,
+        readableSource: Boolean,
+        adapterKnown: Boolean,
+        positionKnown: Boolean,
+    ): Boolean = presentationKnown && adapterKnown && positionKnown &&
+        (retry == 3 || retry == 0 && !attached) &&
+        (contextKnown || namedMeaningPresent && readableSource)
+}
+
+/** A late native getter can wake only the previously bound holder occurrence.
+ * The holder itself is matched by weak identity in the caller. Missing getter
+ * adapter metadata is not a substitute for that identity: the normal binder
+ * must still verify visible source text and the current song revision. */
+internal object AppleTranslationGetterWakePolicy {
+    fun shouldWake(
+        pendingSongId: String, pendingRevision: Long,
+        pendingPosition: Int, pendingAdapter: Any?,
+        getterSongId: String?, getterRevision: Long,
+        getterPosition: Int?, getterAdapter: Any?,
+    ): Boolean = pendingSongId.isNotBlank() &&
+        pendingSongId == getterSongId && pendingRevision == getterRevision &&
+        pendingPosition >= 0 && pendingAdapter != null &&
+        (getterPosition == null || getterPosition == pendingPosition) &&
+        (getterAdapter == null || getterAdapter === pendingAdapter)
+}
+
+/** A native meaning getter can outlive its holder's binding stack or reenter
+ * song metadata while reading the Apple clock/source. Never label an old
+ * holder/adapter occurrence with the new song/revision merely because the
+ * translated text and repeated original line happen to match. */
+internal object AppleTranslationGetterProvenancePolicy {
+    fun canRemember(
+        context: AppleLyricsBindingDiagnosticContext?,
+        observedSongId: String?, observedRevision: Long,
+        currentSongId: String?, currentRevision: Long,
+        restoredOwner: Boolean,
+    ): Boolean {
+        if (!AppleLyricsNativeWindowBindingPolicy.presentationUnchanged(
+                observedSongId, observedRevision, currentSongId, currentRevision,
+            )
+        ) return false
+        if (context == null) return restoredOwner
+        return context.songId == observedSongId &&
+            context.presentationRevision == observedRevision &&
+            (context.holder != null || context.adapterInstance != null &&
+                context.position?.let { it >= 0 } == true)
+    }
+}
+
+/** Do not infer a late getter's holder from a matching chorus line. Only a
+ * previously scoped native line object with the SAME source and native clock
+ * may supply the missing provenance. The caller additionally verifies the
+ * weak line-object identity, holder root and binding generation. */
+internal data class AppleTranslationNativeLineStamp(
+    val songId: String,
+    val revision: Long,
+    val sourceText: String,
+    val beginMs: Long,
+    val endMs: Long,
+)
+
+internal object AppleTranslationNativeLineProvenancePolicy {
+    fun sameOccurrence(
+        previousHolder: Any?, previousAdapter: Any?, previousPosition: Int,
+        currentHolder: Any?, currentAdapter: Any?, currentPosition: Int,
+    ): Boolean = previousHolder != null && previousHolder === currentHolder &&
+        previousAdapter != null && previousAdapter === currentAdapter &&
+        previousPosition >= 0 && previousPosition == currentPosition
+
+    fun canRestore(
+        recorded: AppleTranslationNativeLineStamp,
+        actual: AppleTranslationNativeLineStamp,
+        sameGeneration: Boolean,
+        sameHolderRoot: Boolean,
+        ambiguous: Boolean,
+    ): Boolean = !ambiguous && sameGeneration && sameHolderRoot &&
+        recorded.songId.isNotBlank() && recorded.sourceText.isNotBlank() &&
+        recorded.beginMs >= 0 && recorded.endMs > recorded.beginMs &&
+        recorded == actual
+}
+
+/** The scheduled native-holder retries can expire before a detached row is
+ * attached or before Apple's translation Flexbox completes its text/layout.
+ * Only genuine attach/layout changes can renew the attempt, with strict
+ * per-binding limits; an absent translation never creates a polling loop. */
+internal class AppleTranslationLateLayoutRetryGate(initialFingerprint: Int) {
+    private companion object {
+        const val MAX_LAYOUT_OBSERVATIONS = 48
+        const val MAX_REBINDS = 4
+    }
+    private var lastFingerprint = initialFingerprint
+    private var layoutObservations = 0
+    private var rebinds = 0
+    private var revoked = false
+
+    val isExhausted: Boolean
+        get() = revoked || layoutObservations >= MAX_LAYOUT_OBSERVATIONS ||
+            rebinds >= MAX_REBINDS
+    val rebindCount: Int get() = rebinds
+
+    fun onAttach(
+        owned: Boolean,
+        rebindAlreadyQueued: Boolean = false,
+    ): AppleTranslationLateLayoutDecision =
+        if (rebindAlreadyQueued) AppleTranslationLateLayoutDecision.IGNORE else requestIf(owned)
+
+    fun observe(fingerprint: Int, owned: Boolean): AppleTranslationLateLayoutDecision {
+        if (isExhausted || !owned) {
+            revoked = true
+            return AppleTranslationLateLayoutDecision.STOP
+        }
+        layoutObservations++
+        if (layoutObservations >= MAX_LAYOUT_OBSERVATIONS) {
+            revoked = true
+            return AppleTranslationLateLayoutDecision.STOP
+        }
+        if (lastFingerprint == fingerprint) return AppleTranslationLateLayoutDecision.IGNORE
+        lastFingerprint = fingerprint
+        return requestIf(true)
+    }
+
+    /** A detached view may skip its posted callback. That is not an actual
+     * rebind and must never consume one of the four real attempts. */
+    fun beginRebind(attached: Boolean, owned: Boolean): Boolean {
+        if (!owned) {
+            revoked = true
+            return false
+        }
+        if (!attached || isExhausted) return false
+        rebinds++
+        return true
+    }
+
+    private fun requestIf(owned: Boolean): AppleTranslationLateLayoutDecision {
+        if (isExhausted || !owned) {
+            revoked = true
+            return AppleTranslationLateLayoutDecision.STOP
+        }
+        return AppleTranslationLateLayoutDecision.REBIND
+    }
+}
 
 internal data class AppleTranslationFocusCandidate(
     val adapterPosition: Int?,
@@ -123,9 +278,73 @@ internal object AppleTranslationFocusPolicy {
         // If the player clock is unavailable, an unambiguous host active row
         // is the only safe fallback. Never choose a future row from an
         // arbitrary multi-active set without knowing the playback position.
+        val soleActiveNativeRow = nativeActive?.singleOrNull() ?: return null
         return rows.indices.filter { index ->
-            rows[index].adapterPosition?.let { it in nativeActive.orEmpty() } == true
+            rows[index].adapterPosition == soleActiveNativeRow
         }.singleOrNull()?.takeIf { rows[it].paintOwned }
+    }
+}
+
+/** Diagnose an unlit Korean meaning without changing the fail-closed focus
+ * decision. Codes are numeric in the rootless trace; neither text nor IDs
+ * cross into the Enhanced app. */
+internal enum class AppleTranslationFocusMissReason(val code: Int) {
+    NO_PLAYER_CLOCK(1),
+    NO_TIMED_ROW(2),
+    UNKNOWN_POSITION(3),
+    VERIFIED_OTHER_ROW(4),
+    UNVERIFIED_NATIVE_SIBLING(5),
+    AMBIGUOUS_TIMED_ROWS(6),
+    PAINT_OWNER_REVOKED(7),
+    OTHER(8),
+}
+
+internal object AppleTranslationFocusMissPolicy {
+    fun classify(
+        rows: List<AppleTranslationFocusCandidate>,
+        positionMs: Long?,
+        verifiedNativeActiveRow: Int?,
+        nativeActive: Set<Int>? = null,
+        selectedIndex: Int? = AppleTranslationFocusPolicy.select(
+            rows, nativeActive, positionMs, verifiedNativeActiveRow,
+        ),
+    ): AppleTranslationFocusMissReason? {
+        if (selectedIndex != null) return null
+        if (positionMs == null) return AppleTranslationFocusMissReason.NO_PLAYER_CLOCK
+        val allMatching = rows.filter { row ->
+            AppleNativeTranslationHighlightPolicy.lineActive(
+                positionMs, row.beginMs, row.endMs,
+            )
+        }
+        if (allMatching.isEmpty()) return AppleTranslationFocusMissReason.NO_TIMED_ROW
+        val timed = allMatching.filter { it.adapterPosition != null }
+        if (timed.isEmpty()) return AppleTranslationFocusMissReason.UNKNOWN_POSITION
+        if (verifiedNativeActiveRow != null) {
+            val matched = timed.filter { it.adapterPosition == verifiedNativeActiveRow }
+            return when {
+                matched.isEmpty() -> AppleTranslationFocusMissReason.VERIFIED_OTHER_ROW
+                matched.size > 1 -> AppleTranslationFocusMissReason.AMBIGUOUS_TIMED_ROWS
+                !matched.single().paintOwned -> AppleTranslationFocusMissReason.PAINT_OWNER_REVOKED
+                else -> AppleTranslationFocusMissReason.OTHER
+            }
+        }
+        if (nativeActive != null && nativeActive.size > 1 &&
+            timed.any { it.adapterPosition in nativeActive } &&
+            nativeActive.any { active -> rows.none { it.adapterPosition == active } }
+        ) return AppleTranslationFocusMissReason.UNVERIFIED_NATIVE_SIBLING
+        // Match FocusPolicy.select: the native-active corroborated subset
+        // outranks a later overlapping but uncorroborated meaning painter.
+        val corroborated = timed.filter { row ->
+            row.adapterPosition?.let { it in nativeActive.orEmpty() } == true
+        }
+        val choices = corroborated.ifEmpty { timed }
+        val latestBegin = choices.maxOf { it.beginMs }
+        val latest = choices.filter { it.beginMs == latestBegin }
+        return when {
+            latest.size > 1 -> AppleTranslationFocusMissReason.AMBIGUOUS_TIMED_ROWS
+            !latest.single().paintOwned -> AppleTranslationFocusMissReason.PAINT_OWNER_REVOKED
+            else -> AppleTranslationFocusMissReason.OTHER
+        }
     }
 }
 
@@ -237,6 +456,20 @@ internal class AppleTranslationBindingLifecycle {
 
 /** Keep all wrapped Korean translation text on the SAME Apple source-line clock. */
 internal object AppleNativeTranslationHighlightPolicy {
+    /** Must match the Drawable's own draw gate. A measurable but detached,
+     * invisible or layout-empty meaning fragment is not overlay-ready: if
+     * native alpha were hidden the entire wrapped translation would have a
+     * missing segment until Apple's next rebind or focus refresh. */
+    fun canPaintMeaningFragment(
+        attached: Boolean,
+        shown: Boolean,
+        width: Int,
+        height: Int,
+        lineCount: Int,
+        transformSupported: Boolean = true,
+    ): Boolean = attached && shown && width > 0 && height > 0 && lineCount > 0 &&
+        transformSupported
+
     /** Keep one foreground painter through active/inactive color changes. */
     fun paintOwners(lineActive: Boolean, foregroundReady: Boolean): AppleTranslationPaintOwners {
         return AppleTranslationPaintOwners(
@@ -399,8 +632,15 @@ internal object AppleNativeTranslationHighlightPolicy {
     }
 
     /** Never restore the old lyric into a TextView already rebound to another row. */
-    fun isStillBound(controlledText: CharSequence, currentText: CharSequence): Boolean =
-        controlledText === currentText
+    fun isStillBound(
+        controlledText: CharSequence,
+        currentText: CharSequence,
+        capturedCharacters: String,
+    ): Boolean = controlledText === currentText &&
+        // A native Spannable can be mutated in place while keeping its
+        // identity. A saved immutable snapshot also protects the next row
+        // from accidental style restoration on a reused text object.
+        capturedCharacters.contentEquals(currentText)
 
     fun lineActive(positionMs: Long?, beginMs: Long, endMs: Long): Boolean =
         positionMs != null && beginMs >= 0 && endMs > beginMs &&
@@ -583,15 +823,59 @@ internal class AppleNativeTranslationHighlight(
     private val currentMeaningEligible: () -> Boolean = { true },
 ) {
     private val byHolder = AppleTranslationLineContextStore()
+    /** A blank initial getter must not install a global layout listener on
+     * every untranslated native row. Instead retain one weak, holder-scoped
+     * ticket; only a later real, nonblank getter may activate a watcher.
+     * The value must NOT retain either its weak holder key or its View root. */
+    private class PendingGetterWake(
+        val root: WeakReference<View>,
+        val generation: Long,
+        val songId: String,
+        val revision: Long,
+        val adapterPosition: Int,
+        val adapterOwner: WeakReference<Any>,
+        val owned: () -> Boolean,
+        val rebind: (View) -> Boolean,
+    )
+    private val pendingGetterWakes = WeakIdentityMap<Any, PendingGetterWake>()
+    private class ScopedNativeLineOwner(
+        val holder: WeakReference<Any>,
+        val root: WeakReference<View>,
+        val adapter: WeakReference<Any>,
+        val position: Int,
+        val generation: Long,
+        val stamp: AppleTranslationNativeLineStamp,
+        var ambiguous: Boolean = false,
+    )
+    internal data class ResolvedNativeLineOwner(
+        val holder: Any,
+        val adapter: Any,
+        val position: Int,
+    )
+    // Both keys are weak identities and no value retains its key/root.
+    // A JavaCPP wrapper replaced with a new object is NOT considered proof;
+    // an unscoped getter without this exact provenance stays unfocused.
+    private val rootsByHolder = WeakIdentityMap<Any, WeakReference<View>>()
+    private val ownersByNativeLine = WeakIdentityMap<Any, ScopedNativeLineOwner>()
     // A strong Pulse value owns its root and child TextViews; that defeats a
     // WeakHashMap key and leaks native prefetched holders that never attach.
     // Attached roots keep their Pulse alive through the attach listener.
     private val pulses = WeakHashMap<View, WeakReference<Pulse>>()
     private fun pulseAt(root: View): Pulse? = pulses[root]?.get()
     private fun livePulses(): List<Pulse> = pulses.values.mapNotNull { it.get() }
+    // Like Pulse, a watch is strongly held by the holder's attach listener,
+    // not by the weak map. Prefetched, never-attached views stay collectible.
+    private val lateWatches = WeakHashMap<View, WeakReference<LateTranslationWatch>>()
+    private fun watchAt(root: View): LateTranslationWatch? = lateWatches[root]?.get()
+    private fun stopWatching(root: View) {
+        lateWatches.remove(root)?.get()?.stop()
+    }
     private val bindingGenerations = WeakHashMap<View, Long>()
     private val bindingLifecycle = WeakHashMap<View, AppleTranslationBindingLifecycle>()
     private val occurrenceIndex = AppleTranslationOccurrenceIndex()
+    private val lastFocusMissByOwner = WeakHashMap<View, Pair<AppleTranslationFocusMissReason, Int?>>()
+    private var lastFocusSongId: String? = null
+    private var lastFocusRevision = -1L
     private val contextResolver = AppleTranslationContextResolver(byHolder, occurrenceIndex)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var refreshScheduled = false
@@ -672,17 +956,295 @@ internal class AppleNativeTranslationHighlight(
         occurrenceIndex.remember(
             ctx, adapterOwner, adapterPosition, directHolderBound = holder != null,
         )
+        // A getter may run after all three initial timed binds have expired.
+        // Wake only its SAME native holder occurrence; never scan/observe all
+        // ordinary blank translation rows. View work stays on the UI thread.
+        holder?.let { nativeHolder ->
+            val pending = pendingGetterWakes[nativeHolder] ?: return@let
+            val pendingAdapter = pending.adapterOwner.get()
+            if (pendingAdapter == null) {
+                pendingGetterWakes.remove(nativeHolder)
+                return@let
+            }
+            if (!AppleTranslationGetterWakePolicy.shouldWake(
+                    pending.songId, pending.revision,
+                    pending.adapterPosition, pendingAdapter,
+                    songId, revision, adapterPosition, adapterOwner,
+                )
+            ) return@let
+            pendingGetterWakes.remove(nativeHolder)
+            mainHandler.post {
+                val currentRoot = pending.root.get() ?: return@post
+                if (bindingGenerations[currentRoot] != pending.generation ||
+                    presentedSongId() != pending.songId ||
+                    presentedRevision() != pending.revision || !pending.owned()
+                ) return@post
+                AppleLyricUiRuntimeProbe.record(
+                    "meaning_getter_wake", "knownAdapterRows=1", currentRoot,
+                )
+                // The existing bounded listener survives a detached holder
+                // and will retry on its next genuine attach, not on a timer.
+                watchLateTranslation(
+                    currentRoot, pending.generation, pending.owned, pending.rebind,
+                    wakeImmediately = true,
+                )
+            }
+        }
+    }
+
+    /** Called even for initially blank native meaning, while the host's
+     * adapter onBind still exposes the true holder/position. A reused line
+     * wrapper observed in two occurrences is permanently ambiguous for this
+     * presentation and may not restore an unscoped late getter. */
+    fun noteScopedNativeLine(
+        nativeLine: Any?, holder: Any?, adapterOwner: Any?, adapterPosition: Int?,
+        stamp: AppleTranslationNativeLineStamp,
+    ) {
+        // Root generations and View probes are UI-thread owned; a native
+        // background getter may not take a shortcut around that ownership.
+        if (Looper.myLooper() != Looper.getMainLooper()) return
+        if (nativeLine == null || holder == null || adapterOwner == null ||
+            adapterPosition == null || adapterPosition < 0 ||
+            stamp.songId.isBlank() || stamp.sourceText.isBlank() ||
+            stamp.beginMs < 0 || stamp.endMs <= stamp.beginMs
+        ) return
+        val root = rootsByHolder[holder]?.get() ?: return
+        val generation = bindingGenerations[root] ?: return
+        val old = ownersByNativeLine[nativeLine]
+        if (old != null && old.stamp.songId == stamp.songId &&
+            old.stamp.revision == stamp.revision
+        ) {
+            if (old.ambiguous) return
+            if (!AppleTranslationNativeLineProvenancePolicy.sameOccurrence(
+                    old.holder.get(), old.adapter.get(), old.position,
+                    holder, adapterOwner, adapterPosition,
+                ) || old.root.get() !== root
+            ) {
+                old.ambiguous = true
+                return
+            }
+        }
+        ownersByNativeLine[nativeLine] = ScopedNativeLineOwner(
+            holder = WeakReference(holder), root = WeakReference(root),
+            adapter = WeakReference(adapterOwner), position = adapterPosition,
+            generation = generation, stamp = stamp,
+        )
+    }
+
+    /** Restore only provenance that was witnessed on this exact native line
+     * instance during a scoped holder bind, without guessing by source text. */
+    fun resolveUnscopedNativeLine(
+        nativeLine: Any?, stamp: AppleTranslationNativeLineStamp,
+    ): ResolvedNativeLineOwner? {
+        if (Looper.myLooper() != Looper.getMainLooper()) return null
+        val old = nativeLine?.let { ownersByNativeLine[it] } ?: return null
+        val holder = old.holder.get() ?: return null
+        val root = old.root.get() ?: return null
+        val adapter = old.adapter.get() ?: return null
+        if (!AppleTranslationNativeLineProvenancePolicy.canRestore(
+                old.stamp, stamp,
+                sameGeneration = bindingGenerations[root] == old.generation,
+                sameHolderRoot = rootsByHolder[holder]?.get() === root,
+                ambiguous = old.ambiguous,
+            ) || presentedSongId() != stamp.songId ||
+            presentedRevision() != stamp.revision
+        ) return null
+        AppleLyricUiRuntimeProbe.record(
+            "meaning_unscoped_owner_restored", "knownAdapterRows=1", root,
+        )
+        return ResolvedNativeLineOwner(holder, adapter, old.position)
     }
 
     fun beginHolderBinding(holder: Any?, root: View?) {
         byHolder.clear(holder)
+        holder?.let(pendingGetterWakes::remove)
+        if (root == null) holder?.let(rootsByHolder::remove)
         root?.let { view ->
+            holder?.let { rootsByHolder[it] = WeakReference(view) }
+            stopWatching(view)
             // The native row may be rebound without changing any of its
             // content. Keep the overlay until completed bind can verify it.
             bindingLifecycle.getOrPut(view) { AppleTranslationBindingLifecycle() }
                 .beginHolderBind()
             bindingGenerations[view] = (bindingGenerations[view] ?: 0L) + 1L
         }
+    }
+
+    /** Watch native translation content AND its Japanese source proof, not
+     * animated karaoke alpha or injected ReadingView layout. The fingerprint
+     * never leaves the Apple process. */
+    private fun meaningLayoutFingerprint(root: View): Int {
+        var fingerprint = 31 * root.width + root.height
+        fun visit(view: View, depth: Int) {
+            if (depth > 12) return
+            when (view) {
+                is TextView -> {
+                    if (view.javaClass.simpleName == "ReadingView") return
+                    val name = runCatching {
+                        view.resources.getResourceEntryName(view.id)
+                    }.getOrNull()
+                    if (name == "lyrics_translation_line" ||
+                        name == "song_lyrics_word" || name.isNullOrEmpty()
+                    ) {
+                        fingerprint = 31 * fingerprint + view.text.toString().hashCode()
+                        fingerprint = 31 * fingerprint + view.visibility
+                        fingerprint = 31 * fingerprint + view.width
+                        fingerprint = 31 * fingerprint + view.height
+                    }
+                }
+                is ViewGroup -> {
+                    val entry = runCatching {
+                        view.resources.getResourceEntryName(view.id)
+                    }.getOrNull()
+                    if (entry?.contains("translation", ignoreCase = true) == true) {
+                        fingerprint = 31 * fingerprint + view.childCount
+                        fingerprint = 31 * fingerprint + view.width
+                        fingerprint = 31 * fingerprint + view.height
+                        fingerprint = 31 * fingerprint + view.visibility
+                    }
+                    for (index in 0 until view.childCount) visit(view.getChildAt(index), depth + 1)
+                }
+            }
+        }
+        visit(root, 0)
+        return fingerprint
+    }
+
+    /** For a missing getter context, an actual visible host translation cell
+     * plus readable source and exact adapter position is positive evidence to
+     * await an upcoming native getter. An empty or unknown cell is not. */
+    private fun hasVisibleNamedNativeMeaning(root: View): Boolean {
+        fun visit(view: View, depth: Int): Boolean {
+            if (depth > 12 || view.visibility != View.VISIBLE) return false
+            if (view is TextView) return view.text.isNotBlank() && runCatching {
+                view.resources.getResourceEntryName(view.id)
+            }.getOrNull() == "lyrics_translation_line"
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) {
+                    if (visit(view.getChildAt(index), depth + 1)) return true
+                }
+            }
+            return false
+        }
+        return visit(root, 0)
+    }
+
+    private inner class LateTranslationWatch(
+        private val root: View,
+        private val generation: Long,
+        private val owned: () -> Boolean,
+        private val rebind: (View) -> Boolean,
+    ) : View.OnAttachStateChangeListener, ViewTreeObserver.OnGlobalLayoutListener {
+        private val gate = AppleTranslationLateLayoutRetryGate(meaningLayoutFingerprint(root))
+        private var observer: ViewTreeObserver? = null
+        private var scheduled = false
+        private var stopped = false
+
+        fun start() {
+            root.addOnAttachStateChangeListener(this)
+            if (root.isAttachedToWindow) observeLayout() // Not an attach event.
+        }
+
+        /** A verified translation getter is itself new evidence: do not
+         * require an unrelated global layout event to try its holder. */
+        fun wakeAfterGetter() {
+            request(gate.onAttach(stillOwned(), rebindAlreadyQueued = scheduled))
+        }
+
+        private fun observeLayout() {
+            val current = root.viewTreeObserver
+            if (!current.isAlive || observer === current) return
+            observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(this)
+            current.addOnGlobalLayoutListener(this)
+            observer = current
+        }
+
+        private fun stillOwned(): Boolean = !stopped &&
+            watchAt(root) === this && bindingGenerations[root] == generation &&
+            owned()
+
+        /** A queued callback from an OLD holder generation must not remove
+         * the new generation's watcher from the same recycled root. */
+        private fun removeSelf() {
+            if (watchAt(root) === this) stopWatching(root) else stop()
+        }
+
+        private fun request(decision: AppleTranslationLateLayoutDecision) {
+            when (decision) {
+                AppleTranslationLateLayoutDecision.IGNORE -> Unit
+                AppleTranslationLateLayoutDecision.STOP -> removeSelf()
+                AppleTranslationLateLayoutDecision.REBIND -> {
+                    if (scheduled) return
+                    scheduled = true
+                    root.post {
+                        scheduled = false
+                        val ownedNow = stillOwned()
+                        val attachedNow = root.isAttachedToWindow
+                        if (!gate.beginRebind(
+                                attached = attachedNow,
+                                owned = ownedNow,
+                            )
+                        ) {
+                            if (ownedNow && !attachedNow) AppleLyricUiRuntimeProbe.record(
+                                "meaning_late_rebind_skipped",
+                                "attempt=${gate.rebindCount} rowBound=0", root,
+                            )
+                            if (gate.isExhausted) removeSelf()
+                            return@post
+                        }
+                        val bound = runCatching { rebind(root) }.getOrDefault(false)
+                        AppleLyricUiRuntimeProbe.record(
+                            if (bound) "meaning_late_rebind_bound" else "meaning_late_rebind_pending",
+                            "attempt=${gate.rebindCount} rowBound=${if (bound) 1 else 0}",
+                            root,
+                        )
+                        if (bound || gate.isExhausted) removeSelf()
+                    }
+                }
+            }
+        }
+
+        override fun onGlobalLayout() {
+            if (scheduled) return
+            request(gate.observe(meaningLayoutFingerprint(root), stillOwned()))
+        }
+
+        override fun onViewAttachedToWindow(view: View) {
+            observeLayout()
+            request(gate.onAttach(stillOwned(), rebindAlreadyQueued = scheduled))
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(this)
+            observer = null
+            // RecyclerView may park a prefetched holder before its first real
+            // attach. The listener sleeps here; a new native bind cancels it.
+        }
+
+        fun stop() {
+            if (stopped) return
+            stopped = true
+            root.removeOnAttachStateChangeListener(this)
+            observer?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(this)
+            observer = null
+        }
+    }
+
+    private fun watchLateTranslation(
+        root: View,
+        generation: Long,
+        owned: () -> Boolean,
+        rebind: (View) -> Boolean,
+        wakeImmediately: Boolean = false,
+    ) {
+        watchAt(root)?.let { existing ->
+            if (wakeImmediately) existing.wakeAfterGetter()
+            return
+        }
+        val watch = LateTranslationWatch(root, generation, owned, rebind)
+        lateWatches[root] = WeakReference(watch)
+        watch.start()
+        if (wakeImmediately) watch.wakeAfterGetter()
     }
 
     fun bind(
@@ -693,7 +1255,7 @@ internal class AppleNativeTranslationHighlight(
         enabled: Boolean,
         playbackPositionMs: () -> Long?,
         observedSourceCells: List<String> = emptyList(),
-        observeSourceCells: () -> List<String> = { observedSourceCells },
+        observeSourceCells: (View) -> List<String> = { observedSourceCells },
         holderAdapterPosition: Int? = null,
         adapterOwner: Any? = null,
         retry: Int = 0,
@@ -701,7 +1263,11 @@ internal class AppleNativeTranslationHighlight(
         liveMeaningEligible: () -> Boolean = { true },
     ): Boolean {
         root ?: return false
-        if (!isCurrent()) return false
+        if (!isCurrent()) {
+            stopWatching(root)
+            return false
+        }
+        if (!enabled) stopWatching(root)
         // Keep an identical live row's foreground across repeated native
         // onBind callbacks. Restoring its old text and alpha on every bind
         // caused a one-frame white flash at the translation boundary.
@@ -715,14 +1281,68 @@ internal class AppleNativeTranslationHighlight(
         // Register even that initial generation so its first valid painter
         // has an observable owner rather than failing the draw gate forever.
         val generation = bindingGenerations.getOrPut(root) { 0L }
-        fun retryAfterLayout() {
-            if (retry >= 3 || !enabled) return
+        // No callback stored under a weak holder key may close over the root
+        // or holder. The getter wake and layout watcher can share this safe
+        // rebound path while using different (initial/late) retry levels.
+        fun weakRebind(retryLevel: Int): (View) -> Boolean {
+            val hadHolder = holder != null
+            val weakHolder = holder?.let { WeakReference(it) }
+            val hadAdapter = adapterOwner != null
+            val weakAdapter = adapterOwner?.let { WeakReference(it) }
+            return { currentRoot ->
+                val reboundHolder = weakHolder?.get()
+                val reboundAdapter = weakAdapter?.get()
+                if ((hadHolder && reboundHolder == null) ||
+                    (hadAdapter && reboundAdapter == null)
+                ) false else bind(
+                    reboundHolder, currentRoot, currentSongId, revision, enabled,
+                    playbackPositionMs,
+                    observedSourceCells = observeSourceCells(currentRoot),
+                    observeSourceCells = observeSourceCells,
+                    holderAdapterPosition = holderAdapterPosition,
+                    adapterOwner = reboundAdapter,
+                    retry = retryLevel, isCurrent = isCurrent,
+                    liveMeaningEligible = liveMeaningEligible,
+                )
+            }
+        }
+        fun retryAfterLayout(knownContext: Boolean = false) {
+            if (!enabled) return
+            val attached = root.isAttachedToWindow
+            val watchWindow = retry == 3 || retry == 0 && !attached
+            if (watchWindow && AppleTranslationLateWatchArmPolicy.shouldWatch(
+                    retry = retry,
+                    attached = attached,
+                    presentationKnown = !currentSongId.isNullOrBlank(),
+                    contextKnown = knownContext,
+                    namedMeaningPresent = !knownContext && hasVisibleNamedNativeMeaning(root),
+                    readableSource = AppleNativeTranslationHighlightPolicy
+                        .sourceCellsHaveReadableText(observedSourceCells),
+                    adapterKnown = adapterOwner != null,
+                    positionKnown = holderAdapterPosition != null && holderAdapterPosition >= 0,
+                )
+            ) {
+                // A prefetched detached holder can miss all timed callbacks.
+                // A visible holder can also finish its native translation
+                // layout AFTER the final timed retry. Observe real changes
+                // with four additional bounded, generation-safe chances.
+                watchLateTranslation(
+                    root = root,
+                    generation = generation,
+                    owned = {
+                        runCatching { isCurrent() && liveMeaningEligible() }
+                            .getOrDefault(false)
+                    },
+                    rebind = weakRebind(retryLevel = 4),
+                )
+            }
+            if (retry >= 3) return
             root.postDelayed({
                 if (bindingGenerations[root] == generation &&
                     root.isAttachedToWindow && isCurrent() && liveMeaningEligible()
                 ) bind(
                     holder, root, currentSongId, revision, enabled,
-                    playbackPositionMs, observedSourceCells = observeSourceCells(),
+                    playbackPositionMs, observedSourceCells = observeSourceCells(root),
                     observeSourceCells = observeSourceCells,
                     holderAdapterPosition = holderAdapterPosition,
                     adapterOwner = adapterOwner,
@@ -770,18 +1390,41 @@ internal class AppleNativeTranslationHighlight(
                     root,
                 )
                 stopOldPulse(force = true)
+                if (enabled && holder != null && !currentSongId.isNullOrBlank() &&
+                    adapterOwner != null && holderAdapterPosition != null &&
+                    holderAdapterPosition >= 0
+                ) {
+                    pendingGetterWakes[holder] = PendingGetterWake(
+                        root = WeakReference(root), generation = generation,
+                        songId = currentSongId, revision = revision,
+                        adapterPosition = holderAdapterPosition,
+                        adapterOwner = WeakReference(adapterOwner),
+                        owned = {
+                            runCatching { isCurrent() && liveMeaningEligible() }
+                                .getOrDefault(false)
+                        },
+                        rebind = weakRebind(retryLevel = 0),
+                    )
+                }
             }
             AppleLyricUiRuntimeProbe.record(
                 "translation_context_missing",
                 "holderPresent=${if (holder != null) 1 else 0} " +
-                    "sourceCellCount=${observedSourceCells.size} retry=$retry",
+                    "sourceCells=${observedSourceCells.size} attempt=${retry + 1} " +
+                    "knownAdapterRows=${if (holderAdapterPosition != null) 1 else 0}",
                 root,
             )
             retryAfterLayout()
             return keepPending
         }
+        holder?.let { nativeHolder ->
+            val pending = pendingGetterWakes[nativeHolder]
+            if (pending?.root?.get() === root && pending.generation == generation)
+                pendingGetterWakes.remove(nativeHolder)
+        }
         if (!enabled || ctx.songId != currentSongId || ctx.revision != revision) {
             stopOldPulse(force = true)
+            stopWatching(root)
             return false
         }
         val old = pulseAt(root)
@@ -813,10 +1456,10 @@ internal class AppleNativeTranslationHighlight(
         ) {
             AppleLyricUiRuntimeProbe.record(
                 "translation_source_mismatch",
-                "sourceCellCount=${observedSourceCells.size} retry=$retry",
+                "sourceCells=${observedSourceCells.size} attempt=${retry + 1}",
                 root,
             )
-            retryAfterLayout()
+            retryAfterLayout(knownContext = true)
             return false
         }
         fun idName(view: View): String? = runCatching {
@@ -866,10 +1509,10 @@ internal class AppleNativeTranslationHighlight(
             stopOldPulse()
             AppleLyricUiRuntimeProbe.record(
                 "translation_cell_missing",
-                "candidateTextLen=${ctx.translation.length} retry=$retry",
+                "candidateTextLen=${ctx.translation.length} attempt=${retry + 1}",
                 root,
             )
-            retryAfterLayout()
+            retryAfterLayout(knownContext = true)
             return false
         }
 
@@ -881,7 +1524,7 @@ internal class AppleNativeTranslationHighlight(
         ).map(texts::get)
         if (translationView.isEmpty()) {
             stopOldPulse()
-            retryAfterLayout()
+            retryAfterLayout(knownContext = true)
             return false
         }
         if (!AppleNativeTranslationHighlightPolicy.verifiedCompleteMeaning(
@@ -894,10 +1537,10 @@ internal class AppleNativeTranslationHighlight(
             stopOldPulse(force = true)
             AppleLyricUiRuntimeProbe.record(
                 "translation_cells_incomplete",
-                "matchedCells=${translationView.size} retry=$retry",
+                "meaningCells=${translationView.size} attempt=${retry + 1}",
                 root,
             )
-            retryAfterLayout()
+            retryAfterLayout(knownContext = true)
             return false
         }
         val existing = pulseAt(root)
@@ -913,6 +1556,7 @@ internal class AppleNativeTranslationHighlight(
         if (canReuse && lifecycleResult == AppleTranslationBindResult.REUSE) {
             existing?.updatePlaybackPosition(playbackPositionMs)
             existing?.authorizeVerifiedBinding(generation)
+            stopWatching(root)
             scheduleRefresh()
             return true
         }
@@ -920,8 +1564,8 @@ internal class AppleNativeTranslationHighlight(
         lifecycle.painterStopped()
         AppleLyricUiRuntimeProbe.record(
             "translation_cells_bound",
-            "matchedCells=${translationView.size} " +
-                "lineDurationMs=${ctx.endMs - ctx.beginMs} retry=$retry",
+            "meaningCells=${translationView.size} " +
+                "lineDurationMs=${ctx.endMs - ctx.beginMs} attempt=${retry + 1}",
             root,
         )
         val pulse = Pulse(
@@ -956,6 +1600,7 @@ internal class AppleNativeTranslationHighlight(
         )
         pulses[root] = WeakReference(pulse)
         lifecycle.painterInstalled(ctx)
+        stopWatching(root)
         pulse.start()
         scheduleRefresh()
         return true
@@ -994,6 +1639,11 @@ internal class AppleNativeTranslationHighlight(
         }
         val currentSong = presentedSongId()
         val currentRevision = presentedRevision()
+        if (lastFocusSongId != currentSong || lastFocusRevision != currentRevision) {
+            lastFocusMissByOwner.clear()
+            lastFocusSongId = currentSong
+            lastFocusRevision = currentRevision
+        }
         snapshot.filter { stale ->
             !stale.textsIntact() || stale.ctx.songId != currentSong ||
                 stale.ctx.revision != currentRevision
@@ -1006,8 +1656,16 @@ internal class AppleNativeTranslationHighlight(
         val attached = snapshot.filter { pulse ->
             pulse.isRunning && pulse.root.isAttachedToWindow && pulse.textsIntact()
         }
-        if (attached.isEmpty()) return false
-        attached.groupBy(::groupOwnerOfPulse).forEach { (owner, rows) ->
+        if (attached.isEmpty()) {
+            lastFocusMissByOwner.clear()
+            return false
+        }
+        val attachedGroups = attached.groupBy(::groupOwnerOfPulse)
+        // A RecyclerView can detach every painter and later reattach a new
+        // binding episode with the same source row and cause. Report that new
+        // episode instead of inheriting the old unresolved reason silently.
+        lastFocusMissByOwner.keys.retainAll(attachedGroups.keys)
+        attachedGroups.forEach { (owner, rows) ->
             // A recycled native holder can temporarily coexist with its
             // previous revision. There must be just one focused meaning for
             // this entire RecyclerView, never one per revision group.
@@ -1024,19 +1682,55 @@ internal class AppleNativeTranslationHighlight(
             val nativeActive = if (AppleTranslationRecyclerOwnerPolicy.isNativeRecyclerView(owner))
                 nativeActivePositions(owner) else null
             val positionMs = songRows.firstOrNull()?.currentPlaybackPosition()
+            val candidateRows = songRows.map { pulse ->
+                AppleTranslationFocusCandidate(
+                    pulse.adapterPosition, pulse.ctx.beginMs, pulse.ctx.endMs,
+                    paintOwned = pulse.hasVerifiedPaintOwnership(),
+                )
+            }
+            val verifiedNativeRow = if (positionMs != null && nativeActive != null &&
+                AppleTranslationRecyclerOwnerPolicy.isNativeRecyclerView(owner)
+            ) verifiedNativeTimedPosition(owner, nativeActive, positionMs) else null
             val selected = AppleTranslationFocusPolicy.select(
-                rows = songRows.map { pulse ->
-                    AppleTranslationFocusCandidate(
-                        pulse.adapterPosition, pulse.ctx.beginMs, pulse.ctx.endMs,
-                        paintOwned = pulse.hasVerifiedPaintOwnership(),
-                    )
-                },
+                rows = candidateRows,
                 nativeActive = nativeActive,
                 positionMs = positionMs,
-                verifiedNativeActiveRow = if (positionMs != null && nativeActive != null &&
-                    AppleTranslationRecyclerOwnerPolicy.isNativeRecyclerView(owner)
-                ) verifiedNativeTimedPosition(owner, nativeActive, positionMs) else null,
+                verifiedNativeActiveRow = verifiedNativeRow,
             )
+            // Record only a *change* in unresolved cause/adapter row. The
+            // same 100-ms repaint must not generate high-frequency traces.
+            val unresolved = if (selected == null && candidateRows.isNotEmpty())
+                AppleTranslationFocusMissPolicy.classify(
+                    candidateRows, positionMs, verifiedNativeRow, nativeActive, selected,
+                ) else null
+            val focusRow = candidateRows.firstOrNull { row ->
+                row.adapterPosition != null &&
+                    AppleNativeTranslationHighlightPolicy.lineActive(
+                        positionMs, row.beginMs, row.endMs,
+                    )
+            }?.adapterPosition
+            val missSnapshot = unresolved?.let { it to focusRow }
+            if (missSnapshot != lastFocusMissByOwner[owner]) {
+                if (unresolved == null) lastFocusMissByOwner.remove(owner)
+                else {
+                    lastFocusMissByOwner[owner] = unresolved to focusRow
+                    AppleLyricUiRuntimeProbe.record(
+                        "meaning_focus_unresolved",
+                        "ownerDecision=${unresolved.code} attachedRows=${candidateRows.size} " +
+                            "activeCount=${nativeActive?.size ?: 0} " +
+                            "timedCandidates=${candidateRows.count { candidate ->
+                                AppleNativeTranslationHighlightPolicy.lineActive(
+                                    positionMs, candidate.beginMs, candidate.endMs,
+                                )
+                            }} " +
+                            "paintOwnedCandidates=${candidateRows.count { it.paintOwned }} " +
+                            "verifiedRowKnown=${if (verifiedNativeRow != null) 1 else 0} " +
+                            "knownAdapterRows=${candidateRows.count { it.adapterPosition != null }} " +
+                            (focusRow?.let { "position=$it" } ?: ""),
+                        owner,
+                    )
+                }
+            }
             rows.forEach { pulse ->
                 pulse.render(selected != null && songRows.getOrNull(selected) === pulse)
             }
@@ -1065,10 +1759,12 @@ internal class AppleNativeTranslationHighlight(
             val opacity: Float,
             val originalText: CharSequence,
             var controlledText: CharSequence,
+            var capturedCharacters: String,
             var hiddenByPulse: Boolean = false,
         )
-        private val originals = views.map {
-            SavedStyle(it, it.textColors, it.alpha, it.text, it.text)
+        private val originals = views.map { view ->
+            val text = view.text
+            SavedStyle(view, view.textColors, view.alpha, text, text, text.toString())
         }
         private val inactiveColor = Color.rgb(145, 145, 145)
 
@@ -1098,7 +1794,13 @@ internal class AppleNativeTranslationHighlight(
         private var lastActive: Boolean? = null
         private var lastForegroundReady: Boolean? = null
         private val bounds = Rect()
+        private val foregroundTransform = AppleOverlayTranslationOffset()
         private var aboveNativeGradient: AppleKoreanTranslationForeground? = null
+
+        private fun stillControls(saved: SavedStyle): Boolean =
+            AppleNativeTranslationHighlightPolicy.isStillBound(
+                saved.controlledText, saved.view.text, saved.capturedCharacters,
+            )
 
         fun matches(
             candidate: AppleTranslationLineContext,
@@ -1108,11 +1810,7 @@ internal class AppleNativeTranslationHighlight(
         ): Boolean {
             val sameViews = originals.size == cells.size &&
                 originals.indices.all { index -> originals[index].view === cells[index] }
-            val intact = originals.all { saved ->
-                AppleNativeTranslationHighlightPolicy.isStillBound(
-                    saved.controlledText, saved.view.text,
-                )
-            }
+            val intact = originals.all { stillControls(it) }
             return running && adapterPosition == candidateAdapterPosition &&
                 adapterOwner != null && adapterOwner === candidateAdapterOwner &&
                 AppleNativeTranslationHighlightPolicy.canReusePulse(
@@ -1139,11 +1837,7 @@ internal class AppleNativeTranslationHighlight(
 
         fun currentPlaybackPosition(): Long? = playbackPositionMs()
 
-        fun textsIntact(): Boolean = originals.all { saved ->
-            AppleNativeTranslationHighlightPolicy.isStillBound(
-                saved.controlledText, saved.view.text,
-            )
-        }
+        fun textsIntact(): Boolean = originals.all { stillControls(it) }
 
         fun isSafeFor(
             songId: String?,
@@ -1171,8 +1865,14 @@ internal class AppleNativeTranslationHighlight(
             // original meaning fully visible until the overlay can draw all
             // cells. Never hide the native fallback on a partial bind.
             if (root !is ViewGroup || root.width <= 0 || root.height <= 0 || originals.any { saved ->
-                    saved.view.layout == null ||
-                        saved.view.width <= 0 || saved.view.height <= 0
+                    !AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
+                        attached = saved.view.isAttachedToWindow,
+                        shown = saved.view.isShown,
+                        width = saved.view.width,
+                        height = saved.view.height,
+                        lineCount = saved.view.layout?.lineCount ?: 0,
+                        transformSupported = foregroundTransform.capture(saved.view, root),
+                    )
                 }
             ) {
                 detachForeground()
@@ -1186,23 +1886,31 @@ internal class AppleNativeTranslationHighlight(
                 // source words, the pronunciation vector or their clocks.
                 val drawable = AppleKoreanTranslationForeground(
                     root, originals.map { it.view }, color,
+                    onTransformUnsupported = {
+                        // A native transformation can start after our last
+                        // 100-ms owner sample. Ask the existing coalesced
+                        // presentation refresh to restore the native owner
+                        // immediately, scoped to this exact live generation.
+                        if (ownsCurrentPaint() && textsIntact()) onScheduleRefresh()
+                    },
                 )
                 drawable.bindOwner { ownsCurrentPaint() }
-                drawable.setBounds(0, 0, root.width, root.height)
+                drawable.syncBounds()
                 if (runCatching { root.overlay.add(drawable) }.isFailure) return false
                 aboveNativeGradient = drawable
             }
             aboveNativeGradient?.let { drawable ->
-                if (drawable.bounds.width() != root.width ||
-                    drawable.bounds.height() != root.height
-                ) drawable.setBounds(0, 0, root.width, root.height)
+                drawable.syncBounds()
                 drawable.setForegroundColor(color)
             }
             return aboveNativeGradient != null
         }
 
         private fun detachForeground() {
-            aboveNativeGradient?.let(root.overlay::remove)
+            aboveNativeGradient?.let { drawable ->
+                drawable.stopMotionTracking()
+                root.overlay.remove(drawable)
+            }
             aboveNativeGradient = null
         }
 
@@ -1213,6 +1921,7 @@ internal class AppleNativeTranslationHighlight(
             originals.forEach { saved ->
                 removeConflictingColorSpans(saved.view)
                 saved.controlledText = saved.view.text
+                saved.capturedCharacters = saved.controlledText.toString()
             }
         }
 
@@ -1222,9 +1931,7 @@ internal class AppleNativeTranslationHighlight(
             root.removeOnAttachStateChangeListener(this)
             detachForeground()
             originals.forEach { saved ->
-                if (!AppleNativeTranslationHighlightPolicy.isStillBound(
-                        saved.controlledText, saved.view.text,
-                    )) {
+                if (!stillControls(saved)) {
                     // RecyclerView may replace the text before this pulse is
                     // stopped. Never restore its old text/colors, but do undo
                     // our zero-alpha override so the next lyric isn't hidden.
@@ -1259,10 +1966,8 @@ internal class AppleNativeTranslationHighlight(
             // Remove our overlay and zero alpha while the holder is dormant.
             detachForeground()
             originals.forEach { saved ->
-                if (saved.hiddenByPulse &&
-                    AppleNativeTranslationHighlightPolicy.isStillBound(
-                        saved.controlledText, saved.view.text,
-                    ) && saved.view.alpha <= 0.01f
+                if (saved.hiddenByPulse && stillControls(saved) &&
+                    saved.view.alpha <= 0.01f
                 ) saved.view.alpha = saved.opacity
                 saved.hiddenByPulse = false
             }
@@ -1281,11 +1986,10 @@ internal class AppleNativeTranslationHighlight(
                 val owners = AppleNativeTranslationHighlightPolicy.paintOwners(
                     lineActive = active, foregroundReady = foregroundReady,
                 )
-                originals.filter { saved ->
-                    AppleNativeTranslationHighlightPolicy.isStillBound(
-                        saved.controlledText, saved.view.text,
-                    )
-                }.forEach { saved ->
+                var nativeAlphaReclaims = 0
+                // Avoid a fresh filtered list on every 100-ms shared pulse.
+                originals.forEach { saved ->
+                    if (!stillControls(saved)) return@forEach
                     val view = saved.view
                     // The native host can repaint its word gradient after we
                     // set the text color. Keep it hidden while the stable
@@ -1293,9 +1997,25 @@ internal class AppleNativeTranslationHighlight(
                     if (view.currentTextColor != nativeColor)
                         view.setTextColor(nativeColor)
                     val nativeAlpha = if (owners.nativeVisible) 1f else 0f
+                    if (saved.hiddenByPulse && owners.foregroundVisible &&
+                        view.alpha > 0.01f
+                    ) {
+                        // First native→overlay handoff is intentional. Only
+                        // a later host reappearance while this SAME overlay
+                        // already owns paint can explain a double-layer gap.
+                        nativeAlphaReclaims++
+                    }
                     if (kotlin.math.abs(view.alpha - nativeAlpha) > 0.01f)
                         view.alpha = nativeAlpha
                     saved.hiddenByPulse = !owners.nativeVisible
+                }
+                if (nativeAlphaReclaims > 0 && BuildConfig.DEBUG) {
+                    AppleLyricUiRuntimeProbe.recordLazy(
+                        "meaning_native_alpha_takeover", root,
+                    ) {
+                        "nativeAlphaReclaims=$nativeAlphaReclaims " +
+                            "meaningCells=${originals.size} foregroundReady=1"
+                    }
                 }
                 if (lastActive != active || lastForegroundReady != foregroundReady) {
                     AppleLyricUiRuntimeProbe.record(
@@ -1304,7 +2024,8 @@ internal class AppleNativeTranslationHighlight(
                             "nativeVisible=${if (owners.nativeVisible) 1 else 0} " +
                             "foregroundVisible=${if (owners.foregroundVisible) 1 else 0} " +
                             "tone=${owners.tone} " +
-                            "cells=${originals.size}",
+                            "meaningCells=${originals.size}",
+                        root = root,
                     )
                 }
                 lastActive = active

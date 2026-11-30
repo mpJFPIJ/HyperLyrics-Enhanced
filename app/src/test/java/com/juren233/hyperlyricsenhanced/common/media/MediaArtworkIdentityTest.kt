@@ -22,6 +22,74 @@ class MediaArtworkIdentityTest {
         )
     }
 
+    @Test
+    fun `same title does not authorize a different media artwork key`() {
+        assertEquals(
+            false,
+            MediaMetadataHelper.artworkIdentityMatches(
+                actualTitle = "Encore",
+                actualCacheKey = "player\u001Fid\u001Ftrack-2",
+                expectedTitle = "Encore",
+                expectedCacheKey = "player\u001Fid\u001Ftrack-1",
+            ),
+        )
+    }
+
+    @Test
+    fun `matching media key does not authorize a different title`() {
+        assertEquals(
+            false,
+            MediaMetadataHelper.artworkIdentityMatches(
+                actualTitle = "Second song",
+                actualCacheKey = "player\u001Fid\u001Ftrack-1",
+                expectedTitle = "First song",
+                expectedCacheKey = "player\u001Fid\u001Ftrack-1",
+            ),
+        )
+    }
+
+    @Test
+    fun `current artwork accepts equivalent normalized title and exact key`() {
+        assertEquals(
+            true,
+            MediaMetadataHelper.artworkIdentityMatches(
+                actualTitle = "  Firework  ",
+                actualCacheKey = "player\u001Fid\u001Ftrack-1",
+                expectedTitle = "firework",
+                expectedCacheKey = "player\u001Fid\u001Ftrack-1",
+            ),
+        )
+    }
+
+    @Test
+    fun `missing title or key cannot authorize cached artwork`() {
+        val key = "player\u001Fid\u001Ftrack-1"
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches("Song", key, null, key))
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches("Song", key, "", key))
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches("Song", key, "Song", null))
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches("Song", key, "Song", ""))
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches("Song", "", "Song", ""))
+    }
+
+    @Test
+    fun `same title with different artist cache identity cannot rebind`() {
+        fun key(artist: String) = requireNotNull(MediaMetadataHelper.buildArtworkCacheKey(
+            packageName = "player",
+            mediaId = "",
+            title = "Encore",
+            artist = artist,
+            album = "Live",
+            duration = 202_000L,
+        ))
+
+        assertEquals(false, MediaMetadataHelper.artworkIdentityMatches(
+            actualTitle = "Encore",
+            actualCacheKey = key("Guest artist"),
+            expectedTitle = "Encore",
+            expectedCacheKey = key("Original artist"),
+        ))
+    }
+
 
     @Test
     fun `media id is authoritative across metadata localization changes`() {

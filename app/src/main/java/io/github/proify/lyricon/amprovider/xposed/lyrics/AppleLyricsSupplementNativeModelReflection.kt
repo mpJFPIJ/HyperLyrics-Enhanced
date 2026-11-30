@@ -10,11 +10,11 @@ import com.juren233.hyperlyricsenhanced.common.lyric.RomanizationPolicy
 
 /** Apple 原生歌词模型（SongInfo/LyricsSection/LyricsLine/LyricsWord）的只读反射访问。 */
 internal fun AppleLyricsSupplementHooks.appleLyricsCurrentPlaybackPositionMs(): Long? =
-    playbackHooks().currentPositionMs()
+    playbackHooks().currentLyricsPositionMs()
 
 /** Only module-rendered active lines consume the song-specific time projection. */
 internal fun AppleLyricsSupplementHooks.appleLyricsSupplementPlaybackPositionMs(): Long? =
-    playbackHooks().currentPositionMs()?.let { rawPosition ->
+    playbackHooks().currentLyricsPositionMs()?.let { rawPosition ->
         AppleLyricsSyncOffset.positionForSurface(
             playbackPositionMs = rawPosition,
             offsetMs = lyricSyncOffsetForSong(currentAppleLyricsSongId),

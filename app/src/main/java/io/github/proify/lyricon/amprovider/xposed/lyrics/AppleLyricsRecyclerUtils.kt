@@ -267,7 +267,7 @@ internal fun AppleLyricsBlurHooks.appleLyricsAdapterDebugSnapshot(
         "playback=${playbackPositionMs ?: "none"},playbackLine=$playbackLine"
 }
 
-internal fun AppleLyricsBlurHooks.appleLyricsCurrentPlaybackPositionMs(): Long? = playbackHooks().currentPositionMs()
+internal fun AppleLyricsBlurHooks.appleLyricsCurrentPlaybackPositionMs(): Long? = playbackHooks().currentLyricsPositionMs()
 
 internal fun AppleLyricsBlurHooks.appleLyricsVisiblePositionedChildren(
     recyclerView: View,

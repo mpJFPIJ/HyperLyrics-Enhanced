@@ -1,6 +1,7 @@
 package com.juren233.hyperlyricsenhanced.root.aitrans
 
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 
 /** Cancellation prevents callers from rebuilding and delivering fallback readings after deletion. */
@@ -32,4 +33,14 @@ internal class AiCacheClearGate {
     fun mayServeCache(): Boolean = inFlight.get() == 0
 
     fun mayReadDatabase(): Boolean = mayServeCache() && !failedDatabaseDeletion
+}
+
+/** A canceled parent can reject a launch before its body (and finally block)
+ * ever starts. Completion and coroutine cleanup both call this once-only gate. */
+internal class AiCacheClearFinalizer(private val gate: AiCacheClearGate) {
+    private val finished = AtomicBoolean(false)
+
+    fun finish(success: Boolean) {
+        if (finished.compareAndSet(false, true)) gate.finishClear(success)
+    }
 }

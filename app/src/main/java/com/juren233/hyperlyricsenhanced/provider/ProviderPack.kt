@@ -44,7 +44,7 @@ object ProviderPackVerifier {
     private const val MANIFEST_ENTRY = "manifest.json"
     private const val DEX_ENTRY = "classes.dex"
     private const val SIGNATURE_ENTRY = "signature.ed25519"
-    private const val MAX_PACK_BYTES = 16 * 1024 * 1024
+    internal const val MAX_PACK_BYTES = 16 * 1024 * 1024
     private const val MAX_MANIFEST_BYTES = 64 * 1024
     private const val MAX_DEX_BYTES = 12 * 1024 * 1024
     private const val MAX_SIGNATURE_BYTES = 256

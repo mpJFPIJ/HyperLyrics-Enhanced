@@ -352,6 +352,8 @@ internal class AppleLyricsSupplementHooks(
     internal val lineWideMissingDiagnosticCount = AtomicInteger()
     internal val lineWideShownDiagnosticCount = AtomicInteger()
     internal val lineWideRegisteredDiagnosticCount = AtomicInteger()
+    /** Content-free C ownership anomalies; never log one event per lyric indefinitely. */
+    internal val wordKeyAmbiguityDiagnosticCount = AtomicInteger()
 
     fun currentSongId(): String? = currentAppleLyricsSongId
 

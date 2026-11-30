@@ -9,6 +9,27 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class OpenAiStreamResponseParserTest {
+    @Test fun oversizedSingleSseLineStopsBeforeJsonParsing() {
+        val input = "data: " + "x".repeat(1_048_577) + "\n\n"
+        try {
+            OpenAiStreamResponseParser.read(BufferedReader(StringReader(input)))
+            fail("Oversized SSE line must fail without buffering the complete response")
+        } catch (failure: OpenAiStreamResponseParser.Failure) {
+            assertEquals("sse_event_too_large", failure.reason)
+        }
+    }
+
+    @Test fun multipleDataLinesCannotAccumulateAnUnboundedEvent() {
+        val fragment = "x".repeat(530_000)
+        val input = "data: $fragment\ndata: $fragment\n\n"
+        try {
+            OpenAiStreamResponseParser.read(BufferedReader(StringReader(input)))
+            fail("Oversized SSE event must fail before allocating a full JSON string")
+        } catch (failure: OpenAiStreamResponseParser.Failure) {
+            assertEquals("sse_event_too_large", failure.reason)
+        }
+    }
+
     @Test fun joinsContentDeltasAndExposesFinishReason() {
         val input = """
             : keep alive

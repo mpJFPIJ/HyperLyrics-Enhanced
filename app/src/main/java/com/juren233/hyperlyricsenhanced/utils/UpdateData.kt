@@ -1,5 +1,6 @@
 package com.juren233.hyperlyricsenhanced.utils
 
+import com.juren233.hyperlyricsenhanced.online.OnlineBytePayloadLimit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +31,7 @@ private data class GitHubReleaseAsset(
 )
 
 object UpdateData {
+    private const val MAX_LATEST_RELEASE_BYTES = 512 * 1024
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/juren233/HyperLyrics-Enhanced/releases/latest"
     private val json = Json { ignoreUnknownKeys = true }
@@ -71,8 +73,9 @@ object UpdateData {
                 throw IllegalStateException("GitHub latest release request failed: HTTP $responseCode")
             }
 
-            val release = connection.inputStream.bufferedReader().use { reader ->
-                json.decodeFromString<GitHubLatestRelease>(reader.readText())
+            val release = connection.inputStream.use { input ->
+                val bytes = OnlineBytePayloadLimit.read(input, MAX_LATEST_RELEASE_BYTES)
+                json.decodeFromString<GitHubLatestRelease>(bytes.toString(Charsets.UTF_8))
             }
             val versionName = parseReleaseVersionName(release.tagName) ?: return@withContext null
             val versionCode = extractReleaseVersionCode(

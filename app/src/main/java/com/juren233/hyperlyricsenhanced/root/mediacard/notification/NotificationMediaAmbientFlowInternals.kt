@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger
 internal data class AmbientFlowControllerState(
     var view: View? = null,
     var nativeApi: NativeMusicBgApi? = null,
+    var pendingFade: PendingFlowFade? = null,
     var customView: Boolean = false,
     var lastMediaData: Any? = null,
     var colorToken: String? = null,
@@ -56,6 +57,12 @@ internal data class AmbientFlowControllerState(
     var hasColors: Boolean = false,
     var flowActive: Boolean = false,
     val colorRequest: AtomicInteger = AtomicInteger()
+)
+
+internal class PendingFlowFade(
+    val view: View,
+    val nativeApi: NativeMusicBgApi?,
+    var disposing: Boolean = false
 )
 
 internal sealed interface MediaFlowColorPayload {

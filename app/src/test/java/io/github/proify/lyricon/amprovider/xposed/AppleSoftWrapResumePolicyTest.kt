@@ -1,9 +1,5 @@
 package io.github.proify.lyricon.amprovider.xposed
 
-import android.graphics.text.LineBreakConfig
-import android.graphics.text.LineBreaker
-import android.text.Layout
-import android.view.View
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -181,73 +177,21 @@ class AppleSoftWrapResumePolicyTest {
         ) == AppleSoftWrapResumeDecision.REBIND)
     }
 
-
-    @Test fun internalSoftWrapUsesTheSameKoreanFallbackAndBreakContractAsVisibleReadingView() {
-        assertEquals("ko-KR", AppleSoftWrapReadingLayoutPolicy.READING_LOCALE_TAG)
-        assertTrue(AppleSoftWrapReadingLayoutPolicy.INCLUDE_FONT_PADDING)
-        assertTrue(AppleSoftWrapReadingLayoutPolicy.USE_FALLBACK_LINE_SPACING)
-        assertEquals(
-            LineBreaker.BREAK_STRATEGY_HIGH_QUALITY,
-            AppleSoftWrapReadingLayoutPolicy.BREAK_STRATEGY,
-        )
-        assertEquals(
-            Layout.HYPHENATION_FREQUENCY_NONE,
-            AppleSoftWrapReadingLayoutPolicy.HYPHENATION_FREQUENCY,
-        )
-        assertEquals(
-            LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE,
-            AppleSoftWrapReadingLayoutPolicy.LINE_BREAK_WORD_STYLE,
-        )
-    }
-
-    @Test fun readingStartsFromTheMeasuredNativeLineBottomAfterRemovingOnlyItsReservedGap() {
-        assertEquals(
-            120,
-            AppleSoftWrapReadingLayoutPolicy.readingTop(
-                sourceLineBottomWithReservedGap = 300,
-                reservedGapPx = 190,
-                topMarginPx = 10,
-            ),
-        )
-        assertEquals(
-            45,
-            AppleSoftWrapReadingLayoutPolicy.readingTop(
-                sourceLineBottomWithReservedGap = 100,
-                reservedGapPx = 60,
-                topMarginPx = 5,
-            ),
-        )
-    }
-
-    @Test fun changedNativeFontFallbackAndLineBreakSettingsRequireSoftWrapRebind() {
-        val changes = listOf(
-            original.copy(textLocaleTags = "ja-JP"),
-            original.copy(fontFeatureSettings = "kern"),
-            original.copy(fontVariationSettings = "'wght' 550"),
-            original.copy(includeFontPadding = false),
-            original.copy(fallbackLineSpacing = false),
-            original.copy(elegantTextHeight = true),
-            original.copy(breakStrategy = LineBreaker.BREAK_STRATEGY_HIGH_QUALITY),
-            original.copy(hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NORMAL),
-            original.copy(justificationMode = original.justificationMode + 1),
-            original.copy(textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR),
-            original.copy(lineBreakStyle = original.lineBreakStyle + 1),
-            original.copy(lineBreakWordStyle = LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE),
-        )
-        changes.forEach { changed ->
-            assertEquals(
-                AppleSoftWrapResumeDecision.REBIND,
-                AppleSoftWrapResumePolicy.decision(
-                    saved = original,
-                    current = changed,
-                    readingAttached = true,
-                    sourceAttached = true,
-                    holderAttached = true,
-                    layoutPending = false,
-                    ownerCurrent = true,
-                ),
+    @Test fun sameUtf16WrapsMustNotHideChangedSourceLineFontGeometry() {
+        val old = listOf(-26 to 6, -28 to 8)
+        fun same(current: List<Pair<Int, Int>>) =
+            AppleSoftWrapResumePolicy.sameSourceLineMetrics(
+                saved = old,
+                currentLineCount = current.size,
+                getLineAscent = { current[it].first },
+                getSpacingFreeDescent = { current[it].second },
             )
-        }
+        assertTrue(same(old))
+        // An unchanged Japanese string and wrap offsets do not prove the
+        // same glyph metrics after a MetricAffectingSpan or fallback reflow.
+        assertFalse(same(listOf(-26 to 18, -28 to 8)))
+        assertFalse(same(listOf(-26 to 6, -40 to 8)))
+        assertFalse(same(listOf(-26 to 6)))
     }
 
     @Test fun sameWrapOffsetsButChangedTypefacePaddingOrGlyphWidthInvalidatesPainter() {
@@ -266,5 +210,276 @@ class AppleSoftWrapResumePolicyTest {
                 layoutPending = false, ownerCurrent = true,
             ) == AppleSoftWrapResumeDecision.REBIND)
         }
+    }
+
+    @Test fun readingInkStartsBelowJapaneseInkEvenWhenStaticLayoutInkOverhangsItsOrigin() {
+        val sourceBaseline = 98f
+        val sourceFontBottom = 6f
+        val sourceInkBottom = sourceBaseline + sourceFontBottom
+        val sourceFontDescent = 4f
+        val readingSizePx = 20f
+        val firstBaseline = 16
+        val fontTop = -22
+        // Previous placement used inkBottom + 0.12 * readingSize directly as
+        // the Layout origin. Here the reading's actual top landed at 98.4px,
+        // inside the source glyph's ink ending at 104px.
+        val oldInkTop = sourceBaseline + sourceFontDescent +
+            readingSizePx * 0.12f + firstBaseline + fontTop
+        assertTrue(oldInkTop < sourceInkBottom)
+        assertEquals(98.4f, oldInkTop, 0.001f)
+
+        val origin = AppleSoftWrapInkPlacementPolicy.originY(
+            sourceBaseline = sourceBaseline,
+            sourceFontBottom = sourceFontBottom,
+            firstBaseline = firstBaseline,
+            fontTop = fontTop,
+            readingTextPx = readingSizePx,
+        )
+        assertEquals(113f, origin, 0.001f)
+        assertEquals(107f, origin + firstBaseline + fontTop, 0.001f)
+    }
+
+    @Test fun reservedGapCoversActualInkOverhangRatherThanJustStaticLayoutHeight() {
+        // StaticLayout(includePad=false) can report 20px height even though
+        // top=-22 and bottom=6 span 28px of font ink around its baseline.
+        assertEquals(34, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 20,
+            firstBaseline = 16,
+            lastBaseline = 16,
+            fontTop = -22,
+            fontBottom = 6,
+            nativeInkClearancePx = 0f,
+            readingTextPx = 20f,
+        ))
+        // Ordinary ink entirely inside layout: preserve layout-based spacing.
+        assertEquals(28, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 22,
+            firstBaseline = 16,
+            lastBaseline = 16,
+            fontTop = -18,
+            fontBottom = 4,
+            nativeInkClearancePx = 12f,
+            readingTextPx = 20f,
+        ))
+    }
+
+    @Test fun multilineReadingReservesWholeMeasuredInkAcrossBothBaselines() {
+        assertEquals(52, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 38,
+            firstBaseline = 16,
+            lastBaseline = 34,
+            fontTop = -22,
+            fontBottom = 6,
+            nativeInkClearancePx = 0f,
+            readingTextPx = 20f,
+        ))
+    }
+
+    @Test fun fallbackHangulAscentAndDescentOverrideTheJapaneseTypefaceMetrics() {
+        // A Japanese source typeface can draw Hangul through a taller fallback.
+        // Layout.paint.fontMetricsInt alone (-22,+6) misses both glyph edges.
+        val envelope = AppleSoftWrapInkPlacementPolicy.measuredFontEnvelope(
+            baseFontTop = -22,
+            baseFontBottom = 6,
+            lines = listOf(AppleSoftWrapMeasuredLine(
+                baseline = 16, ascent = -35, descent = 14,
+            )),
+        )
+        assertEquals(-35 to 14, envelope)
+        val origin = AppleSoftWrapInkPlacementPolicy.originY(
+            sourceBaseline = 98f,
+            sourceFontBottom = 6f,
+            firstBaseline = 16,
+            fontTop = envelope.first,
+            readingTextPx = 20f,
+        )
+        assertEquals(126f, origin, 0.001f)
+        assertEquals(107f, origin + 16 + envelope.first, 0.001f)
+        assertEquals(55, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 20,
+            firstBaseline = 16,
+            lastBaseline = 16,
+            fontTop = envelope.first,
+            fontBottom = envelope.second,
+            nativeInkClearancePx = 100f,
+            readingTextPx = 20f,
+        ))
+    }
+
+    @Test fun middleFallbackLineCanExtendAboveFirstAndBelowLastLine() {
+        // Adversarial compact-baseline stress geometry (NOT the normal
+        // nonoverlapping StaticLayout line arrangement after fallback spacing).
+        // The pure envelope must not assume that only edge lines can exceed.
+        val envelope = AppleSoftWrapInkPlacementPolicy.measuredFontEnvelope(
+            baseFontTop = -22,
+            baseFontBottom = 6,
+            lines = listOf(
+                AppleSoftWrapMeasuredLine(16, -18, 4),
+                AppleSoftWrapMeasuredLine(36, -45, 35),
+                AppleSoftWrapMeasuredLine(56, -18, 4),
+            ),
+        )
+        assertEquals(-25 to 15, envelope)
+        assertEquals(86, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 60,
+            firstBaseline = 16,
+            lastBaseline = 56,
+            fontTop = envelope.first,
+            fontBottom = envelope.second,
+            nativeInkClearancePx = 100f,
+            readingTextPx = 20f,
+        ))
+    }
+
+    @Test fun nativeJapaneseFallbackLinesMustContributeToTheirInkClearance() {
+        // Adversarial host leading: original baselines differ by 35px even
+        // though the two measured font boxes span 18px below and 40px above.
+        // Their 23px overlap requires explicit negative source line spacing.
+        assertEquals(18f, AppleSoftWrapInkPlacementPolicy.nativeSourceBottomPx(
+            sourceFontBottom = 6f, currentLineDescent = 18,
+        ), 0.001f)
+        assertEquals(7f, AppleSoftWrapInkPlacementPolicy.nativeInkClearancePx(
+            currentBaseline = 100, nextBaseline = 135,
+            sourceFontTop = -22f, sourceFontBottom = 6f,
+        ), 0.001f)
+        assertEquals(-23f, AppleSoftWrapInkPlacementPolicy.nativeInkClearancePx(
+            currentBaseline = 100, nextBaseline = 135,
+            sourceFontTop = -22f, sourceFontBottom = 6f,
+            nextLineAscent = -40, currentLineDescent = 18,
+        ), 0.001f)
+    }
+
+    @Test fun signedHostLeadingMustNotMasqueradeAsActualJapaneseFontDescent() {
+        // Actual baseline=100 and fallback bottom=118 => descent +18.
+        // Android's legacy getLineDescent includes host extra=-12, so it
+        // reports +6; an added overlay gap=50 would make it report +56.
+        assertEquals(18, AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+            reportedDescent = 6, baseline = 100, bottomWithoutLineSpacing = 118,
+            originalExtra = -12f, originalMultiplier = 1f, installedGapPx = 0,
+        ))
+        assertEquals(18, AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+            reportedDescent = 56, baseline = 100, bottomWithoutLineSpacing = 118,
+            originalExtra = -12f, originalMultiplier = 1f, installedGapPx = 50,
+        ))
+        // API 33 cannot subtract arbitrary signed native line extras exactly:
+        // reject this unsafe painter and let the caller use its normal row.
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+                reportedDescent = 6, baseline = 100, bottomWithoutLineSpacing = null,
+                originalExtra = -12f, originalMultiplier = 1f, installedGapPx = 0,
+            )
+        }.isFailure)
+        assertEquals(18, AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+            reportedDescent = 68, baseline = 100, bottomWithoutLineSpacing = null,
+            originalExtra = 10f, originalMultiplier = 1f, installedGapPx = 50,
+        ))
+        // A legacy StaticLayout normally omits injected extra on its last
+        // line. The caller passes zero addedGapPx for that boundary line.
+        assertEquals(8, AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+            reportedDescent = 8, baseline = 140, bottomWithoutLineSpacing = null,
+            originalExtra = 10f, originalMultiplier = 1f, installedGapPx = 0,
+        ))
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.spacingFreeSourceDescent(
+                reportedDescent = 6, baseline = 100, bottomWithoutLineSpacing = null,
+                originalExtra = 0f, originalMultiplier = 0.85f, installedGapPx = 0,
+            )
+        }.isFailure)
+    }
+
+    @Test fun actualFallbackGlyphBoundsCanExpandNominalFontInkWithoutShrinkingIt() {
+        val measured = AppleSoftWrapInkPlacementPolicy.includeDrawingBounds(
+            firstBaseline = 16, lastBaseline = 16,
+            fontTop = -22, fontBottom = 6,
+            drawingTop = -10.2f, drawingBottom = 27.3f,
+        )
+        // Whole-Layout drawing box is layout-relative; outward rounding gives
+        // top=-11,bottom=28. Relative to baseline16, top=-27,bottom=12.
+        assertEquals(-27 to 12, measured)
+        assertEquals(-22 to 6, AppleSoftWrapInkPlacementPolicy.includeDrawingBounds(
+            firstBaseline = 16, lastBaseline = 16,
+            fontTop = -22, fontBottom = 6,
+            drawingTop = 0f, drawingBottom = 20f,
+        ))
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.includeDrawingBounds(
+                firstBaseline = 16, lastBaseline = 16,
+                fontTop = -22, fontBottom = 6,
+                drawingTop = Float.NaN, drawingBottom = 20f,
+            )
+        }.isFailure)
+    }
+
+    @Test fun regularFontsMustKeepTheExistingFloatRoundedGuardEvenAtFiftyPixels() {
+        // Legacy native spacing evaluated this multiplication in Float.
+        // 50f * 0.3f rounds slightly ABOVE 15: ceil must stay 16, not 15.
+        assertEquals(16, kotlin.math.ceil(50f * 0.3f).toInt())
+        assertEquals(74, AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 58,
+            firstBaseline = 35,
+            lastBaseline = 35,
+            fontTop = -35,
+            fontBottom = 20,
+            nativeInkClearancePx = 100f,
+            readingTextPx = 50f,
+        ))
+    }
+
+    @Test fun compactJapaneseLineAdvanceMustNotCollideWithReadingInkBelowPreviousLine() {
+        // A Japanese font envelope can exceed the *measured* adjacent baseline
+        // advance even when the StaticLayout that paints the Korean is fine.
+        // Native baselines 100 and 128 with source top=-25,bottom=23 yield a
+        // 20px source-ink overlap before we add extra line spacing.
+        val nativeClearance = AppleSoftWrapInkPlacementPolicy.nativeInkClearancePx(
+            currentBaseline = 100,
+            nextBaseline = 128,
+            sourceFontTop = -25f,
+            sourceFontBottom = 23f,
+        )
+        assertEquals(-20f, nativeClearance, 0.001f)
+        val gap = AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+            layoutHeight = 20,
+            firstBaseline = 16,
+            lastBaseline = 16,
+            fontTop = -22,
+            fontBottom = 6,
+            nativeInkClearancePx = nativeClearance,
+            readingTextPx = 20f,
+        )
+        // Old reading-only reserve was 34px; it would leave 14px clearance,
+        // less than the reading's 28px ink span plus a 3px source separation.
+        assertEquals(52, gap)
+        assertTrue(nativeClearance + gap >= 28 + 3 + 1)
+    }
+
+    @Test fun invalidFontMeasurementsFailClosedInsteadOfCreatingBrokenNativeLineSpacing() {
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.reserveGapPx(
+                layoutHeight = 0,
+                firstBaseline = 16,
+                lastBaseline = 16,
+                fontTop = -22,
+                fontBottom = 6,
+                nativeInkClearancePx = 0f,
+                readingTextPx = 20f,
+            )
+        }.isFailure)
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.nativeInkClearancePx(
+                currentBaseline = 100,
+                nextBaseline = 100,
+                sourceFontTop = -25f,
+                sourceFontBottom = 23f,
+            )
+        }.isFailure)
+        assertTrue(runCatching {
+            AppleSoftWrapInkPlacementPolicy.originY(
+                sourceBaseline = 98f,
+                sourceFontBottom = 6f,
+                firstBaseline = 16,
+                fontTop = -22,
+                readingTextPx = Float.NaN,
+            )
+        }.isFailure)
     }
 }

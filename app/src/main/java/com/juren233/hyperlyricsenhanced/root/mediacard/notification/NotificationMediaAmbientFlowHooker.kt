@@ -12,6 +12,7 @@ import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import com.juren233.hyperlyricsenhanced.BuildConfig
@@ -19,6 +20,7 @@ import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.root.HookEntry
 import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
+import com.juren233.hyperlyricsenhanced.root.WeakClassLoaderValueCache
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaAmbientFlowPalette
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaAmbientFlowPaletteExtractor
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaArtworkSampler
@@ -56,9 +58,15 @@ object NotificationMediaAmbientFlowHooker {
     private val activeControllers = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     )
+    private val progressColorFailures = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
+    )
+    private val progressColorRetryAfter = Collections.synchronizedMap(WeakHashMap<Any, Long>())
     internal val themeStates = Collections.synchronizedMap(WeakHashMap<Any, ControllerThemeState>())
-    private val nativeApis = Collections.synchronizedMap(WeakHashMap<ClassLoader, NativeMusicBgApi>())
-    private val themeApis = Collections.synchronizedMap(WeakHashMap<ClassLoader, CardThemeApi>())
+    private val nativeApis = WeakClassLoaderValueCache<NativeMusicBgApi> { loader ->
+        NativeMusicBgApi.create(loader).also { HookLogger.d(TAG, "使用原生 MusicBgView 渲染器") }
+    }
+    private val themeApis = WeakClassLoaderValueCache(CardThemeApi::create)
     private val nativeUnavailableClassLoaders = Collections.synchronizedSet(
         Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>())
     )
@@ -267,61 +275,96 @@ object NotificationMediaAmbientFlowHooker {
         val controllers = synchronized(activeControllers) { activeControllers.toList() }
         states.clear()
         activeControllers.clear()
-        colorExecutor.shutdownNow()
-        NotificationMediaBackgroundController.releaseAll()
-        NotificationMediaMaterialThemeHooker.releaseAll()
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            cancelFlowKeepAliveInternal()
-        } else {
-            mainHandler.post(::cancelFlowKeepAliveInternal)
-        }
+        BestEffortCleanup.run(
+            actions = listOf(
+                { colorExecutor.shutdownNow() },
+                { NotificationMediaBackgroundController.releaseAll() },
+                { NotificationMediaMaterialThemeHooker.releaseAll() },
+                {
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        cancelFlowKeepAliveInternal()
+                    } else {
+                        mainHandler.post(::cancelFlowKeepAliveInternal)
+                    }
+                }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "关闭通知媒体流光依赖失败", error) }
+        )
         val cleanup = Runnable {
-            controllers.forEach(::restoreCardTheme)
-            snapshot.values.forEach(::disposeState)
-            themeStates.clear()
-            nativeApis.clear()
-            themeApis.clear()
-            nativeUnavailableClassLoaders.clear()
+            val cleanupActions = mutableListOf<() -> Unit>()
+            controllers.forEach { controller ->
+                cleanupActions.add { restoreCardTheme(controller) }
+            }
+            snapshot.values.forEach { state ->
+                cleanupActions.add { disposeState(state) }
+            }
+            cleanupActions.add { themeStates.clear() }
+            cleanupActions.add { nativeApis.clear() }
+            cleanupActions.add { themeApis.clear() }
+            cleanupActions.add { nativeUnavailableClassLoaders.clear() }
+            cleanupActions.add { progressColorFailures.clear() }
+            cleanupActions.add { progressColorRetryAfter.clear() }
+            BestEffortCleanup.run(cleanupActions) { error ->
+                HookLogger.e(TAG, "关闭通知媒体流光资源失败", error)
+            }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             cleanup.run()
         } else {
-            Handler(Looper.getMainLooper()).post(cleanup)
+            mainHandler.post(cleanup)
         }
+    }
+
+    private fun cleanupControllerBeforeNativeDetach(controller: Any) {
+        BestEffortCleanup.run(
+            actions = listOf(
+                { activeControllers.remove(controller) },
+                { removeView(controller, forgetState = true) },
+                { NotificationMediaBackgroundController.onDetach(controller) },
+                { restoreCardTheme(controller) }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "原生分离前清理通知媒体流光失败", error) }
+        )
+    }
+
+    private fun restoreBackgroundBeforeNativeBind(controller: Any) {
+        BestEffortCleanup.run(
+            actions = listOf(
+                { NotificationMediaBackgroundController.restoreBeforeNativeBind(controller) }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "原生绑定前恢复媒体背景失败", error) }
+        )
     }
 
     class ControllerHook(private val action: Action) : Hooker {
         override fun intercept(chain: Chain): Any? {
             if (SystemUiHookLifetime.retired) return chain.proceed()
             val controller = chain.thisObject ?: return chain.proceed()
-            MediaCardDiagnosticLogger.log(
+            runCatching { MediaCardDiagnosticLogger.log(
                 stage = "notification_ambient",
                 event = "controller_callback_begin",
                 details = "action=${action.name.lowercase()},controller=${MediaCardDiagnosticLogger.identity(controller)},arg0=${MediaCardDiagnosticLogger.identity(chain.args.firstOrNull())},enabled=${SystemUiEnhancementGate.isEnabled()}",
-            )
+            ) }
             if (!SystemUiEnhancementGate.isEnabled()) {
                 if (action == Action.DETACH) {
-                    activeControllers.remove(controller)
-                    removeView(controller, forgetState = true)
-                    NotificationMediaBackgroundController.onDetach(controller)
-                    restoreCardTheme(controller)
+                    cleanupControllerBeforeNativeDetach(controller)
+                }
+                if (action == Action.BIND) {
+                    restoreBackgroundBeforeNativeBind(controller)
                 }
                 val result = chain.proceed()
                 if (action == Action.ATTACH || action == Action.BIND) {
-                    activeControllers.add(controller)
+                    runCatching { activeControllers.add(controller) }
                 }
-                MediaCardDiagnosticLogger.log(
+                runCatching { MediaCardDiagnosticLogger.log(
                     stage = "notification_ambient",
                     event = "controller_callback_complete",
                     details = "action=${action.name.lowercase()},controller=${MediaCardDiagnosticLogger.identity(controller)},enabled=false",
-                )
+                ) }
                 return result
             }
             if (action == Action.DETACH) {
-                activeControllers.remove(controller)
-                removeView(controller, forgetState = true)
-                NotificationMediaBackgroundController.onDetach(controller)
-                restoreCardTheme(controller)
+                cleanupControllerBeforeNativeDetach(controller)
             } else {
                 runCatching {
                     if (NotificationMediaBackgroundController.isActive(controller)) {
@@ -330,8 +373,11 @@ object NotificationMediaAmbientFlowHooker {
                         prepareCardTheme(controller)
                     }
                 }.onFailure {
-                    HookLogger.e(TAG, "准备通知中心媒体卡片主题失败", it)
+                    runCatching { HookLogger.e(TAG, "准备通知中心媒体卡片主题失败", it) }
                 }
+            }
+            if (action == Action.BIND) {
+                restoreBackgroundBeforeNativeBind(controller)
             }
             val result = chain.proceed()
             runCatching {
@@ -355,24 +401,24 @@ object NotificationMediaAmbientFlowHooker {
                     }
                 }
             }.onFailure { error ->
-                MediaCardDiagnosticLogger.log(
+                runCatching { MediaCardDiagnosticLogger.log(
                     stage = "notification_ambient",
                     event = "controller_callback_failed",
                     reason = "exception",
                     details = "action=${action.name.lowercase()},controller=${MediaCardDiagnosticLogger.identity(controller)},error=${MediaCardDiagnosticLogger.sanitize(error.message)}",
-                )
-                HookLogger.e(
+                ) }
+                runCatching { HookLogger.e(
                     TAG,
                     "处理通知中心媒体流光失败: action=${action.name.lowercase()}",
                     error
-                )
+                ) }
             }
             val state = states[controller]
-            MediaCardDiagnosticLogger.log(
+            runCatching { MediaCardDiagnosticLogger.log(
                 stage = "notification_ambient",
                 event = "controller_callback_complete",
                 details = "action=${action.name.lowercase()},controller=${MediaCardDiagnosticLogger.identity(controller)},view=${MediaCardDiagnosticLogger.view(state?.view)},isPlaying=${state?.isPlaying},hasColors=${state?.hasColors},flowActive=${state?.flowActive},activeControllers=${synchronized(activeControllers) { activeControllers.size }}",
-            )
+            ) }
             return result
         }
     }
@@ -402,7 +448,26 @@ object NotificationMediaAmbientFlowHooker {
         override fun intercept(chain: Chain): Any? {
             if (SystemUiHookLifetime.retired) return chain.proceed()
             if (SystemUiEnhancementGate.isEnabled()) {
-                chain.thisObject?.let(NotificationMediaBackgroundController::applySeekBarColor)
+                chain.thisObject?.let { owner ->
+                    val retryAfter = runCatching { progressColorRetryAfter[owner] }.getOrNull()
+                    if (retryAfter == null ||
+                        ProgressColorRetryPolicy.canAttempt(SystemClock.uptimeMillis(), retryAfter)
+                    ) {
+                        runCatching { NotificationMediaBackgroundController.applySeekBarColor(owner) }
+                            .onSuccess {
+                                if (retryAfter != null) runCatching { progressColorRetryAfter.remove(owner) }
+                            }
+                            .onFailure { error ->
+                                runCatching {
+                                    progressColorRetryAfter[owner] =
+                                        SystemClock.uptimeMillis() + ProgressColorRetryPolicy.RETRY_DELAY_MS
+                                    if (progressColorFailures.add(owner)) {
+                                        HookLogger.e(TAG, "通知媒体进度条颜色恢复失败", error)
+                                    }
+                                }
+                            }
+                    }
+                }
             }
             return chain.proceed()
         }
@@ -577,9 +642,7 @@ object NotificationMediaAmbientFlowHooker {
 
     private fun resolveThemeApi(classLoader: ClassLoader?): CardThemeApi? {
         classLoader ?: return null
-        themeApis[classLoader]?.let { return it }
-        return runCatching { CardThemeApi.create(classLoader) }
-            .onSuccess { themeApis[classLoader] = it }
+        return runCatching { themeApis.valueFor(classLoader) }
             .onFailure { HookLogger.w(TAG, "通知中心媒体主题接口不可用: reason=${it.message}") }
             .getOrNull()
     }
@@ -679,11 +742,16 @@ object NotificationMediaAmbientFlowHooker {
 
     private fun ensureView(controller: Any): View? {
         val state = states.getOrPut(controller) { AmbientFlowControllerState() }
+        // A canceled fade may have skipped its end action; drain before reusing the host slot.
+        disposePendingFade(state)
+        if (state.pendingFade != null) return null
         val customMode = isCustomMode(currentMode())
         state.view?.takeIf { it.parent != null && state.customView == customMode }?.let {
             return it
         }
         disposeState(state)
+        // Native View removal may fail. Do not stack a replacement on an attached stale View.
+        if (state.view != null || state.pendingFade != null) return null
 
         val holder = readField(controller, "holder") ?: return null
         val mediaBg = readField(holder, "mediaBg") as? View ?: return null
@@ -755,39 +823,76 @@ object NotificationMediaAmbientFlowHooker {
         val wasShowing = state.hasColors && view.isShown
         state.colorRequest.incrementAndGet()
         state.pendingColorToken = null
+        val pending = PendingFlowFade(view, nativeApi)
+        state.pendingFade = pending
         state.view = null
         state.nativeApi = null
         state.customView = false
         state.hasColors = false
         state.flowActive = false
         if (!wasShowing) {
-            stopAndRemoveFlowView(view, nativeApi)
+            disposePendingFade(state, pending)
             return
         }
-        if (flowWakeLock?.isHeld != true) {
-            resolveFlowWakeLock(context)?.acquire(FLOW_WAKE_LOCK_TIMEOUT_MS)
+        runCatching {
+            if (flowWakeLock?.isHeld != true) {
+                resolveFlowWakeLock(context)?.acquire(FLOW_WAKE_LOCK_TIMEOUT_MS)
+            }
+            view.animate()
+                .alpha(0f)
+                .setDuration(FLOW_FADE_OUT_DURATION_MS)
+                .withEndAction { disposePendingFade(state, pending) }
+                .start()
+        }.onFailure { error ->
+            runCatching { HookLogger.e(TAG, "启动通知媒体流光淡出失败", error) }
+            disposePendingFade(state, pending)
         }
-        view.animate()
-            .alpha(0f)
-            .setDuration(FLOW_FADE_OUT_DURATION_MS)
-            .withEndAction { stopAndRemoveFlowView(view, nativeApi) }
-            .start()
     }
 
     private fun stopAndRemoveFlowView(view: View, nativeApi: NativeMusicBgApi?) {
-        view.animate().cancel()
-        stopView(view, nativeApi)
-        (view.parent as? ViewGroup)?.removeView(view)
-        view.alpha = 1f
+        BestEffortCleanup.run(
+            actions = listOf(
+                { view.animate().cancel() },
+                { stopView(view, nativeApi) },
+                { (view.parent as? ViewGroup)?.removeView(view) },
+                { view.alpha = 1f }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "淡出后移除通知媒体流光失败", error) }
+        )
     }
 
     private fun disposeState(state: AmbientFlowControllerState) {
+        disposePendingFade(state)
         val view = state.view ?: return
-        stopView(view, state.nativeApi)
-        (view.parent as? ViewGroup)?.removeView(view)
-        state.view = null
-        state.nativeApi = null
-        state.customView = false
+        BestEffortCleanup.run(
+            actions = listOf(
+                { stopView(view, state.nativeApi) },
+                { (view.parent as? ViewGroup)?.removeView(view) }
+            ),
+            onFailure = { error -> HookLogger.e(TAG, "移除通知媒体流光视图失败", error) }
+        )
+        if (state.view === view && view.parent == null) {
+            state.view = null
+            state.nativeApi = null
+            state.customView = false
+        }
+    }
+
+    private fun disposePendingFade(
+        state: AmbientFlowControllerState,
+        pending: PendingFlowFade? = state.pendingFade
+    ) {
+        pending ?: return
+        if (state.pendingFade !== pending || pending.disposing) return
+        pending.disposing = true
+        try {
+            stopAndRemoveFlowView(pending.view, pending.nativeApi)
+            if (state.pendingFade === pending && pending.view.parent == null) {
+                state.pendingFade = null
+            }
+        } finally {
+            pending.disposing = false
+        }
     }
 
     private fun stopView(view: View, nativeApi: NativeMusicBgApi?) {
@@ -915,14 +1020,9 @@ object NotificationMediaAmbientFlowHooker {
 
     private fun resolveNativeApi(classLoader: ClassLoader?): NativeMusicBgApi? {
         classLoader ?: return null
-        nativeApis[classLoader]?.let { return it }
         if (nativeUnavailableClassLoaders.contains(classLoader)) return null
 
-        return runCatching { NativeMusicBgApi.create(classLoader) }
-            .onSuccess { api ->
-                nativeApis[classLoader] = api
-            HookLogger.d(TAG, "使用原生 MusicBgView 渲染器")
-            }
+        return runCatching { nativeApis.valueFor(classLoader) }
             .onFailure { error ->
                 nativeUnavailableClassLoaders.add(classLoader)
             HookLogger.w(TAG, "原生 MusicBgView 不可用: reason=${error.message}")

@@ -141,27 +141,31 @@ internal object IslandBackgroundColorSampler {
 
     // DynamicIslandBackgroundView 的可见胶囊色在 onDraw 自绘的私有 `drawable` 字段里
     // （真机证据 ISLAND-GRADIENT-COVER-COLOR-001：view.background 是透明 ColorDrawable）。
-    private val privateDrawableFields = HashMap<String, Field?>()
+    // The runtime Class, not its name, identifies a native field after a
+    // plugin loader refresh. Field references must not re-own weak Class keys.
+    private val privateDrawableFields = WeakClassFieldCache { type ->
+        var current: Class<*>? = type
+        var resolved: Field? = null
+        while (current != null && current != View::class.java) {
+            val candidate = current
+            resolved = runCatching {
+                candidate.getDeclaredField("drawable").apply { isAccessible = true }
+            }.getOrNull()
+            if (resolved != null) break
+            current = candidate.superclass
+        }
+        resolved
+    }
 
     fun privateViewDrawable(view: View): Drawable? = runCatching {
-        val field = synchronized(privateDrawableFields) {
-            privateDrawableFields.getOrPut(view.javaClass.name) {
-                var current: Class<*>? = view.javaClass
-                while (current != null && current != View::class.java) {
-                    val found = runCatching {
-                        current.getDeclaredField("drawable").apply { isAccessible = true }
-                    }.getOrNull()
-                    if (found != null) return@getOrPut found
-                    current = current.superclass
-                }
-                null
-            }
-        }
+        val field = privateDrawableFields.valueFor(view.javaClass)
         field?.get(view) as? Drawable
     }.getOrNull()
 
     private fun sampledColor(drawable: Drawable): Int? {
-        val bounds = drawable.bounds
+        // An OEM bounds getter may throw. Snapshot the mutable Rect once so
+        // subsequent native drawing cannot alter the cache dimensions.
+        val bounds = runCatching { Rect(drawable.bounds) }.getOrNull() ?: return null
         if (bounds.isEmpty) return null
         synchronized(sampleCache) {
             sampleCache[drawable]?.let { cached ->
@@ -187,20 +191,22 @@ internal object IslandBackgroundColorSampler {
     }
 
     private fun sampleDrawableNow(drawable: Drawable, bounds: Rect): Int? {
+        val oldBounds = runCatching { Rect(bounds) }.getOrNull() ?: return null
         val bitmap = Bitmap.createBitmap(SAMPLE_SIZE, SAMPLE_SIZE, Bitmap.Config.ARGB_8888)
-        val oldBounds = Rect(bounds)
-        try {
-            drawable.setBounds(0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
-            drawable.draw(Canvas(bitmap))
-            val pixels = IntArray(SAMPLE_SIZE * SAMPLE_SIZE)
-            bitmap.getPixels(pixels, 0, SAMPLE_SIZE, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
-            return averageOpaqueSampledColor(pixels, SAMPLE_SIZE, SAMPLE_SIZE)
-        } catch (_: Throwable) {
-            return null
-        } finally {
-            drawable.bounds = oldBounds
-            bitmap.recycle()
-        }
+        return sampleRestoringSource(
+            sample = {
+                drawable.setBounds(0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
+                drawable.draw(Canvas(bitmap))
+                val pixels = IntArray(SAMPLE_SIZE * SAMPLE_SIZE)
+                bitmap.getPixels(pixels, 0, SAMPLE_SIZE, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE)
+                averageOpaqueSampledColor(pixels, SAMPLE_SIZE, SAMPLE_SIZE)
+            },
+            restore = { drawable.bounds = oldBounds },
+            release = { if (!bitmap.isRecycled) bitmap.recycle() },
+            reportCleanupFailure = { failure ->
+                HookLogger.w(ISLAND_COLOR_RESOLVER_TAG, "岛底色临时位图/源边界恢复失败", failure)
+            },
+        )
     }
 
     private fun opaqueOrNull(color: Int): Int? {

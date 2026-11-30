@@ -1168,7 +1168,7 @@ internal object IslandSlotContentAssembler {
         )
         val albumName = mediaInfo.album
         if (BuildConfig.DEBUG) AppleMetadataFlowDiagnostics.record("island_choice", changedOnly = true) {
-            "id=${AppleMetadataFlowDiagnostics.text(LyriconDataBridge.currentSong?.id)} " +
+            "id=${AppleMetadataFlowDiagnostics.id(LyriconDataBridge.currentSong?.id)} " +
                 "providerArtist=${AppleMetadataFlowDiagnostics.text(LyriconDataBridge.currentSong?.artist)} " +
                 "mediaArtist=${AppleMetadataFlowDiagnostics.text(mediaInfo.artist)} " +
                 "selectedArtist=${AppleMetadataFlowDiagnostics.text(artistName)} " +

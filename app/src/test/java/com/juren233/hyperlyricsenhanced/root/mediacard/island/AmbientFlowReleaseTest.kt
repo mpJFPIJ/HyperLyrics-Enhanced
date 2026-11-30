@@ -102,4 +102,44 @@ class AmbientFlowReleaseTest {
         assertTrue(f.shutdown)
         assertTrue(f.states.isEmpty())
     }
+
+    @Test fun `throwing view cleanup still clears state and shuts down worker`() {
+        val events = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+        releaseAmbientFlowResources(
+            dispatchCleanup = { it.run() },
+            invalidateRequests = { events += "invalidate" },
+            cleanupViews = { events += "cleanup"; throw IllegalStateException("native view") },
+            clearStates = { events += "clear" },
+            shutdownWorker = { events += "shutdown" },
+            onFailure = { errors += it.message.orEmpty() },
+        )
+        assertEquals(listOf("invalidate", "cleanup", "clear", "shutdown"), events)
+        assertEquals(listOf("native view"), errors)
+    }
+
+    @Test fun `failing invalidation and logger do not prevent dispatch and shutdown`() {
+        val events = mutableListOf<String>()
+        releaseAmbientFlowResources(
+            dispatchCleanup = { events += "dispatch"; it.run() },
+            invalidateRequests = { throw IllegalStateException("request") },
+            cleanupViews = { events += "cleanup" },
+            clearStates = { events += "clear" },
+            shutdownWorker = { events += "shutdown" },
+            onFailure = { throw IllegalStateException("logger") },
+        )
+        assertEquals(listOf("dispatch", "cleanup", "clear", "shutdown"), events)
+    }
+
+    @Test fun `failed main dispatcher does not block worker shutdown`() {
+        val events = mutableListOf<String>()
+        releaseAmbientFlowResources(
+            dispatchCleanup = { throw IllegalStateException("looper") },
+            invalidateRequests = { events += "invalidate" },
+            cleanupViews = { events += "cleanup" },
+            clearStates = { events += "clear" },
+            shutdownWorker = { events += "shutdown" },
+        )
+        assertEquals(listOf("invalidate", "shutdown"), events)
+    }
 }

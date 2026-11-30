@@ -6,6 +6,20 @@ import com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation
 internal object ApplePronunciationPolicy {
     fun nonNullDisplayText(text: String?): String = text.orEmpty()
 
+    /** Exact whole-source Kana transcription is stronger evidence than
+     * optional provider cell spans, which can retain a stale word split.
+     * If independent native-cell transcription is non-additive, keep the
+     * caller's source-authenticated projection for subsequent validation. */
+    fun preferExactWholeKanaWords(
+        original: String,
+        nativeWords: List<String>,
+        pronunciation: String,
+        projected: List<LyricWordPronunciation>?,
+    ): List<LyricWordPronunciation>? =
+        AppleInterleavedReadingPolicy.verifiedKanaWords(
+            original, nativeWords, pronunciation,
+        ) ?: projected
+
     /** A guessed Hangul-to-karaoke-cell split is never a valid timed reading. */
     fun verifiedNativeSegments(
         pronunciation: String,
@@ -58,6 +72,10 @@ internal object ApplePronunciationPolicy {
         alignedWords: List<LyricWordPronunciation>?,
     ): ApplePronunciationPresentationMode = when {
         pronunciation.isNullOrBlank() -> ApplePronunciationPresentationMode.HIDDEN
+        // Even an advertised official clock cannot validate malformed text.
+        // A cached line containing standalone ㄴ for ん is not Latin: never
+        // distribute it across unrelated Apple native word clocks.
+        hasOrphanHangulJamo(pronunciation) -> ApplePronunciationPresentationMode.HIDDEN
         hasOfficialTimedWords -> ApplePronunciationPresentationMode.OFFICIAL
         !RomanizationPolicy.isHangulPronunciation(pronunciation) ->
             ApplePronunciationPresentationMode.LEGACY_LATIN
@@ -119,7 +137,8 @@ internal object ApplePronunciationPolicy {
         mainWordTexts: List<String>,
         alignedWords: List<LyricWordPronunciation>? = null,
     ): List<String> {
-        if (mainWordTexts.isEmpty()) return emptyList()
+        if (mainWordTexts.isEmpty() || hasOrphanHangulJamo(pronunciation))
+            return emptyList()
         val groupedTokens = pronunciation.trim().split(Regex("\\s+"))
             .filter(String::isNotEmpty)
         val tokens = groupedTokens
@@ -155,6 +174,21 @@ internal object ApplePronunciationPolicy {
     }
 
     private fun String.hangulOnly(): String = filter { it in '가'..'힣' }
+
+    /** A partially composed Korean reading is neither valid Hangul phonetics
+     * nor Latin romanization. Keep old/corrupt cache entries from acquiring
+     * fabricated per-word placement or timing in the legacy path. */
+    fun hasOrphanHangulJamo(text: String): Boolean {
+        var index = 0
+        while (index < text.length) {
+            val point = Character.codePointAt(text, index)
+            if (Character.UnicodeScript.of(point) == Character.UnicodeScript.HANGUL &&
+                point !in 0xAC00..0xD7A3
+            ) return true
+            index += Character.charCount(point)
+        }
+        return false
+    }
 
     fun shouldUseLineTextOnly(pronunciation: String, mainWordCount: Int): Boolean =
         mainWordCount > 0 && RomanizationPolicy.isHangulPronunciation(pronunciation) &&

@@ -9,6 +9,7 @@ import com.juren233.hyperlyricsenhanced.lyric.source.LyricSink
 import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
 import com.juren233.hyperlyricsenhanced.online.OnlineTranslationSourcePreferences
 import com.juren233.hyperlyricsenhanced.root.island.IslandSlotContentAssembler
+import com.juren233.hyperlyricsenhanced.root.island.IslandMusicWaveColorHooker
 import com.juren233.hyperlyricsenhanced.root.island.renderer.IslandRenderer
 import com.juren233.hyperlyricsenhanced.root.mediacard.notification.NotificationMediaAodLyricHooker
 import com.juren233.hyperlyricsenhanced.root.aitrans.AITranslator
@@ -109,8 +110,7 @@ class RootLyricSink(
                         HookLogger.d(
                             "RootLyricSink",
                             "三方在线歌词翻译优先，延后 AI 翻译: " +
-                                "player=${LyriconDataBridge.currentLyricPackageName}, " +
-                                "song=${song.name}"
+                                "player=${LyriconDataBridge.currentLyricPackageName}"
                         )
                     }
                 } else {
@@ -148,7 +148,7 @@ class RootLyricSink(
         MediaCardDiagnosticLogger.log(
             stage = "root_sink",
             event = "track_transition_begin",
-            details = "title=${MediaCardDiagnosticLogger.sanitize(title)}," +
+            details = "titlePresent=${!title.isNullOrBlank()}," +
                 "publisher=${MediaCardDiagnosticLogger.sanitize(publisher)}," +
                 "playbackActive=$playbackActive",
         )
@@ -162,6 +162,7 @@ class RootLyricSink(
         // 新曲内容到达前会先触发 pause_policy/clearAllViews，造成肉眼可见的收回再展开。
         val retainedPlaybackState = playbackActive
         LyriconDataBridge.clearState()
+        IslandMusicWaveColorHooker.onLyricTrackCleared()
         LyriconDataBridge.updatePlaybackState(retainedPlaybackState)
         if (title != null) LyriconDataBridge.currentSongName = title
         if (!publisher.isNullOrEmpty()) LyriconDataBridge.updateLyricPackage(publisher)
@@ -190,6 +191,7 @@ class RootLyricSink(
         lastDispatchedPosition = Long.MIN_VALUE
         renderer.clearAllViews()
         LyriconDataBridge.clearState()
+        IslandMusicWaveColorHooker.onLyricTrackCleared()
         NotificationMediaAodLyricHooker.onLyricChanged()
         MediaCardDiagnosticLogger.log(
             stage = "root_sink",
@@ -201,7 +203,7 @@ class RootLyricSink(
         MediaCardDiagnosticLogger.log(
             stage = "root_sink",
             event = "metadata_callback",
-            details = "title=${MediaCardDiagnosticLogger.sanitize(title)},artist=${MediaCardDiagnosticLogger.sanitize(artist)},publisher=${MediaCardDiagnosticLogger.sanitize(publisher)}",
+            details = "titlePresent=${!title.isNullOrBlank()},artistPresent=${!artist.isNullOrBlank()},publisher=${MediaCardDiagnosticLogger.sanitize(publisher)}",
         )
         if (title != null) LyriconDataBridge.currentSongName = title
         if (!publisher.isNullOrEmpty()) {
@@ -347,10 +349,10 @@ class RootLyricSink(
                 val ratio = song.calculateChineseRatio()
                 val percentage = String.format(java.util.Locale.US, "%.1f%%", ratio * 100)
                 if (autoIgnoreChinese) {
-                    HookLogger.d("RootLyricSink", "歌曲 ${song.name}（中文占比 $percentage)")
+                    HookLogger.d("RootLyricSink", "歌曲中文占比 $percentage")
                 }
                 if (autoIgnoreChinese && ratio > 0.5f) {
-                    HookLogger.d("RootLyricSink", "歌曲 ${song.name}（中文占比 $percentage），已自动跳过AI翻译")
+                    HookLogger.d("RootLyricSink", "歌曲中文占比 $percentage，已自动跳过AI翻译")
                     return@launch
                 }
                 val skipExisting = prefs.getBoolean(
@@ -367,12 +369,12 @@ class RootLyricSink(
                         it.translation.isNullOrBlank()
                     } == true
                     if (!hasMissingTranslation && !AIPronunciationPolicy.shouldEnrich(song)) {
-                        HookLogger.d("RootLyricSink", "歌曲 ${song.name} 无缺失翻译或发音，跳过AI翻译")
+                        HookLogger.d("RootLyricSink", "无缺失翻译或发音，跳过AI翻译")
                         return@launch
                     }
                 }
                 if (song.lyrics.isNullOrEmpty()) {
-                    HookLogger.d("RootLyricSink", "歌曲 ${song.name} 无歌词，跳过AI翻译")
+                    HookLogger.d("RootLyricSink", "无歌词，跳过AI翻译")
                     return@launch
                 }
                 val translatedSong = AITranslator.translateSongSync(

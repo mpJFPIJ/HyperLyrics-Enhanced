@@ -47,13 +47,12 @@ internal class AITranslationScheduler(
         synchronized(lock) {
             jobs[key]?.let {
                 if (onProgress != null) it.onProgress = onProgress
-                HookLogger.d(TAG, "复用翻译任务: song=${song.name}, key=${key.contentId}")
+                HookLogger.d(TAG, "复用翻译任务")
                 return it.deferred
             }
 
             val job = TranslationJob(
                 key = key,
-                songName = song.name.orEmpty(),
                 configs = configs,
                 song = song,
                 originalLines = originalLines,
@@ -63,7 +62,7 @@ internal class AITranslationScheduler(
             pending.addLast(job)
             HookLogger.d(
                 TAG,
-                "加入翻译队列: song=${job.songName}, pending=${pending.size}, running=$running"
+                "加入翻译队列: pending=${pending.size}, running=$running"
             )
             trimPendingLocked()
             dispatchNextLocked()
@@ -78,7 +77,7 @@ internal class AITranslationScheduler(
                 job.state = TranslationJobState.CANCELLED
                 jobs.remove(job.key, job)
                 job.deferred.complete(null)
-                HookLogger.d(TAG, "取消等待中的翻译任务: song=${job.songName}")
+                HookLogger.d(TAG, "取消等待中的翻译任务")
             }
         }
     }
@@ -144,7 +143,7 @@ internal class AITranslationScheduler(
             dropped.state = TranslationJobState.CANCELLED
             jobs.remove(dropped.key, dropped)
             dropped.deferred.complete(null)
-            HookLogger.w(TAG, "翻译队列已满: action=drop, song=${dropped.songName}")
+            HookLogger.w(TAG, "翻译队列已满: action=drop")
         }
     }
 
@@ -157,7 +156,7 @@ internal class AITranslationScheduler(
             running++
             HookLogger.d(
                 TAG,
-                "启动翻译任务: song=${job.songName}, pending=${pending.size}, running=$running"
+                "启动翻译任务: pending=${pending.size}, running=$running"
             )
             job.coroutineJob = scope.launch { runJob(job) }
         }
@@ -175,7 +174,7 @@ internal class AITranslationScheduler(
                 val saved = cache.saveToDb(
                     job.key.contentId, apiResults, job.song, job.key.ticket,
                 )
-                HookLogger.d(TAG, "翻译任务完成: song=${job.songName}, cached=$saved")
+                HookLogger.d(TAG, "翻译任务完成: cached=$saved")
             }
             job.state = TranslationJobState.COMPLETED
             job.deferred.complete(apiResults)
@@ -185,7 +184,7 @@ internal class AITranslationScheduler(
             throw e
         } catch (e: Exception) {
             job.state = TranslationJobState.COMPLETED
-            HookLogger.e(TAG, "翻译任务失败: song=${job.songName}", e)
+            HookLogger.e(TAG, "翻译任务失败", e)
             job.deferred.complete(null)
         } finally {
             synchronized(lock) {
@@ -199,7 +198,6 @@ internal class AITranslationScheduler(
 
     private data class TranslationJob(
         val key: AiTranslationJobKey,
-        val songName: String,
         val configs: AiTranslationConfigs,
         val song: Song,
         val originalLines: List<String>,

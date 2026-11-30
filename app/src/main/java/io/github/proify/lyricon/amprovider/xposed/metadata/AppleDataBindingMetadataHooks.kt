@@ -515,8 +515,11 @@ internal class AppleDataBindingMetadataHooks(
             ProviderLogger.info(
                 "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
                     "event=data_binding_refresh_targets, contentId=$mediaId, " +
-                    "alias=${alias?.title}/${alias?.artist}/${alias?.album}, " +
-                    "values=${defaultValues?.title}/${defaultValues?.subtitle}, " +
+                    "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                    "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                    "aliasAlbumPresent=${!alias?.album.isNullOrBlank()}, " +
+                    "defaultTitlePresent=${!defaultValues?.title.isNullOrBlank()}, " +
+                    "defaultSubtitlePresent=${!defaultValues?.subtitle.isNullOrBlank()}, " +
                     "directRefs=${bindingRefs[mediaId]?.size ?: 0}, " +
                     "candidates=${bindingCandidates.size}, targets=${targets.size}"
             )
@@ -574,7 +577,8 @@ internal class AppleDataBindingMetadataHooks(
                         "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
                             "event=data_binding_apply_before, contentId=$mediaId, " +
                             "binding=${binding.javaClass.name}@${System.identityHashCode(binding)}, " +
-                            "values=${values?.title}/${values?.subtitle}, " +
+                            "titlePresent=${!values?.title.isNullOrBlank()}, " +
+                            "subtitlePresent=${!values?.subtitle.isNullOrBlank()}, " +
                             "texts=${root?.let(::debugTextSnapshot)}"
                     )
                 }

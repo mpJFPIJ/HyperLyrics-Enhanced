@@ -45,7 +45,11 @@ object OnlineLyricTargeter {
         val rawAppleTtml: String? = null,
         val sourceLyricId: String? = null,
         val sourceLyricSha256: String? = null,
-    )
+    ) {
+        /** A near miss is provisional until its caller checks independent
+         * source/track overlap. Generic clients cannot publish or cache it. */
+        fun verifiedLinesOrNull(): List<LrcLine>? = if (nearMiss == null) lines else null
+    }
 
     suspend fun fetchBestLyric(
         context: Context,
@@ -81,7 +85,7 @@ object OnlineLyricTargeter {
         album = album,
         originalAlbum = originalAlbum,
         collectSourceStatuses = collectSourceStatuses,
-    ).lines
+    ).verifiedLinesOrNull()
 
     suspend fun fetchBestLyricWithNearMiss(
         context: Context,
@@ -140,7 +144,8 @@ object OnlineLyricTargeter {
             } catch (e: Exception) {
                 LogManager.w(
                     "OnlineTargeter",
-                    "获取近失候选歌词异常: 源=${nearMiss.source.javaClass.simpleName}, ${e.message}",
+                    "获取近失候选歌词异常: 源=${nearMiss.source.javaClass.simpleName}, " +
+                        "类型=${e.javaClass.simpleName}",
                 )
                 null
             }
@@ -247,7 +252,8 @@ object OnlineLyricTargeter {
             if (index > 0 && metadata.label == "Apple 内部原名") {
                 LogManager.d(
                     "OnlineTargeter",
-                    "使用 Apple 内部原名重试: ${metadata.title} / ${metadata.artist}"
+                    "使用 Apple 内部原名重试: titlePresent=${metadata.title.isNotEmpty()}, " +
+                        "artistPresent=${metadata.artist.isNotEmpty()}"
                 )
             }
             val outcome = searchSources(
@@ -318,7 +324,7 @@ object OnlineLyricTargeter {
         val fallbackKeyword = if (albumKeyword == null) title else "$title $albumKeyword"
         LogManager.d(
             "OnlineTargeter",
-            "正在搜索: 类型=$metadataLabel, 关键词=\"$keyword\", " +
+            "正在搜索: 类型=$metadataLabel, " +
                 "源顺序=${sources.joinToString { it.javaClass.simpleName }}"
         )
 
@@ -328,8 +334,8 @@ object OnlineLyricTargeter {
         val cleanLocalAlbum = normalizeAlbum(context, album.orEmpty())
         LogManager.d(
             "OnlineTargeter",
-            "专辑比对: 类型=$metadataLabel, 原始专辑=\"$album\", " +
-                "归一化=\"$cleanLocalAlbum\""
+            "专辑比对: 类型=$metadataLabel, " +
+                "albumPresent=${!album.isNullOrBlank()}, normalizedPresent=${cleanLocalAlbum.isNotEmpty()}"
         )
         val featureKeywords = listOf("live", "remastered", "翻唱", "cover")
         val localFeatures = featureKeywords.filter { title.lowercase().contains(it) }
@@ -518,7 +524,7 @@ object OnlineLyricTargeter {
                 LogManager.d(
                     "OnlineTargeter",
                     "候选未命中，使用歌手净化关键词重试: " +
-                        "源=${source.javaClass.simpleName}, 关键词=\"$variantKeyword\"",
+                        "源=${source.javaClass.simpleName}",
                 )
                 val retry = scoreSource(
                     context = context,
@@ -546,7 +552,7 @@ object OnlineLyricTargeter {
             LogManager.d(
                 "OnlineTargeter",
                 "多人署名候选无歌手交集，使用歌曲名+原名专辑降级重试: " +
-                    "源=${source.javaClass.simpleName}, 关键词=\"$fallbackKeyword\"",
+                    "源=${source.javaClass.simpleName}",
             )
             val retry = scoreSource(
                 context = context,
@@ -586,7 +592,7 @@ object OnlineLyricTargeter {
             } catch (e: Exception) {
                 LogManager.w(
                     "OnlineTargeter",
-                    "搜索异常: 源=${source.javaClass.simpleName}, ${e.message}",
+                    "搜索异常: 源=${source.javaClass.simpleName}, 类型=${e.javaClass.simpleName}",
                 )
                 null
             }
@@ -594,7 +600,7 @@ object OnlineLyricTargeter {
         if (results.isNullOrEmpty()) {
             LogManager.d(
                 "OnlineTargeter",
-                "搜索结果为空: 源=${source.javaClass.simpleName}, 关键词=\"$keyword\"",
+                "搜索结果为空: 源=${source.javaClass.simpleName}",
             )
             return SourceAttempt(
                 status = AppleMissingLyricsSourceStatus(
@@ -605,7 +611,7 @@ object OnlineLyricTargeter {
         }
         LogManager.d(
             "OnlineTargeter",
-            "搜索结果: 源=${source.javaClass.simpleName}, 关键词=\"$keyword\", " +
+            "搜索结果: 源=${source.javaClass.simpleName}, " +
                 "数量=${results.size}",
         )
 
@@ -645,7 +651,7 @@ object OnlineLyricTargeter {
 
         LogManager.d(
             "OnlineTargeter",
-            "评分: \"${bestSong?.title}\" - \"${bestSong?.artist}\", 关键词=\"$keyword\", " +
+            "评分: candidatePresent=${bestSong != null}, " +
                 "得分=$localBestScore, 阈值=$PASS_SCORE, 通过=${localBestScore >= PASS_SCORE}",
         )
 
@@ -658,7 +664,8 @@ object OnlineLyricTargeter {
                 } catch (e: Exception) {
                     LogManager.w(
                         "OnlineTargeter",
-                        "获取歌词异常: 源=${source.javaClass.simpleName}, ${e.message}",
+                        "获取歌词异常: 源=${source.javaClass.simpleName}, " +
+                            "类型=${e.javaClass.simpleName}",
                     )
                     null
                 }
@@ -690,7 +697,7 @@ object OnlineLyricTargeter {
                     LogManager.d(
                         "OnlineTargeter",
                         "歌词命中: 类型=$metadataLabel, 源=${source.javaClass.simpleName}, " +
-                            "关键词=\"$keyword\", 得分=$localBestScore, 行数=${list.size}",
+                            "得分=$localBestScore, 行数=${list.size}",
                     )
                     return SourceAttempt(
                         lines = list,

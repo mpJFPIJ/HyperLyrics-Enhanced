@@ -165,4 +165,15 @@ class DiskSongManagerTest {
         assertEquals("new complete record", target.readText())
         assertEquals(listOf("complete.json.gz"), dir.list()?.sorted())
     }
+
+    @Test
+    fun `compressed cache reads are bounded despite a changed file size`() {
+        val file = File(dir, "bounded.json.gz")
+        val bytes = ByteArray(32) { it.toByte() }
+        file.writeBytes(bytes)
+
+        assertTrue(bytes.contentEquals(AppleSongCacheReadLimit.read(file, 32)))
+        assertNull(AppleSongCacheReadLimit.read(file, 31))
+        assertNull(AppleSongCacheReadLimit.read(File(dir, "missing.json.gz"), 32))
+    }
 }

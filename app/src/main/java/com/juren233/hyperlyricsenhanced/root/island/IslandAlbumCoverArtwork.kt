@@ -56,6 +56,7 @@ import kotlin.math.roundToInt
 internal data class ArtworkIdentity(
     val packageName: String,
     val title: String,
+    val cacheKey: String,
 )
 
 internal fun IslandAlbumCoverStyleHooker.resolveArtworkIdentity(
@@ -81,37 +82,46 @@ internal fun IslandAlbumCoverStyleHooker.resolveArtworkIdentity(
     ) {
         return null
     }
-    return ArtworkIdentity(packageName = packageName, title = token.title)
+    return ArtworkIdentity(packageName = packageName, title = token.title, cacheKey = token.cacheKey)
 }
 
 internal fun IslandAlbumCoverStyleHooker.ensureArtworkContinuity(imageView: ImageView, source: String): Boolean {
-    if (imageView.drawable.hasUsableArtworkPixels()) return false
+    if (nativeArtworkProbeOrFalse { imageView.drawable.hasUsableArtworkPixels() }) return false
     val identity = synchronized(artworkIdentityByView) {
         artworkIdentityByView[imageView]
     } ?: return false
-    val bitmap = MediaMetadataHelper.currentCachedArtwork(
-        context = imageView.context,
-        packageName = identity.packageName,
-        expectedTitle = identity.title,
-    ) ?: return false
-    imageView.setImageBitmap(bitmap)
-    if (BuildConfig.DEBUG) {
-        HookLogger.d(
-            IslandAlbumCoverStyleHooker.TAG,
-            "渐变封面复用当前歌曲缓存: source=$source, package=${identity.packageName}, " +
-                "title=${identity.title}, size=${bitmap.width}x${bitmap.height}",
-        )
-    }
-    return true
+    return tryRecoverCurrentArtwork(
+        lookup = {
+            MediaMetadataHelper.currentCachedArtwork(
+                context = imageView.context,
+                packageName = identity.packageName,
+                expectedTitle = identity.title,
+                expectedCacheKey = identity.cacheKey,
+            )
+        },
+        install = { bitmap -> imageView.setImageBitmap(bitmap) },
+        diagnostic = { bitmap ->
+            if (BuildConfig.DEBUG) {
+                HookLogger.d(
+                    IslandAlbumCoverStyleHooker.TAG,
+                    "渐变封面复用当前歌曲缓存: source=$source, package=${identity.packageName}, " +
+                        "title=${identity.title}, size=${bitmap.width}x${bitmap.height}",
+                )
+            }
+        },
+    )
 }
 
 internal fun Drawable?.hasUsableArtworkPixels(): Boolean {
     val drawable = this ?: return false
-    if (drawable !is BitmapDrawable) {
-        return drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0
+    return nativeArtworkProbeOrFalse {
+        if (drawable !is BitmapDrawable) {
+            drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0
+        } else {
+            val bitmap = drawable.bitmap
+            bitmap != null && IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(bitmap)
+        }
     }
-    val bitmap = drawable.bitmap ?: return false
-    return IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(bitmap)
 }
 
 internal fun IslandAlbumCoverStyleHooker.scheduleNativeArtworkCapture(fixIcon: ImageView, dynamicIslandData: Any) {
@@ -122,37 +132,58 @@ internal fun IslandAlbumCoverStyleHooker.scheduleNativeArtworkCapture(fixIcon: I
     val request = artworkCaptureRequests.begin(fixIcon)
     val hostReference = WeakReference(fixIcon)
     CAPTURE_DELAYS_MS.forEach { delayMs ->
-        fixIcon.postDelayed(
-            artworkCaptureRequests.callback(hostReference, request) { target ->
-                val token = MediaMetadataHelper.currentArtworkCaptureToken(
-                    target.context,
-                    packageName,
-                ) ?: return@callback
-                val lyricSong = LyriconDataBridge.currentSong
-                if (IslandSlotContentAssembler.shouldRejectArtworkForTitleMismatch(
-                        lyricTitle = lyricSong?.name
-                            ?: LyriconDataBridge.currentSongName,
-                        mediaTitle = token.title,
-                        lyricArtist = lyricSong?.artist,
-                        mediaArtist = token.artist,
-                        mediaAlbum = token.album,
-                    )
-                ) {
-                    return@callback
-                }
-                val capture = target.drawable.toCaptureBitmap(target) ?: return@callback
-                val cached = MediaMetadataHelper.cacheCapturedArtwork(
-                    context = target.context,
-                    token = token,
-                    bitmap = capture.bitmap,
-                    logger = HookLogger,
+        val callback = artworkCaptureRequests.callback(
+            hostReference,
+            request,
+            onFailure = { failure ->
+                HookLogger.w(IslandAlbumCoverStyleHooker.TAG, "原生封面延迟采集回调失败", failure)
+            },
+        ) { target ->
+            val token = MediaMetadataHelper.currentArtworkCaptureToken(
+                target.context,
+                packageName,
+            ) ?: return@callback
+            val lyricSong = LyriconDataBridge.currentSong
+            if (IslandSlotContentAssembler.shouldRejectArtworkForTitleMismatch(
+                    lyricTitle = lyricSong?.name
+                        ?: LyriconDataBridge.currentSongName,
+                    mediaTitle = token.title,
+                    lyricArtist = lyricSong?.artist,
+                    mediaArtist = token.artist,
+                    mediaAlbum = token.album,
                 )
-                if (!cached && capture.owned) capture.bitmap.recycle()
-                if (cached) {
-                    artworkCaptureRequests.complete(target, request)
+            ) {
+                return@callback
+            }
+            val capture = target.drawable.toCaptureBitmap(target) ?: return@callback
+            publishOwnedCapture(
+                sample = capture.bitmap,
+                owned = capture.owned,
+                publish = { sample ->
+                    MediaMetadataHelper.cacheCapturedArtwork(
+                        context = target.context,
+                        token = token,
+                        bitmap = sample,
+                        logger = HookLogger,
+                    )
+                },
+                complete = { artworkCaptureRequests.complete(target, request) },
+                discard = { sample -> if (!sample.isRecycled) sample.recycle() },
+                reportFailure = { failure ->
+                    HookLogger.w(IslandAlbumCoverStyleHooker.TAG, "原生封面缓存提交/临时位图释放失败", failure)
+                },
+            )
+        }
+        attemptNativeArtworkPost(
+            post = { fixIcon.postDelayed(callback, delayMs) },
+            reportRejected = {
+                if (BuildConfig.DEBUG) {
+                    HookLogger.d(IslandAlbumCoverStyleHooker.TAG, "原生封面采集延迟排队被拒绝: delay=$delayMs")
                 }
             },
-            delayMs,
+            reportFailure = { failure ->
+                HookLogger.w(IslandAlbumCoverStyleHooker.TAG, "原生封面采集延迟排队失败: delay=$delayMs", failure)
+            },
         )
     }
 }
@@ -178,41 +209,37 @@ internal fun Drawable?.toCaptureBitmap(view: ImageView): CapturedBitmap? {
     }
     val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
     val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
+    // Source getter faults must happen before we allocate an owned sample.
+    val oldBounds = runCatching { Rect(drawable.bounds) }.getOrNull() ?: return null
     val bitmap = createBitmap(width, height)
-    val oldBounds = android.graphics.Rect(drawable.bounds)
-    return runCatching {
-        drawable.setBounds(0, 0, width, height)
-        drawable.draw(Canvas(bitmap))
-        bitmap.takeIf{ IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(it) }?.let {
-            CapturedBitmap(it, owned = true)
-        }
-    }.getOrNull().also {
-        drawable.bounds = oldBounds
-        if (it == null) bitmap.recycle()
-    }
+    return captureRestoringSource(
+        capture = {
+            drawable.setBounds(0, 0, width, height)
+            drawable.draw(Canvas(bitmap))
+            bitmap.takeIf { IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(it) }?.let {
+                CapturedBitmap(it, owned = true)
+            }
+        },
+        restore = { drawable.bounds = oldBounds },
+        discard = { if (!bitmap.isRecycled) bitmap.recycle() },
+        reportCleanupFailure = { failure ->
+            HookLogger.w(IslandAlbumCoverStyleHooker.TAG, "原生封面临时位图/源边界恢复失败", failure)
+        },
+    )
 }
 
 internal fun IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(bitmap: Bitmap): Boolean {
     if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
-    return runCatching {
-        val columns = minOf(bitmap.width, 4)
-        val rows = minOf(bitmap.height, 4)
-        repeat(rows) { row ->
-            val y = if (rows == 1) 0 else row * (bitmap.height - 1) / (rows - 1)
-            repeat(columns) { column ->
-                val x = if (columns == 1) 0 else column * (bitmap.width - 1) / (columns - 1)
-                if ((bitmap.getPixel(x, y) ushr 24) != 0) return true
-            }
-        }
-        false
-    }.getOrElse {
-        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-        try {
-            IslandAlbumCoverStyleHooker.hasVisibleArtworkPixels(copy)
-        } finally {
-            copy.recycle()
-        }
-    }
+    return primaryThenCopiedSample(
+        samplePrimary = {
+            hasVisibleSampledPixels(bitmap.width, bitmap.height, bitmap::getPixel)
+        },
+        copy = { bitmap.copy(Bitmap.Config.ARGB_8888, false) },
+        sampleCopy = { copy ->
+            hasVisibleSampledPixels(copy.width, copy.height, copy::getPixel)
+        },
+        releaseCopy = { copy -> if (!copy.isRecycled) copy.recycle() },
+    )
 }
 
 internal data class CapturedBitmap(

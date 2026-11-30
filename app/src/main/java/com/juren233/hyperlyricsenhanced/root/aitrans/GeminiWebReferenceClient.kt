@@ -73,7 +73,7 @@ internal object GeminiWebReferenceClient {
                     return@withContext null
                 }
                 val raw = connection.inputStream.bufferedReader(Charsets.UTF_8).use {
-                    it.readText().take(MAX_RESPONSE_CHARS + 1)
+                    BoundedHttpBodyReader.readPrefix(it, MAX_RESPONSE_CHARS + 1)
                 }
                 if (raw.length > MAX_RESPONSE_CHARS) return@withContext null
                 GeminiWebReferencePolicy.parseGroundedReference(raw).also { reference ->

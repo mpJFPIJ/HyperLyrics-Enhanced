@@ -93,14 +93,14 @@ class AppleWordReadingAlignmentTest {
             assertEquals(listOf("아", "코"), correct?.words?.map { it.hangul })
             assertEquals(false, correct?.approximate)
         }
-        // A Kanji-only residual occupying one actual native word can still
-        // inherit its indivisible word window without a fabricated split.
+        // A single unknown Kanji cell is not proof that the uniquely matched
+        // following 코 was sung by こ rather than that Kanji. Without any
+        // source-indexed span, keep the intact reading line.
         val unknown = AppleNativeReadingProjection.projectForNativeKaraoke(
             original = "愛 こ", appleWords = listOf("愛", "こ"),
             spans = emptyList(), pronunciation = "아이코",
         )
-        assertEquals(listOf("아이", "코"), unknown?.words?.map { it.hangul })
-        assertEquals(true, unknown?.approximate)
+        assertNull(unknown)
     }
 
     @Test fun nativeOrPronunciationSpanCannotBisectASupplementaryHan() {

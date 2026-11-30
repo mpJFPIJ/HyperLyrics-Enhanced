@@ -18,11 +18,18 @@ internal fun releaseAmbientFlowResources(
     cleanupViews: () -> Unit,
     clearStates: () -> Unit,
     shutdownWorker: () -> Unit,
+    onFailure: (Throwable) -> Unit = {},
 ) {
-    invalidateRequests()
-    dispatchCleanup(Runnable {
-        cleanupViews()
-        clearStates()
-    })
-    shutdownWorker()
+    AmbientFlowCleanup.run(
+        actions = listOf(
+            { invalidateRequests() },
+            {
+                dispatchCleanup(Runnable {
+                    AmbientFlowCleanup.run(listOf(cleanupViews, clearStates), onFailure)
+                })
+            },
+            { shutdownWorker() }
+        ),
+        onFailure = onFailure
+    )
 }

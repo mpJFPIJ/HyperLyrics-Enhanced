@@ -3,8 +3,50 @@ package com.juren233.hyperlyricsenhanced.root.aitrans
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class AiCacheClearGateTest {
+    @Test
+    fun `cancelled clear before launch body still releases gate as failed`() = runBlocking {
+        val gate = AiCacheClearGate()
+        gate.beginClear()
+        val finalizer = AiCacheClearFinalizer(gate)
+        val canceledScope = CoroutineScope(Job() + Dispatchers.Default)
+        canceledScope.cancel()
+        val work = canceledScope.launch {
+            try {
+                error("a cancelled scope must not execute the deletion body")
+            } finally {
+                finalizer.finish(success = true)
+            }
+        }
+        work.invokeOnCompletion { finalizer.finish(success = false) }
+        work.join()
+        assertTrue(gate.mayServeCache())
+        assertFalse(gate.mayReadDatabase())
+        // An eventual second completion must never underflow the counter or
+        // reopen the stale database after a failed deletion.
+        finalizer.finish(success = true)
+        assertTrue(gate.mayServeCache())
+        assertFalse(gate.mayReadDatabase())
+    }
+
+    @Test
+    fun `successful clear keeps its outcome when job completion callback runs`() {
+        val gate = AiCacheClearGate()
+        gate.beginClear()
+        val finalizer = AiCacheClearFinalizer(gate)
+        finalizer.finish(success = true)
+        finalizer.finish(success = false)
+        assertTrue(gate.mayServeCache())
+        assertTrue(gate.mayReadDatabase())
+    }
+
     @Test(expected = kotlinx.coroutines.CancellationException::class)
     fun `keyless pronunciation result is cancelled when song deletion overtakes its repair`() {
         val groups = AiCacheGroupEpochs()

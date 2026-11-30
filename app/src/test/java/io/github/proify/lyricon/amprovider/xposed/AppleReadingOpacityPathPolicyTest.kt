@@ -5,6 +5,21 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppleReadingOpacityPathPolicyTest {
+    @Test fun `holder overlay alpha is a full layout group fade including untimed glyphs`() {
+        // Group alpha belongs at the holder overlay Canvas, not in timing
+        // CharacterStyles (which do not exist for unverified syllables).
+        assertEquals(128, AppleReadingOpacityPathPolicy.overlayLayerAlpha(0.5f))
+        assertEquals(0, AppleReadingOpacityPathPolicy.overlayLayerAlpha(0f))
+        assertEquals(255, AppleReadingOpacityPathPolicy.overlayLayerAlpha(1f))
+    }
+
+    @Test fun `unresolved or invalid native ancestor fade remains neutral`() {
+        assertEquals(255, AppleReadingOpacityPathPolicy.overlayLayerAlpha(null))
+        assertEquals(255, AppleReadingOpacityPathPolicy.overlayLayerAlpha(Float.NaN))
+        assertEquals(255, AppleReadingOpacityPathPolicy.overlayLayerAlpha(-0.5f))
+        assertEquals(255, AppleReadingOpacityPathPolicy.overlayLayerAlpha(1.5f))
+    }
+
     @Test fun `outer holder foreground bypasses native flex alpha even when words are unchanged`() {
         // Both word paths are genuine source-to-flex paths. The holder overlay
         // does not inherit the common native Flexbox's half-opacity layer.

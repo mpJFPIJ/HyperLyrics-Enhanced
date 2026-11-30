@@ -41,6 +41,39 @@ class KuwoSourceTest {
 
         assertEquals(listOf("First", "Second"), result?.original?.map(::lineText))
         assertEquals(listOf("第一句"), result?.translated?.map(::lineText))
+        assertEquals(listOf(2_000L), result?.translated?.map { it.start })
+    }
+
+    @Test
+    fun `plain translation pairs with following same time original at start of payload`() {
+        val raw = "[00:02.00]第二句\n[00:02.00]Second"
+        val result = KuwoLyricsParser.toLyricsResult(raw)
+        assertEquals(listOf("Second"), result?.original?.map(::lineText))
+        assertEquals(listOf("第二句"), result?.translated?.map(::lineText))
+        assertEquals(listOf(2_000L), result?.translated?.map { it.start })
+    }
+
+    @Test
+    fun `three same time plain rows preserve translation romanization and source`() {
+        val raw = "[00:02.00]第二句\n[00:02.00]di er ju\n[00:02.00]Second"
+        val result = KuwoLyricsParser.toLyricsResult(raw)
+        assertEquals(listOf("Second"), result?.original?.map(::lineText))
+        assertEquals(listOf("第二句"), result?.translated?.map(::lineText))
+        assertEquals(listOf("di er ju"), result?.romanization?.map(::lineText))
+    }
+
+    @Test
+    fun `lrcx header before first timestamp still counts as lyrics`() {
+        val payload = "[kuwo:26]\n[00:01.000]<1200,0>Hello"
+        assertTrue(KuwoLyricsParser.hasLyrics(payload))
+        assertEquals(listOf("Hello"), KuwoLyricsParser.toLyricsResult(payload)?.original?.map(::lineText))
+    }
+
+    @Test
+    fun `leading indentation accepted by gate also parses as timed lyric`() {
+        val payload = "  [00:01.000]Hello"
+        assertTrue(KuwoLyricsParser.hasLyrics(payload))
+        assertEquals(listOf("Hello"), KuwoLyricsParser.toLyricsResult(payload)?.original?.map(::lineText))
     }
 
     @Test

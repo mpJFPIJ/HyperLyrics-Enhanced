@@ -3,4 +3,6 @@
     <!-- Multi-key AI credentials stay on this device, not in Android cloud backups. -->
     <exclude domain="sharedpref" path="hyperlyricsenhanced_private_ai_credentials.xml" />
     <exclude domain="sharedpref" path="hyperlyricsenhanced_private_diagnostics.xml" />
+    <!-- Debug lyrics/metadata and diagnostic events are device-local, not migration data. -->
+    <exclude domain="file" path="logs/" />
 </full-backup-content>

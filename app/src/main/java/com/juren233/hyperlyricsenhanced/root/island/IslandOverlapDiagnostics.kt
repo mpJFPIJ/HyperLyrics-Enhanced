@@ -17,7 +17,6 @@ import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
 import com.juren233.hyperlyricsenhanced.root.island.view.MaxWidthFrameLayout
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import java.lang.ref.WeakReference
-import java.lang.reflect.Method
 import java.util.WeakHashMap
 
 /**
@@ -41,7 +40,9 @@ internal object IslandOverlapDiagnostics {
     }
 
     private val states = WeakHashMap<ViewGroup, State>()
-    private val resultMethods = WeakHashMap<Class<*>, List<Method>>()
+    private val resultMethods = WeakClassValueCache { type ->
+        IslandDynamicLimitProfile.RESULT_GETTERS.map { type.getMethod(it) }
+    }
 
     /** Called after the module's natural-width pre-measure, before native calculation. */
     fun beforeWidthCalculation(root: ViewGroup) {
@@ -291,11 +292,7 @@ internal object IslandOverlapDiagnostics {
         if (result is Number) return result.toString()
         return runCatching {
             val names = listOf("W", "L", "R", "X", "M", "SW", "SL", "SR", "SX")
-            val getters = synchronized(resultMethods) {
-                resultMethods.getOrPut(result.javaClass) {
-                    IslandDynamicLimitProfile.RESULT_GETTERS.map { result.javaClass.getMethod(it) }
-                }
-            }
+            val getters = resultMethods.valueFor(result.javaClass)
             getters.mapIndexed { index, getter ->
                 "${names[index]}=${(getter.invoke(result) as? Number)?.toInt() ?: "?"}"
             }.joinToString(",")

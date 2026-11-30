@@ -85,7 +85,7 @@ internal class ApplePlaybackMetadataCoordinator(
         hookResolver.resolveClass(AppleMusicHookPoint.LOCAL_MEDIA_PLAYER_CONTROLLER_STATE).target
     }
     private var currentRefresh: PlaybackMetadataRefresh? = null
-    private var currentMediaId: String? = null
+    @Volatile private var currentMediaId: String? = null
 
     fun currentMetadataId(): String? = currentMediaId
 
@@ -186,7 +186,8 @@ internal class ApplePlaybackMetadataCoordinator(
                 MediaMetadataCache.put(publishedMetadata)
                 ProviderLogger.debug(
                     "歌曲元数据已更新：source=$source, id=${publishedMetadata.id}, " +
-                        "queueId=${publishedMetadata.queueId}, 标题=${publishedMetadata.title}"
+                        "queueId=${publishedMetadata.queueId}, " +
+                        "titlePresent=${!publishedMetadata.title.isNullOrBlank()}"
                 )
                 refreshPlaybackMetadata?.let { callback ->
                     currentRefresh = PlaybackMetadataRefresh(mediaId, callback)
@@ -195,9 +196,12 @@ internal class ApplePlaybackMetadataCoordinator(
                 if (BuildConfig.DEBUG) host.logMetadataIdentity(
                     event = "queue_current_published",
                     details = "trigger=$source, previousId=$previousCurrentId, " +
-                        "publishedId=$mediaId, title=${publishedMetadata.title}, " +
-                        "artist=${publishedMetadata.artist}, baseTitle=${metadata.title}, " +
-                        "baseArtist=${metadata.artist}, queueId=${metadata.queueId}, " +
+                        "publishedId=$mediaId, " +
+                        "titlePresent=${!publishedMetadata.title.isNullOrBlank()}, " +
+                        "artistPresent=${!publishedMetadata.artist.isNullOrBlank()}, " +
+                        "baseTitlePresent=${!metadata.title.isNullOrBlank()}, " +
+                        "baseArtistPresent=${!metadata.artist.isNullOrBlank()}, " +
+                        "queueId=${metadata.queueId}, " +
                         "overrideEnabled=$overrideAccountLanguage",
                 )
                 if (
@@ -217,7 +221,8 @@ internal class ApplePlaybackMetadataCoordinator(
                 MediaMetadataCache.put(metadata)
                 ProviderLogger.debug(
                     "歌曲元数据已更新：source=$source, id=${metadata.id}, " +
-                        "queueId=${metadata.queueId}, 标题=${metadata.title}"
+                        "queueId=${metadata.queueId}, " +
+                        "titlePresent=${!metadata.title.isNullOrBlank()}"
                 )
             }
         }.onFailure {
@@ -337,7 +342,8 @@ internal class ApplePlaybackMetadataCoordinator(
         if (BuildConfig.DEBUG) host.logMetadataIdentity(
             event = "current_catalog_resolve_started",
             details = "requestedId=${metadata.id}, selection=$languageSelection, " +
-                "title=${metadata.title}, artist=${metadata.artist}",
+                "titlePresent=${!metadata.title.isNullOrBlank()}, " +
+                "artistPresent=${!metadata.artist.isNullOrBlank()}",
         )
 
         catalogResolver.resolveForContentUiLanguage(
@@ -347,7 +353,10 @@ internal class ApplePlaybackMetadataCoordinator(
             if (BuildConfig.DEBUG) host.logMetadataIdentity(
                 event = "current_catalog_resolve_finished",
                 details = "requestedId=${metadata.id}, selection=$languageSelection, " +
-                    "hit=${alias != null}, resolved=${alias?.title}/${alias?.artist}/${alias?.album}",
+                    "aliasFound=${alias != null}, " +
+                    "resolvedTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                    "resolvedArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                    "resolvedAlbumPresent=${!alias?.album.isNullOrBlank()}",
             )
             if (
                 alias != null &&
@@ -365,8 +374,9 @@ internal class ApplePlaybackMetadataCoordinator(
         reason: String,
     ) {
         ProviderLogger.info(
-            "Apple 原名查询开始: id=${metadata.id}, title=${metadata.title}, " +
-                "artist=${metadata.artist}, reason=$reason"
+            "Apple 原名查询开始: id=${metadata.id}, " +
+                "titlePresent=${!metadata.title.isNullOrBlank()}, " +
+                "artistPresent=${!metadata.artist.isNullOrBlank()}, reason=$reason"
         )
         catalogResolver.resolveOriginalMetadata(
             metadata = metadata,

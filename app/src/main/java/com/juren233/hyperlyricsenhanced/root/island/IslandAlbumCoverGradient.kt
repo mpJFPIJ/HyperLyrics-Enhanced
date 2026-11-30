@@ -40,6 +40,7 @@ import com.juren233.hyperlyricsenhanced.root.mediacard.island.onIslandAlbumIconU
 import com.juren233.hyperlyricsenhanced.root.LyriconDataBridge
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
+import com.juren233.hyperlyricsenhanced.root.utils.RuntimeResourceCleanup
 import com.juren233.hyperlyricsenhanced.lyric.view.line.LyricTextPaintOwner
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.Hooker
@@ -61,14 +62,17 @@ internal fun IslandAlbumCoverStyleHooker.applyGradientCover(
     packageName: String?,
 ) {
     val iconContainer = accessor.iconContainerField.get(holder) as? View ?: return
-    val existingState = IslandAlbumCoverStyleHooker.gradientStates[fixIcon]
+    val existingState = IslandAlbumCoverStyleHooker.gradientStates[fixIcon]?.get()
     if (existingState == null || existingState.iconContainer !== iconContainer) {
-        IslandAlbumCoverStyleHooker.gradientStates.remove(fixIcon)?.let { IslandAlbumCoverStyleHooker.restoreGradientState(it) }
-        IslandAlbumCoverStyleHooker.gradientStates[fixIcon] = GradientCoverState.capture(fixIcon, iconContainer, packageName)
+        IslandAlbumCoverStyleHooker.gradientStates.remove(fixIcon)?.get()
+            ?.let { IslandAlbumCoverStyleHooker.restoreGradientState(it) }
+        val captured = GradientCoverState.capture(fixIcon, iconContainer, packageName)
+        captured.attachToIcon()
+        IslandAlbumCoverStyleHooker.gradientStates[fixIcon] = WeakReference(captured)
     } else {
         existingState.packageName = packageName
     }
-    val state = IslandAlbumCoverStyleHooker.gradientStates[fixIcon] ?: return
+    val state = IslandAlbumCoverStyleHooker.gradientStates[fixIcon]?.get() ?: return
     state.applyLeftContentTextShadow()
     if (fakeContentView != null) {
         // Style the freshly rebound fake holder synchronously. setFixIcon returns on the
@@ -123,17 +127,45 @@ internal fun IslandAlbumCoverStyleHooker.applyGradientCover(
 }
 
 internal fun IslandAlbumCoverStyleHooker.restoreGradientCover(fixIcon: ImageView) {
-    val state = IslandAlbumCoverStyleHooker.gradientStates.remove(fixIcon) ?: return
+    val state = IslandAlbumCoverStyleHooker.gradientStates[fixIcon]?.get() ?: return
     IslandAlbumCoverStyleHooker.restoreGradientState(state)
+    if (IslandAlbumCoverStyleHooker.gradientStates[fixIcon]?.get() === state) {
+        IslandAlbumCoverStyleHooker.gradientStates.remove(fixIcon)
+    }
 }
 
 internal fun IslandAlbumCoverStyleHooker.restoreAllGradientCovers() {
-    IslandAlbumCoverStyleHooker.gradientStates.values.toList().forEach { IslandAlbumCoverStyleHooker.restoreGradientState(it) }
-    IslandAlbumCoverStyleHooker.gradientStates.clear()
+    val snapshot = synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
+        IslandAlbumCoverStyleHooker.gradientStates.mapNotNull { (icon, reference) ->
+            reference.get()?.let { state -> icon to state }
+        }
+    }
+    val retirement = RuntimeResourceCleanup()
+    snapshot.forEach { (icon, state) ->
+        var restored = false
+        retirement.attempt("island gradient cover") {
+            IslandAlbumCoverStyleHooker.restoreGradientState(state)
+            restored = true
+        }
+        if (restored) synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
+            if (IslandAlbumCoverStyleHooker.gradientStates[icon]?.get() === state) {
+                IslandAlbumCoverStyleHooker.gradientStates.remove(icon)
+            }
+        }
+    }
+    // Retain failed weak owners for a later cleanup retry; only retire dead
+    // references and successfully restored states in this pass.
+    synchronized(IslandAlbumCoverStyleHooker.gradientStates) {
+        IslandAlbumCoverStyleHooker.gradientStates.entries.removeAll { it.value.get() == null }
+    }
+    retirement.throwIfFailed()
 }
 
 internal fun IslandAlbumCoverStyleHooker.restoreGradientState(state: GradientCoverState) {
-    state.removePreDrawObserver()
+    // Stop pending geometry re-application without dropping the native View's
+    // strong state anchor until every restoration setter has succeeded.
+    // A failed setter must leave the weak registry's retry owner alive.
+    state.suspendLayoutForRestore()
     state.restoreLeftContentTextShadow()
     EmbeddedIslandAlbumCoverController.restoreForSource(state.fixIcon)
     state.iconContainer.translationX = state.originalIconContainerTranslationX
@@ -185,7 +217,7 @@ internal fun IslandAlbumCoverStyleHooker.restoreGradientState(state: GradientCov
         }
         state.iconContainer.layoutParams = iconLp
     }
-
+    state.detachFromIcon()
 }
 
 internal fun GradientCoverState.applyLayout(

@@ -91,7 +91,7 @@ internal fun AppleDataBindingMetadataHooks.invalidateOverwrittenAlias(binding: A
         ProviderLogger.info(
             "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
                 "event=data_binding_alias_invalidated, contentId=$mediaId, " +
-                "rendered=$renderedTexts"
+                "renderedTextCount=${renderedTexts.size}"
         )
     }
 }
@@ -289,4 +289,4 @@ internal fun AppleDataBindingMetadataHooks.dataBindingRenderedTexts(root: View):
 }
 
 internal fun AppleDataBindingMetadataHooks.debugTextSnapshot(root: View): String =
-    dataBindingRenderedTexts(root).joinToString(prefix = "[", postfix = "]")
+    "renderedTextCount=${dataBindingRenderedTexts(root).size}"

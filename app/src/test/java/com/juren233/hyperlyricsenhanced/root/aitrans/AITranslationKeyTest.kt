@@ -9,6 +9,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AITranslationKeyTest {
+    @Test fun metadataLineBreaksCannotForgeAnotherSongsCacheIdentity() {
+        val lyrics = listOf("same lyric")
+        val a = Song(name = "A", artist = "X\nartist=Y")
+        val b = Song(name = "A\nartist=X", artist = "Y")
+        assertNotEquals(
+            AITranslationKey.pronunciation(a, lyrics),
+            AITranslationKey.pronunciation(b, lyrics),
+        )
+        val config = AiTranslationConfigs(targetLanguage = "한국어")
+        assertNotEquals(
+            AITranslationKey.calculate(config, a, lyrics),
+            AITranslationKey.calculate(config, b, lyrics),
+        )
+    }
+
+    @Test fun malformedUtf16DoesNotAliasReplacementCharacterInOfflineCache() {
+        val song = Song(name = "Song", artist = "Singer")
+        assertNotEquals(
+            AITranslationKey.pronunciation(song, listOf("bad\uD800")),
+            AITranslationKey.pronunciation(song, listOf("bad\uFFFD")),
+        )
+        assertNotEquals(
+            AITranslationKey.pronunciation(song.copy(name = "bad\uD800"), listOf("ok")),
+            AITranslationKey.pronunciation(song.copy(name = "bad\uFFFD"), listOf("ok")),
+        )
+    }
+
     @Test fun lineBreaksInsideLyricsCannotImpersonateAdditionalSongRows() {
         val song = Song(name = "mixed track", artist = "performer")
         val configs = AiTranslationConfigs(targetLanguage = "한국어")

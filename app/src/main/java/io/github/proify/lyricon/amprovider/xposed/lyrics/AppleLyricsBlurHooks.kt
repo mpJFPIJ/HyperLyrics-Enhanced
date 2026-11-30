@@ -581,6 +581,29 @@ internal class AppleLyricsBlurHooks(
         }, delay)
     }
 
+    /** A new, offscreen row can be ready while the previous row's automatic
+     * scroll is still inside its four-second cooldown. Without one expiry
+     * callback there may be no further RecyclerView event to try it again.
+     * Every live owner/visibility/drag guard is rechecked on delivery. */
+    private fun scheduleAppleLyricsFollowCooldownRecheck(
+        recyclerView: View,
+        pending: AppleLyricsFollowRecheck,
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+    ) {
+        val delay = AppleLyricsFollowRecheckPolicy.queueCooldownRecheck(
+            pending, nowMs, lastRecoveryAtMs,
+        ) ?: return
+        recyclerView.postDelayed({
+            AppleLyricsFollowRecheckPolicy.onCooldownRecheckDelivered(
+                pending, SystemClock.elapsedRealtime(),
+            )
+            if (blurState.runtimeStateOrNull(recyclerView)?.pendingNativeFollowCheck === pending) {
+                maybeRecoverAppleLyricsNativeFollow(recyclerView)
+            }
+        }, delay)
+    }
+
     private fun scheduleAppleLyricsDispatchedFollowConfirmation(
         recyclerView: View,
         pending: AppleLyricsFollowRecheck,
@@ -670,29 +693,56 @@ internal class AppleLyricsBlurHooks(
                 recyclerView,
             )
         }
-        AppleLyricUiRuntimeProbe.record(
-            "native_follow_offscreen_candidate",
+        AppleLyricUiRuntimeProbe.recordLazy(
+            "native_follow_offscreen_candidate", recyclerView,
+        ) {
+            val cooldownMs = AppleLyricsFollowRecoveryPolicy.cooldownRemainingMs(
+                now, state.lastFollowRecoveryAtMs,
+            ) ?: 0L
             "active=${active.sorted()} visible=${visible.sorted()} " +
-                "scrollState=$scrollState playbackMs=${appleLyricsCurrentPlaybackPositionMs() ?: -1}",
-        )
+                "scrollState=$scrollState playbackMs=${appleLyricsCurrentPlaybackPositionMs() ?: -1} " +
+                // The rootless receiver cannot inspect private/native logs.
+                // Preserve only counts and whether a REAL native focus was
+                // verified; never export raw row sets or playback positions.
+                "activeCount=${active.size} visibleCount=${visible.size} " +
+                "verifiedRowKnown=${if (targetPosition != null) 1 else 0} " +
+                "cooldown_ms=$cooldownMs"
+        }
         // A successful native method invocation is still waiting for the
         // host's visual result. Do not force another recenter on this same
         // row merely because the cooldown expired during later callbacks.
         if (!AppleLyricsFollowRecheckPolicy.mayDispatchFollow(pending)) return
         // Unknown focus during native overlap is not a license to scroll to
         // the greatest adapter position (which can still be the future row).
-        if (targetPosition == null) return
+        if (targetPosition == null) {
+            // An Exo clock window can be temporarily stale during native
+            // overlap even after the active set itself settled. Check the
+            // exact same owner a few more times; never invent a focus row.
+            scheduleAppleLyricsTransientFollowRecheck(recyclerView, pending, now)
+            return
+        }
+        val playbackActive = playbackHooks().isPlaying()
         val eligible = AppleLyricsFollowRecoveryPolicy.shouldRecover(
             active = active,
             visible = visible,
             scrollState = scrollState,
             suspendedForBrowse = state.suspendedForScroll,
-            playing = playbackHooks().isPlaying(),
+            playing = playbackActive,
             nowMs = now,
             lastRecoveryAtMs = state.lastFollowRecoveryAtMs,
             focusTarget = targetPosition,
         )
-        if (!eligible) return
+        if (!eligible) {
+            if (playbackActive && targetPosition in active && targetPosition !in visible) {
+                // Other recovery conditions already passed above. This row
+                // is blocked solely by the earlier row's cooldown; retry
+                // once at expiry, preserving native drag and focus ownership.
+                scheduleAppleLyricsFollowCooldownRecheck(
+                    recyclerView, pending, now, state.lastFollowRecoveryAtMs,
+                )
+            }
+            return
+        }
         val manager = runCatching {
             AppleReflection.call(recyclerView, "getLayoutManager")
         }.getOrNull() ?: run {
@@ -722,11 +772,17 @@ internal class AppleLyricsBlurHooks(
                 pending, targetPosition, now,
             )
             scheduleAppleLyricsDispatchedFollowConfirmation(recyclerView, pending)
-            AppleLyricUiRuntimeProbe.record(
-                "native_follow_recovery_requested",
-                "target=$targetPosition method=$method playbackMs=" +
-                    "${appleLyricsCurrentPlaybackPositionMs() ?: -1}",
-            )
+            AppleLyricUiRuntimeProbe.recordLazy(
+                "native_follow_recovery_requested", recyclerView,
+            ) {
+                // A non-null reflected host method means the scroll request
+                // was invoked, not that the row became visible. Export a
+                // bounded numeric target for correlation with the separate
+                // visual confirmation; keep method names and the Exo clock
+                // out of rootless IPC and out of RELEASE work entirely.
+                "position=$targetPosition activeCount=${active.size} " +
+                    "visibleCount=${visible.size} verifiedRowKnown=1"
+            }
         }
     }
 

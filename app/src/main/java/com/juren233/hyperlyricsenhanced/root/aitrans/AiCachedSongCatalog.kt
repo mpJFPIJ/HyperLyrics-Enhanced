@@ -32,8 +32,7 @@ internal object AiCachedSongCatalog {
     /** Independent of provider song IDs and AI model, but distinct for different lyric bodies. */
     fun groupId(title: String?, artist: String?, lines: List<String>): String {
         val input = buildString {
-            append("title=").appendLine(title.orEmpty())
-            append("artist=").appendLine(artist.orEmpty())
+            appendSongIdentity(title, artist)
             appendLyricRows(lines)
         }
         val hash = MessageDigest.getInstance("SHA-256")

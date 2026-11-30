@@ -7,6 +7,100 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticPrivacyPolicyTest {
+    @Test fun acceptedSeekWakeCountsReachRootlessTraceWithoutLyricIdentity() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_seek_wake", build = "12345",
+            details = "tracked=4 woken=2 songId=PRIVATE_SONG lyrics=PRIVATE_JAPANESE",
+        )!!
+        assertEquals("stage=linewide_seek_wake build=12345 tracked=4 woken=2", safe)
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun rootlessNativeFollowOffscreenProbeExportsCountsButNoRowSetsOrClock() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "native_follow_offscreen_candidate", build = "12345",
+            details = "active=[8, 9] visible=[2, 3] scrollState=0 " +
+                "playbackMs=88000 activeCount=2 visibleCount=2 " +
+                "verifiedRowKnown=1 cooldown_ms=2750 songId=PRIVATE_SONG",
+        )!!
+        assertTrue(safe.contains("activeCount=2"))
+        assertTrue(safe.contains("visibleCount=2"))
+        assertTrue(safe.contains("verifiedRowKnown=1"))
+        assertTrue(safe.contains("cooldown_ms=2750"))
+        assertFalse(safe.contains("active=["))
+        assertFalse(safe.contains("visible=["))
+        assertFalse(safe.contains("playbackMs="))
+        assertFalse(safe.contains("PRIVATE"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun koreanMeaningOwnerTransitionsAndNativeAlphaTakeoversRemainNumericAndPrivate() {
+        val transition = AppleUiTraceTransportPolicy.encode(
+            stage = "translation_painter_active", build = "12345",
+            details = "foregroundReady=1 nativeVisible=0 foregroundVisible=1 " +
+                "meaningCells=3 lyrics=PRIVATE_JAPANESE translation=PRIVATE_KOREAN " +
+                "songId=PRIVATE_SONG token=PRIVATE_TOKEN",
+        )!!
+        assertTrue(transition.contains("foregroundReady=1"))
+        assertTrue(transition.contains("nativeVisible=0"))
+        assertTrue(transition.contains("foregroundVisible=1"))
+        assertTrue(transition.contains("meaningCells=3"))
+        assertFalse(transition.contains("PRIVATE"))
+        assertEquals(transition, AppleUiTraceTransportPolicy.accept(transition))
+
+        val reclaimed = AppleUiTraceTransportPolicy.encode(
+            stage = "meaning_native_alpha_takeover", build = "12345",
+            details = "nativeAlphaReclaims=2 meaningCells=3 foregroundReady=1 " +
+                "runtimeView=PRIVATE_VIEW lyrics=PRIVATE_MEANING",
+        )!!
+        assertTrue(reclaimed.contains("nativeAlphaReclaims=2"))
+        assertTrue(reclaimed.contains("meaningCells=3"))
+        assertFalse(reclaimed.contains("PRIVATE"))
+        assertEquals(reclaimed, AppleUiTraceTransportPolicy.accept(reclaimed))
+    }
+
+    @Test fun lateMeaningGetterAndSkippedRebindExportOnlyNumericEvidence() {
+        val getter = AppleUiTraceTransportPolicy.encode(
+            stage = "meaning_getter_wake", build = "12345",
+            details = "knownAdapterRows=1 lyrics=PRIVATE_JAPANESE songId=PRIVATE_SONG",
+        )!!
+        val skipped = AppleUiTraceTransportPolicy.encode(
+            stage = "meaning_late_rebind_skipped", build = "12345",
+            details = "attempt=2 rowBound=0 translation=PRIVATE_KOREAN",
+        )!!
+        val restored = AppleUiTraceTransportPolicy.encode(
+            stage = "meaning_unscoped_owner_restored", build = "12345",
+            details = "knownAdapterRows=1 lyrics=PRIVATE_JAPANESE",
+        )!!
+        assertTrue(getter.contains("knownAdapterRows=1"))
+        assertTrue(skipped.contains("attempt=2 rowBound=0"))
+        assertTrue(restored.contains("knownAdapterRows=1"))
+        assertFalse(getter.contains("PRIVATE"))
+        assertFalse(skipped.contains("PRIVATE"))
+        assertFalse(restored.contains("PRIVATE"))
+        assertEquals(getter, AppleUiTraceTransportPolicy.accept(getter))
+        assertEquals(skipped, AppleUiTraceTransportPolicy.accept(skipped))
+        assertEquals(restored, AppleUiTraceTransportPolicy.accept(restored))
+    }
+
+    @Test fun unresolvedKoreanMeaningFocusPreservesOnlyCountsAndCauseCode() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "meaning_focus_unresolved", build = "12345",
+            details = "sample=5 ownerDecision=4 attachedRows=3 activeCount=2 " +
+                "timedCandidates=1 paintOwnedCandidates=2 verifiedRowKnown=1 " +
+                "knownAdapterRows=3 position=17 " +
+                "lyrics=PRIVATE_JAPANESE meaning=PRIVATE_KOREAN songId=PRIVATE_SONG",
+        )!!
+        assertTrue(safe.contains("ownerDecision=4"))
+        assertTrue(safe.contains("timedCandidates=1"))
+        assertTrue(safe.contains("paintOwnedCandidates=2"))
+        assertTrue(safe.contains("verifiedRowKnown=1"))
+        assertTrue(safe.contains("knownAdapterRows=3"))
+        assertTrue(safe.contains("position=17"))
+        assertFalse(safe.contains("PRIVATE"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
     @Test fun nativeLyricGeometrySurvivesPrivateUploadWithoutTextOrCredentials() {
         val sanitized = DiagnosticPrivacyPolicy.event(
             "11-24 23:05:13.143", "xposed",
@@ -175,6 +269,157 @@ class DiagnosticPrivacyPolicyTest {
         assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
     }
 
+    @Test fun nativeGradientMaskProbeKeepsOnlyBoundedLayoutCounts() {
+        // The source holder's actual mask must be diagnosed without sending
+        // a line, a view identifier or a sampled song name from NPatch.
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_gradient_mask", build = "12345",
+            details = "sample=2 nativeCells=4 injectedReadingRows=3 " +
+                "hostFlexRows=7 nativeOnlyFlexRows=4 readingLines=4 maxSourceLines=2 " +
+                "nativeMaskEntries=6 maskAvailable=1 " +
+                "maskRectCount=6 maskEdgeInkCells=2 " +
+                "maskMeasuredCells=3 maskGeometryComplete=0 " +
+                "maskLineEdgeRows=1 maskLineGeometryComplete=1 " +
+                "lyrics=SECRET_JAPANESE reading=SECRET_HANGUL",
+        )!!
+        assertEquals(
+            "stage=linewide_host_gradient_mask build=12345 sample=2 " +
+                "nativeCells=4 injectedReadingRows=3 hostFlexRows=7 " +
+                "nativeOnlyFlexRows=4 nativeMaskEntries=6 " +
+                "maskRectCount=6 maskEdgeInkCells=2 maskGeometryComplete=0 " +
+                "maskLineEdgeRows=1 maskLineGeometryComplete=1",
+            safe,
+        )
+        assertFalse(safe.contains("SECRET"))
+        assertFalse(safe.contains("maxSourceLines"))
+        assertFalse(safe.contains("maskAvailable"))
+        assertFalse(safe.contains("maskMeasuredCells"))
+        assertFalse(safe.contains("readingLines"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun nativeMaskCacheKeyTraceExportsOnlyAggregateCounts() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_mask_cache_keys", build = "12345",
+            details = "sample=3 flexLineKeys=4 topCacheKeys=3 bottomCacheKeys=2 " +
+                "orphanTopKeys=1 orphanBottomKeys=0 unpairedMaskKeys=1 " +
+                "cacheKeyComplete=1 rawMaskKey=813 lyric=PRIVATE_JAPANESE " +
+                "reading=PRIVATE_HANGUL song=PRIVATE_ID",
+        )!!
+        assertEquals(
+            "stage=linewide_host_mask_cache_keys build=12345 sample=3 " +
+                "flexLineKeys=4 topCacheKeys=3 bottomCacheKeys=2 " +
+                "orphanTopKeys=1 orphanBottomKeys=0 unpairedMaskKeys=1 " +
+                "cacheKeyComplete=1",
+            safe,
+        )
+        assertFalse(safe.contains("PRIVATE"))
+        assertFalse(safe.contains("rawMaskKey"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun nativeMaskProbeClassIsOneNumericPrivacySafeField() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_mask_cache_keys", build = "12345",
+            details = "sample=8 probeClass=0 flexLineKeys=1 topCacheKeys=1 " +
+                "bottomCacheKeys=0 cacheKeyComplete=1 " +
+                "sourceText=PRIVATE_JAPANESE rowId=PRIVATE_ID",
+        )!!
+        assertEquals(
+            "stage=linewide_host_mask_cache_keys build=12345 sample=8 " +
+                "probeClass=0 flexLineKeys=1 topCacheKeys=1 " +
+                "bottomCacheKeys=0 cacheKeyComplete=1",
+            safe,
+        )
+        assertFalse(safe.contains("PRIVATE"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun immutableNativeMaskTraceContainsNoConstructorCoordinatesOrActualKeys() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_mask_immutable", build = "12345",
+            details = "sample=5 liveFlexLines=4 topStoredMasks=3 bottomStoredMasks=2 " +
+                "comparedTopMasks=2 comparedBottomMasks=1 " +
+                "topEdgeMismatch=1 bottomEdgeMismatch=0 incomparableMasks=2 " +
+                "immutableComplete=1 cacheKey=491 rectTop=83 maskA=140 " +
+                "readingTop=-83 nativeMaskEntries=99 " +
+                "lyrics=SECRET_JAPANESE reading=SECRET_HANGUL song=SECRET_ID",
+        )!!
+        assertEquals(
+            "stage=linewide_host_mask_immutable build=12345 sample=5 " +
+                "liveFlexLines=4 topStoredMasks=3 bottomStoredMasks=2 " +
+                "comparedTopMasks=2 comparedBottomMasks=1 " +
+                "topEdgeMismatch=1 bottomEdgeMismatch=0 incomparableMasks=2 " +
+                "immutableComplete=1",
+            safe,
+        )
+        assertFalse(safe.contains("SECRET"))
+        assertFalse(safe.contains("cacheKey="))
+        assertFalse(safe.contains("rectTop="))
+        assertFalse(safe.contains("maskA="))
+        // Some geometry field names are globally safe for *other* stages,
+        // but constructor-level snapshots must never inherit that policy.
+        assertFalse(safe.contains("readingTop="))
+        assertFalse(safe.contains("nativeMaskEntries="))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun drawRectMaskTraceExcludesRealCoordinatesEvenIfGloballyAllowed() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_mask_rect_state", build = "12345",
+            details = "sample=3 maskRectTopEntries=2 maskRectBottomEntries=1 " +
+                "maskRectCleanCompared=2 maskRectDirty=1 maskRectMismatch=1 " +
+                "maskRectEmpty=0 maskRectUnresolved=0 " +
+                "maskRectComplete=0 maskLayerActive=1 " +
+                "readingTop=-93 inkTop=-22 maskLeft=4 maskBottom=100 " +
+                "lyrics=SECRET_JAPANESE song=SECRET_ID",
+        )!!
+        assertEquals(
+            "stage=linewide_host_mask_rect_state build=12345 sample=3 " +
+                "maskRectTopEntries=2 maskRectBottomEntries=1 " +
+                "maskRectCleanCompared=2 maskRectDirty=1 maskRectMismatch=1 " +
+                "maskRectEmpty=0 maskRectUnresolved=0 " +
+                "maskRectComplete=0 maskLayerActive=1",
+            safe,
+        )
+        assertFalse(safe.contains("SECRET"))
+        assertFalse(safe.contains("readingTop="))
+        assertFalse(safe.contains("inkTop="))
+        assertFalse(safe.contains("maskLeft="))
+        assertFalse(safe.contains("maskBottom="))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun maskCompositionStageRetainsOnlyTenAggregateFieldsAndNoRawPaint() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_host_mask_composition", build = "12345",
+            details = "sample=5 compTopEntries=3 compBottomEntries=2 " +
+                "compDrawableRects=4 compOverlapPairs=3 " +
+                "compTranslucentRects=2 compTranslucentPairs=1 " +
+                "compDirtyEntries=1 compMissingShaders=0 " +
+                "compStopAnomalies=0 compComplete=0 " +
+                "readingTop=-93 inkBottom=160 nativeMaskEntries=99 " +
+                "alphaColor=1234456 maskLeft=40 maskRight=60 " +
+                "lyrics=SECRET_JAPANESE reading=SECRET_HANGUL song=SECRET_ID",
+        )!!
+        assertEquals(
+            "stage=linewide_host_mask_composition build=12345 sample=5 " +
+                "compTopEntries=3 compBottomEntries=2 " +
+                "compDrawableRects=4 compOverlapPairs=3 " +
+                "compTranslucentRects=2 compTranslucentPairs=1 " +
+                "compDirtyEntries=1 compMissingShaders=0 " +
+                "compStopAnomalies=0 compComplete=0",
+            safe,
+        )
+        assertFalse(safe.contains("readingTop="))
+        assertFalse(safe.contains("inkBottom="))
+        assertFalse(safe.contains("nativeMaskEntries="))
+        assertFalse(safe.contains("alphaColor="))
+        assertFalse(safe.contains("maskLeft="))
+        assertFalse(safe.contains("SECRET"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
     @Test fun allTranslationFragmentInkBoundsUseTheSamePrivateClipTransport() {
         val safe = AppleUiTraceTransportPolicy.encode(
             stage = "meaning_paint_clip", build = "12345",
@@ -256,6 +501,42 @@ class DiagnosticPrivacyPolicyTest {
         assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
     }
 
+    @Test fun sourceToSoundClockCoverageCanBeTriagedWithoutExportingLyrics() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_timing_coverage", build = "12345",
+            details = "sample=3 sourceCells=5 visualRows=4 timingVariants=2 " +
+                "timingSyllables=18 timingWordMin=5 timingGroupMax=4 " +
+                "timingCoarseVariants=1 timingMissingMax=9 " +
+                "sourceText=PRIVATE_JAPANESE pronunciation=PRIVATE_HANGUL " +
+                "apiKey=PRIVATE_SECRET songId=PRIVATE_SONG",
+        )!!
+        assertEquals(
+            "stage=linewide_timing_coverage build=12345 sample=3 " +
+                "sourceCells=5 visualRows=4 timingVariants=2 " +
+                "timingSyllables=18 timingWordMin=5 timingGroupMax=4 " +
+                "timingCoarseVariants=1 timingMissingMax=9",
+            safe,
+        )
+        assertFalse(safe.contains("PRIVATE"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
+    @Test fun scrollViewportOwnershipRejectReasonsContainNoSongOrRowContents() {
+        val safe = AppleUiTraceTransportPolicy.encode(
+            stage = "scroll_viewport_owner_bind", build = "12345",
+            details = "sample=5 ownerDecision=2 attachedRows=7 " +
+                "songId=PRIVATE_SONG rowText=PRIVATE_JAPANESE " +
+                "adapterIdentity=PRIVATE_HOST",
+        )!!
+        assertEquals(
+            "stage=scroll_viewport_owner_bind build=12345 sample=5 " +
+                "ownerDecision=2 attachedRows=7",
+            safe,
+        )
+        assertFalse(safe.contains("PRIVATE"))
+        assertEquals(safe, AppleUiTraceTransportPolicy.accept(safe))
+    }
+
     @Test fun multiChildInternalWrapEvidenceSurvivesRootlessTraceWithoutUserLyrics() {
         val safe = AppleUiTraceTransportPolicy.encode(
             stage = "linewide_multiwrap_geometry", build = "12345",
@@ -308,6 +589,34 @@ class DiagnosticPrivacyPolicyTest {
         assertEquals(event, AppleUiTraceTransportPolicy.accept(event))
     }
 
+    @Test fun acceptedPeerSharedInternalWrapReportsOnlyCountsNotLyricLetters() {
+        // A successful flex interleave can still contain a native TextView
+        // with multiple internal Layout lines. Distinguish this measurable
+        // state from a failed projection without shipping word contents.
+        val encoded = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_visual_rows_interleaved", build = "12345",
+            details = "sourceCells=4 visualRows=2 nativeWrappedCells=1 " +
+                "wrappedWithPeers=1 additionalNativeSoftLines=2 " +
+                "sourceText=PRIVATE_JAPANESE reading=PRIVATE_HANGUL",
+        )!!
+        assertTrue(encoded.contains("nativeWrappedCells=1"))
+        assertTrue(encoded.contains("wrappedWithPeers=1"))
+        assertTrue(encoded.contains("additionalNativeSoftLines=2"))
+        assertFalse(encoded.contains("PRIVATE"))
+        assertEquals(encoded, AppleUiTraceTransportPolicy.accept(encoded))
+        // A separate bounded stage must remain observable if the common
+        // interleaved-row stage already spent its ordinary sample budget.
+        val rare = AppleUiTraceTransportPolicy.encode(
+            stage = "linewide_verified_native_wrap", build = "12345",
+            details = "sample=1 sourceCells=4 visualRows=2 nativeWrappedCells=1 " +
+                "wrappedWithPeers=1 additionalNativeSoftLines=2 " +
+                "original=PRIVATE_JAPANESE",
+        )!!
+        assertTrue(rare.contains("wrappedWithPeers=1"))
+        assertFalse(rare.contains("PRIVATE"))
+        assertEquals(rare, AppleUiTraceTransportPolicy.accept(rare))
+    }
+
     @Test fun rareTerminalWrapUsesAnIndependentPrivacyBoundedDiagnosticStage() {
         // Ordinary visual-row samples can exhaust their stage budget before
         // a rare internally wrapped terminal cell first appears.
@@ -321,6 +630,24 @@ class DiagnosticPrivacyPolicyTest {
                 "sourceCells=3 visualRows=2 terminalWrappedCell=1",
             event,
         )
+        assertEquals(event, AppleUiTraceTransportPolicy.accept(event))
+    }
+
+    @Test fun nativePronunciationKeyFailuresExposeCountsButNeverWordIdentifiersOrLyrics() {
+        val event = AppleUiTraceTransportPolicy.encode(
+            stage = "native_word_key_ambiguous_fallback", build = "12345",
+            details = "nativeCells=5 enumeratedCells=4 missingNativeKeys=1 " +
+                "duplicateNativeKeys=1 alignedWordRows=4 " +
+                "sourceText=PRIVATE_JAPANESE wordId=42 songId=PRIVATE_SONG",
+        )!!
+        assertEquals(
+            "stage=native_word_key_ambiguous_fallback build=12345 " +
+                "nativeCells=5 enumeratedCells=4 missingNativeKeys=1 " +
+                "duplicateNativeKeys=1 alignedWordRows=4",
+            event,
+        )
+        assertFalse(event.contains("PRIVATE"))
+        assertFalse(event.contains("wordId"))
         assertEquals(event, AppleUiTraceTransportPolicy.accept(event))
     }
 }

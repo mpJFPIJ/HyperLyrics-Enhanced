@@ -21,14 +21,17 @@ internal object IslandProbeUtils {
 
     fun extractMediaIslandInfo(data: Any?): MediaIslandInfo? {
         val extras = extractExtras(data) ?: return null
-        val pkgName = extras.getString("miui.pkg.name").orEmpty()
-        if (pkgName.isEmpty()) return null
+        val pkgName = safeMediaIslandPackageName { extras.getString("miui.pkg.name") }
+            ?: return null
         if (!hasMediaPendingIntent(extras)) return null
 
         return MediaIslandInfo(
             packageName = pkgName
         )
     }
+
+    internal fun safeMediaIslandPackageName(read: () -> String?): String? =
+        runCatching { read()?.takeIf(String::isNotBlank) }.getOrNull()
 
     fun isMediaIsland(data: Any?): Boolean {
         val extras = extractExtras(data) ?: return false

@@ -10,9 +10,10 @@ import com.juren233.hyperlyricsenhanced.ui.page.log.LogEntry
 import com.juren233.hyperlyricsenhanced.common.UIConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
+import java.io.IOException
 import java.io.File
-import java.io.InputStreamReader
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.io.RandomAccessFile
 import java.io.Writer
 import java.text.SimpleDateFormat
@@ -31,6 +32,8 @@ object LogManager : HyperLogger {
     private const val MAX_DISPLAY_TOTAL_CHARS = 4 * 1024 * 1024
     private const val MAX_DISPLAY_ENTRIES = 2_000
     private const val MAX_XPOSED_SOURCE_BYTES = 16 * 1024 * 1024L
+    private const val ROOT_DISCOVERY_TIMEOUT_MS = 5_000L
+    private const val ROOT_LOG_TIMEOUT_MS = 30_000L
     private const val TRUNCATION_MARKER = "\n... [truncated]"
 
     private val lock = ReentrantReadWriteLock()
@@ -226,29 +229,42 @@ object LogManager : HyperLogger {
 
     private fun exportXposedLogs(context: Context, selectedLevel: String, writer: Writer): Int {
         val source = findXposedLogFiles(context)
-        val process = Runtime.getRuntime().exec(
-            arrayOf("su", "-c", buildXposedSourceCommand(source.files))
-        )
+        // The export is committed only after the root process has exited
+        // successfully. A timed-out reader must never keep writing to the
+        // caller's SAF stream after this method reports an error.
+        val staged = File.createTempFile("xposed-export-", ".tmp", context.cacheDir)
+        // Open the file BEFORE the worker starts. If the child times out
+        // before its reader thread is scheduled, a late callback must never
+        // recreate this sensitive pathname after `finally` deleted it.
+        val stagedStream = try {
+            FileOutputStream(staged)
+        } catch (failure: Exception) {
+            staged.delete()
+            throw failure
+        }
         try {
-            val exportedEntries = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                LogExportStream.copyXposedLogs(
-                    reader = reader,
-                    selectedLevel = selectedLevel,
-                    cacheDir = context.cacheDir,
-                    writer = writer
-                )
+            val process = Runtime.getRuntime().exec(
+                arrayOf("su", "-c", buildXposedSourceCommand(source.files))
+            )
+            val exportedEntries = BoundedProcessReader.read(
+                process, ROOT_LOG_TIMEOUT_MS,
+            ) { reader ->
+                OutputStreamWriter(stagedStream, Charsets.UTF_8).buffered().use { stagingWriter ->
+                    LogExportStream.copyXposedLogs(
+                        reader = reader,
+                        selectedLevel = selectedLevel,
+                        cacheDir = context.cacheDir,
+                        writer = stagingWriter,
+                    )
+                }
             }
-            val exitCode = process.waitFor()
-            if (exitCode != 0) {
-                throw IllegalStateException("LSPosed log process exited with code $exitCode")
+            staged.bufferedReader(Charsets.UTF_8).use { stagedReader ->
+                stagedReader.copyTo(writer)
             }
             return exportedEntries
-        } catch (e: Exception) {
-            if (process.isAlive) {
-                process.destroyForcibly()
-                runCatching { process.waitFor() }
-            }
-            throw e
+        } finally {
+            runCatching { stagedStream.close() }
+            staged.delete()
         }
     }
 
@@ -257,17 +273,36 @@ object LogManager : HyperLogger {
         val checkProcess = Runtime.getRuntime().exec(
             arrayOf("su", "-c", "ls -d $logDir 2>/dev/null || echo '__NONE__'")
         )
-        val foundDir = BufferedReader(InputStreamReader(checkProcess.inputStream))
-            .readLines().firstOrNull { it.isNotBlank() && it != "__NONE__" }
-        checkProcess.waitFor()
+        val foundDir = BoundedProcessReader.read(
+            checkProcess, ROOT_DISCOVERY_TIMEOUT_MS,
+        ) { reader ->
+            var found = false
+            reader.forEachLine { line ->
+                // `su` may print warnings to stdout. Only the requested
+                // literal directory is trustworthy in the next root command.
+                if (line.trim() == logDir) found = true
+            }
+            if (found) logDir else null
+        }
         if (foundDir == null) throw LogSourceException(context.getString(R.string.lsposed_not_found))
 
         val listProcess = Runtime.getRuntime().exec(
-            arrayOf("su", "-c", "find $foundDir -name 'modules*.log' -type f 2>/dev/null")
+            arrayOf("su", "-c", "find '$logDir' -name 'modules*.log' -type f 2>/dev/null")
         )
-        val logFiles = BufferedReader(InputStreamReader(listProcess.inputStream))
-            .readLines().filter { it.isNotBlank() }.sorted()
-        listProcess.waitFor()
+        val logFiles = BoundedProcessReader.read(
+            listProcess, ROOT_DISCOVERY_TIMEOUT_MS,
+        ) { reader ->
+            val files = ArrayList<String>()
+            var exceeded = false
+            reader.forEachLine { line ->
+                val verified = XposedLogPathPolicy.verifiedFile(line, logDir)
+                if (verified != null) {
+                    if (files.size < 256) files.add(verified) else exceeded = true
+                }
+            }
+            if (exceeded) throw IOException("LSPosed log file list exceeded 256 entries")
+            files.sorted()
+        }
         if (logFiles.isEmpty()) {
             throw LogSourceException(context.getString(R.string.format_log_files_not_found, foundDir))
         }
@@ -276,7 +311,6 @@ object LogManager : HyperLogger {
 
     private suspend fun readXposedLogs(context: Context): List<LogEntry> = withContext(Dispatchers.IO) {
         val entries = BoundedLogBuffer()
-        var matchedEntryCount = 0
         try {
             val source = findXposedLogFiles(context)
             val dirsArg = source.directory
@@ -290,7 +324,13 @@ object LogManager : HyperLogger {
             val levelRegex = Pattern.compile("\\s+([VDIWEC])/")
             val moduleTagRegex = Pattern.compile("com\\.juren233\\.hyperlyricsenhanced[^\\]]*\\][ \\t]*\\[([^\\]]+)]")
 
-            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            val (parsedEntries, matchedEntryCount) = BoundedProcessReader.read(
+                process, ROOT_LOG_TIMEOUT_MS,
+            ) { reader ->
+                // A timeout must not leave an unfinished worker mutating the
+                // buffer that the UI is about to sort and display.
+                val parsed = BoundedLogBuffer()
+                var matched = 0
                 val currentBlock = java.lang.StringBuilder()
                 var currentBlockMatches = false
                 var currentBlockTruncated = false
@@ -348,7 +388,7 @@ object LogManager : HyperLogger {
                     val remainingLines = if (blockStr.contains('\n')) blockStr.substringAfter('\n') else ""
                     val message = if (remainingLines.isNotBlank()) "$headerMsg\n$remainingLines" else headerMsg
 
-                    entries.add(
+                    parsed.add(
                         LogEntry(
                             time,
                             level,
@@ -359,7 +399,7 @@ object LogManager : HyperLogger {
                         ),
                         retentionKey = rawTime
                     )
-                    matchedEntryCount++
+                    matched++
                 }
 
                 reader.lineSequence().forEach { line ->
@@ -376,8 +416,9 @@ object LogManager : HyperLogger {
                 if (currentBlock.isNotEmpty()) {
                     processCurrentBlock()
                 }
+                parsed.toList() to matched
             }
-            process.waitFor()
+            parsedEntries.forEach { entries.add(it) }
 
             if (matchedEntryCount == 0) {
                 val msg = context.getString(R.string.format_logs_scanned_no_match, logFiles.size, dirsArg)

@@ -359,11 +359,11 @@ JSON 객체 하나만 출력: {"translations":[{"index":0,"trans":"","roma":"키
                             "duration_ms=${(System.nanoTime() - startedAt) / 1_000_000L}",
                     )
                     return connection.inputStream.bufferedReader(Charsets.UTF_8)
-                        .use { it.readText().take(128 * 1024) }
+                        .use { BoundedHttpBodyReader.readPrefix(it, 128 * 1024) }
                 }
                 val safeErrorBody = runCatching {
                     connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use {
-                        it.readText().take(4096)
+                        BoundedHttpBodyReader.readPrefix(it, 4096)
                     }
                 }.getOrNull()
                 val category = safeErrorCategory(safeErrorBody)

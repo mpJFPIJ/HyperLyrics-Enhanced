@@ -56,6 +56,7 @@ import com.juren233.hyperlyricsenhanced.ui.utils.rememberBlurBackdrop
 import com.juren233.hyperlyricsenhanced.ui.utils.rememberIsWideScreen
 import com.juren233.hyperlyricsenhanced.utils.LOG_EXPORT_LEVEL_DEBUG
 import com.juren233.hyperlyricsenhanced.utils.LogExportEnvironmentCollector
+import com.juren233.hyperlyricsenhanced.utils.LogExportDocument
 import com.juren233.hyperlyricsenhanced.utils.LogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -121,9 +122,14 @@ fun SettingsPage(scrollToFeatureSwitches: Boolean = false) {
             if (uri == null) return@rememberLauncherForActivityResult
             coroutineScope.launch(Dispatchers.IO) {
                 try {
-                    val output = context.contentResolver.openOutputStream(uri, "wt")
-                        ?: throw IOException("Unable to open the selected file")
-                    output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    LogExportDocument.write(
+                        cacheDir = context.cacheDir,
+                        openDestination = {
+                            val output = context.contentResolver.openOutputStream(uri, "wt")
+                                ?: throw IOException("Unable to open the selected file")
+                            output.bufferedWriter(Charsets.UTF_8)
+                        },
+                    ) { writer ->
                         writer.appendLine(exportHeader)
                         writer.appendLine(
                             String.format(

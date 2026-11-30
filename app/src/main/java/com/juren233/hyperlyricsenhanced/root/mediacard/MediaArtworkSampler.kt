@@ -11,27 +11,35 @@ internal object MediaArtworkSampler {
     private const val MAX_SAMPLE_PIXELS = 100 * 100
 
     fun sample(bitmap: Bitmap): Bitmap? {
-        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
-        val pixelCount = bitmap.width.toLong() * bitmap.height
+        val (sourceWidth, sourceHeight) = validMediaBitmapSize(
+            isRecycled = { bitmap.isRecycled },
+            width = { bitmap.width },
+            height = { bitmap.height },
+        ) ?: return null
+        val pixelCount = sourceWidth.toLong() * sourceHeight
         if (pixelCount <= MAX_SAMPLE_PIXELS) {
             return runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
         }
         val scale = sqrt(MAX_SAMPLE_PIXELS.toDouble() / pixelCount)
-        val width = (bitmap.width * scale).toInt().coerceAtLeast(1)
-        val height = (bitmap.height * scale).toInt().coerceAtLeast(1)
+        val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
+        val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
         val scaled = runCatching {
             Bitmap.createScaledBitmap(bitmap, width, height, true)
         }.getOrNull() ?: return null
-        if (scaled.config == Bitmap.Config.ARGB_8888) return scaled
-        return runCatching { scaled.copy(Bitmap.Config.ARGB_8888, false) }
-            .also { scaled.recycle() }
-            .getOrNull()
+        return normalizeOwnedScaledArtwork(
+            sample = scaled,
+            isAccepted = { scaled -> scaled.config == Bitmap.Config.ARGB_8888 },
+            convert = { scaled -> scaled.copy(Bitmap.Config.ARGB_8888, false) },
+            discard = { scaled -> if (!scaled.isRecycled) scaled.recycle() },
+        )
     }
 
     fun sample(drawable: Drawable): Bitmap? {
-        (drawable as? BitmapDrawable)?.bitmap?.let { return sample(it) }
-        val sourceWidth = drawable.intrinsicWidth.takeIf { it > 0 } ?: return null
-        val sourceHeight = drawable.intrinsicHeight.takeIf { it > 0 } ?: return null
+        if (drawable is BitmapDrawable) {
+            safeMediaDrawableRead { drawable.bitmap }?.let { return sample(it) }
+        }
+        val sourceWidth = positiveMediaDrawableDimension { drawable.intrinsicWidth } ?: return null
+        val sourceHeight = positiveMediaDrawableDimension { drawable.intrinsicHeight } ?: return null
         val pixelCount = sourceWidth.toLong() * sourceHeight
         val scale = if (pixelCount > MAX_SAMPLE_PIXELS) {
             sqrt(MAX_SAMPLE_PIXELS.toDouble() / pixelCount)
@@ -40,18 +48,17 @@ internal object MediaArtworkSampler {
         }
         val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
         val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
-        val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val originalBounds = Rect(drawable.bounds)
-        return try {
-            drawable.setBounds(0, 0, width, height)
-            drawable.draw(Canvas(result))
-            result
-        } catch (_: Throwable) {
-            result.recycle()
-            null
-        } finally {
-            drawable.bounds = originalBounds
-        }
+        // Native bounds access can throw; read before owning any temporary bitmap.
+        val originalBounds = runCatching { Rect(drawable.bounds) }.getOrNull() ?: return null
+        return captureOwnedMediaSample(
+            allocate = { Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) },
+            draw = { result ->
+                drawable.setBounds(0, 0, width, height)
+                drawable.draw(Canvas(result))
+            },
+            restore = { drawable.bounds = originalBounds },
+            discard = { result -> if (!result.isRecycled) result.recycle() },
+        )
     }
 
     fun fingerprint(bitmap: Bitmap): Long {

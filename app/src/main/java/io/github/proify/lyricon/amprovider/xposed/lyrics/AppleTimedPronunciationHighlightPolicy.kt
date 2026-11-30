@@ -33,6 +33,66 @@ internal data class AppleTimedReadingUnit(
     val sweepStartOffset: Int = 0,
 )
 
+/** Content-free proof categories for one actual karaoke timing occurrence.
+ * A word-owned clock is stronger than a verified sound group whose window
+ * spans native cells; neither may be inferred from a coarse whole-line sweep. */
+internal data class AppleTimedReadingCoverage(
+    val syllables: Int,
+    val nativeWordSyllables: Int,
+    val groupedClockSyllables: Int,
+    val coarseClockSyllables: Int,
+    val unownedSyllables: Int,
+)
+
+/** The native lyric occurrence's lifetime, separate from its proven word
+ * clocks. It never assigns a timestamp to an unverified Hangul syllable. */
+internal data class AppleTimedReadingOccurrenceWindow(
+    val beginMs: Long,
+    val endMs: Long,
+)
+
+/** Diagnostic-only classification. It never changes the selected words,
+ * paints, native timestamps or fallback layout. Multiple owners are UNKNOWN,
+ * not evidence that either one is the correct original word. */
+internal object AppleTimedReadingCoveragePolicy {
+    fun summarize(
+        pronunciation: String,
+        units: List<AppleTimedReadingUnit>,
+    ): AppleTimedReadingCoverage {
+        var total = 0
+        var nativeWord = 0
+        var grouped = 0
+        var coarse = 0
+        var unowned = 0
+        for (index in pronunciation.indices) {
+            if (pronunciation[index] !in '가'..'힣') continue
+            total++
+            var owner: AppleTimedReadingUnit? = null
+            var ambiguous = false
+            for (unit in units) {
+                if (unit.start < 0 || unit.end > pronunciation.length ||
+                    unit.end <= unit.start || unit.beginMs < 0L ||
+                    unit.endMs <= unit.beginMs ||
+                    index < unit.start || index >= unit.end
+                ) continue
+                if (owner != null) {
+                    ambiguous = true
+                    break
+                }
+                owner = unit
+            }
+            when {
+                ambiguous -> unowned++
+                owner == null -> unowned++
+                owner.isWholeLine -> coarse++
+                owner.sourceWordIndex >= 0 -> nativeWord++
+                else -> grouped++
+            }
+        }
+        return AppleTimedReadingCoverage(total, nativeWord, grouped, coarse, unowned)
+    }
+}
+
 /** Never fabricate Korean syllable boundaries from Japanese character lengths. */
 internal object AppleTimedPronunciationHighlightPolicy {
     private data class LocatedWord(
@@ -48,6 +108,12 @@ internal object AppleTimedPronunciationHighlightPolicy {
         val sourceEnd: Int,
         val readingStart: Int,
         val readingEnd: Int,
+    )
+
+    private data class LiteralKanaAnchor(
+        val sourceStart: Int,
+        val sourceEnd: Int,
+        val sound: String,
     )
 
     /** Keep complete Unicode code points while retaining UTF-16 source offsets.
@@ -161,6 +227,16 @@ internal object AppleTimedPronunciationHighlightPolicy {
             if (letters.isEmpty()) continue
             if (!sourceLetters.startsWith(letters, sourceCursor)) return emptyList()
             val sound = JapaneseToHangul.fromKana(word.text)?.filter(Char::isLetterOrDigit)
+            // The prolonged vowel mark can be a source-bearing native cell
+            // with NO phonetic syllable of its own. The whole-source Kana
+            // check above independently proves that it is silent; never
+            // discard its neighboring real word clocks on that account.
+            if (sound.isNullOrEmpty() && letters.isNotEmpty() &&
+                letters.all { it == 'ー' || it == 'ｰ' }
+            ) {
+                sourceCursor += letters.length
+                continue
+            }
             if (sound.isNullOrEmpty() || !readingLetters.startsWith(sound, readingCursor)) {
                 return emptyList()
             }
@@ -174,11 +250,133 @@ internal object AppleTimedPronunciationHighlightPolicy {
             sounds else emptyList()
     }
 
-    // A dictionary token can contain more than one native word, even across
-    // a real rest. Its original sound anchors both ends of any finer mapping.
-    // A mixed Kanji+kana token can split at a real native word rest only if
-    // the literal kana independently determines *every* remaining syllable.
-    // Continuous native words keep their original combined token clock.
+    /** Candidate Kana words for merging with source-authenticated spans ONLY.
+     * A unique Hangul substring by itself is not word ownership in a mixed
+     * Kanji line: 愛/ﾊ/花 with 아이와하나 otherwise attributes 花's 하 to ﾊ.
+     * mergeVerifiedAndLiteralKana accepts these candidates only when their
+     * union with verified spans completely covers BOTH source and sound. */
+    private fun partialLiteralKanaSounds(
+        source: String,
+        reading: String,
+        nativeWords: List<AppleTimedSourceWord>,
+    ): List<LocatedSound> {
+        val sourceLetters = contentText(source)
+        val readingLetters = contentText(reading)
+        // Pure-Kana transcription already has a stronger all-or-nothing
+        // proof. Never recover a partial subword after that proof failed.
+        if (JapaneseToHangul.fromKana(source) != null) return emptyList()
+        if (nativeWords.isEmpty() || sourceLetters.isEmpty() || readingLetters.isEmpty() ||
+            !appleOnlyHangulSoundLetters(readingLetters) ||
+            nativeWords.joinToString("") { contentText(it.text) } != sourceLetters
+        ) return emptyList()
+        // The host may put a voicing mark, the second half of a Kana digraph,
+        // a nasal final, or a long-vowel continuation in the NEXT native
+        // word. Then the previous Kana cell's standalone sound is not a
+        // real source/phonetic word boundary.
+        // Reject this partial proof for the complete line, including mixed
+        // Kanji lyrics where the all-Kana whole-line guard cannot help.
+        for (index in 1 until nativeWords.size) {
+            val first = nativeWords[index].text.firstOrNull()
+            if (first != null && (appleIsJapaneseVoicingMark(first.code) ||
+                    first in "ゃゅょぁぃぅぇぉっャュョァィゥェォッｧｨｩｪｫｬｭｮｯんンうウーｰ"
+                )
+            ) return emptyList()
+            // A trailing small tsu chooses its coda from the NEXT consonant.
+            // Transcribing the preceding word alone guesses that consonant.
+            val last = nativeWords[index - 1].text.lastOrNull()
+            if (last != null && last in "っッｯ") return emptyList()
+        }
+
+        val anchors = mutableListOf<LiteralKanaAnchor>()
+        var sourceCursor = 0
+        for (word in nativeWords) {
+            val letters = contentText(word.text)
+            val end = sourceCursor + letters.length
+            // は and へ are context-dependent Japanese particles. Even when
+            // the Hangul line contains a uniquely placed 하/헤, that spelling
+            // does not independently prove the native cell's spoken sound.
+            if (letters.isNotEmpty() && word.beginMs >= 0L && word.endMs > word.beginMs &&
+                word.text.none { it == 'は' || it == 'へ' }
+            ) {
+                val sound = JapaneseToHangul.fromKana(word.text)
+                    ?.filter { it in '가'..'힣' }
+                if (!sound.isNullOrEmpty()) {
+                    anchors += LiteralKanaAnchor(sourceCursor, end, sound)
+                }
+            }
+            sourceCursor = end
+        }
+        if (anchors.isEmpty()) return emptyList()
+
+        val positions = uniqueOffsets(readingLetters, anchors.map { it.sound })
+        if (positions.any { it == null }) return emptyList()
+        val proof = ArrayList<LocatedSound>(anchors.size)
+        var previousSourceEnd = 0
+        var previousReadingEnd = 0
+        anchors.forEachIndexed { index, anchor ->
+            val readingStart = positions[index] ?: return emptyList()
+            // A content-bearing Japanese gap cannot be silently skipped by
+            // the selected reading, nor may it borrow another Kana sound.
+            if ((anchor.sourceStart > previousSourceEnd) !=
+                (readingStart > previousReadingEnd)
+            ) return emptyList()
+            proof += LocatedSound(
+                anchor.sourceStart, anchor.sourceEnd,
+                readingStart, readingStart + anchor.sound.length,
+            )
+            previousSourceEnd = anchor.sourceEnd
+            previousReadingEnd = readingStart + anchor.sound.length
+        }
+        if ((previousSourceEnd < sourceLetters.length) !=
+            (previousReadingEnd < readingLetters.length)
+        ) return emptyList()
+        return proof
+    }
+
+    /** A literal Kana match can supplement verified provider spans only when
+     * their union proves EVERY source/sound interval. A leftover Kanji sound
+     * gap can contain the same syllables as a candidate Kana word; merely
+     * checking that both gaps are nonempty was insufficient provenance. */
+    private fun mergeVerifiedAndLiteralKana(
+        verified: List<LocatedSound>, literal: List<LocatedSound>,
+        sourceLength: Int, readingLength: Int,
+    ): List<LocatedSound> {
+        if (verified.isEmpty() || literal.isEmpty()) return verified
+        val additions = literal.filter { kana ->
+            verified.none { span ->
+                (kana.sourceStart < span.sourceEnd && span.sourceStart < kana.sourceEnd) ||
+                    (kana.readingStart < span.readingEnd &&
+                        span.readingStart < kana.readingEnd)
+            }
+        }
+        if (additions.isEmpty()) return verified
+        val combined = (verified + additions).sortedBy { it.sourceStart }
+        if (combined.zipWithNext().any { (left, right) ->
+                left.sourceEnd > right.sourceStart || left.readingEnd > right.readingStart
+            }
+        ) return verified
+        // With any unproved source/sound content remaining, a unique Kana
+        // substring could have been taken from the neighboring unknown Kanji.
+        // Existing verified spans stay usable even when additions are denied.
+        var sourceCursor = 0
+        var readingCursor = 0
+        for (sound in combined) {
+            if (sound.sourceStart != sourceCursor ||
+                sound.readingStart != readingCursor
+            ) return verified
+            sourceCursor = sound.sourceEnd
+            readingCursor = sound.readingEnd
+        }
+        if (sourceCursor != sourceLength || readingCursor != readingLength) return verified
+        return combined
+    }
+
+    // A dictionary token can contain more than one native word. Its original
+    // sound anchors both ends of any finer mapping. A mixed Kanji+kana token
+    // can split only if independently readable fragments prove *every*
+    // syllable and Apple's individual clocks are ordered and nonoverlapping.
+    // Adjacent clocks (end == next begin) are still TWO real word clocks;
+    // requiring an audible rest here unnecessarily collapsed exact ownership.
     private fun splitVerifiedKana(
         source: String,
         readingLetters: String,
@@ -186,7 +384,26 @@ internal object AppleTimedPronunciationHighlightPolicy {
         words: List<LocatedWord>,
         nativeWords: List<AppleTimedSourceWord>,
     ): List<LocatedSound> {
-        val wordsByStart = words.associateBy { it.sourceStart }
+        // Exact full-source native order proves SOURCE boundaries even when a
+        // particular native word has no clock. Keep that untimed cell only
+        // for phonetic segmentation; verifiedUnits() below can still assign
+        // a timestamp exclusively to the OTHER, genuinely timed word.
+        // If native source order is incomplete, retain the older, stricter
+        // path limited to independently located timed words.
+        val sourceCellsForSound = if (
+            nativeWords.joinToString("") { contentText(it.text) } == contentText(source)
+        ) buildList {
+            var cursor = 0
+            nativeWords.forEachIndexed { index, native ->
+                val length = contentText(native.text).length
+                if (length == 0) return@forEachIndexed
+                add(LocatedWord(
+                    cursor, cursor + length, native.beginMs, native.endMs, index,
+                ))
+                cursor += length
+            }
+        } else words
+        val wordsByStart = sourceCellsForSound.associateBy { it.sourceStart }
         val sourceOffsets = contentOffsets(source)
         return sounds.flatMap { sound ->
             val first = wordsByStart[sound.sourceStart]
@@ -207,14 +424,24 @@ internal object AppleTimedPronunciationHighlightPolicy {
             if (finer.isNotEmpty()) finer.map { local ->
                 LocatedSound(sound.sourceStart + local.sourceStart, sound.sourceStart + local.sourceEnd,
                     sound.readingStart + local.readingStart, sound.readingStart + local.readingEnd)
-            } else if (cells.zipWithNext().all { (left, right) ->
+            } else if (cells.filter { it.beginMs >= 0L && it.endMs > it.beginMs }
+                    .zipWithNext().all { (left, right) ->
                     right.beginMs >= left.endMs && right.endMs >= left.endMs
-                } && cells.zipWithNext().any { (left, right) ->
-                    right.beginMs > left.endMs
                 }
             ) {
+                // Word matching uses compact source letters, but phonetic
+                // proof must retain the actual source separators. Removing
+                // the space in こ う turns it into こう and incorrectly lends
+                // the missing 우 to an adjacent Han character's clock. Also
+                // works when Apple omits that separator in its word getter.
+                val sourceFragments = cells.map { cell ->
+                    source.substring(
+                        sourceOffsets[cell.sourceStart],
+                        sourceOffsets[cell.sourceEnd - 1] + 1,
+                    )
+                }
                 val verified = AppleInterleavedReadingPolicy.verifiedFragmentSounds(
-                    nativeCells.map { contentText(it.text) }, expected,
+                    sourceFragments, expected,
                 ) ?: return@flatMap listOf(sound)
                 var readingCursor = sound.readingStart
                 cells.zip(verified).map { (word, token) ->
@@ -282,29 +509,41 @@ internal object AppleTimedPronunciationHighlightPolicy {
         if (source.isEmpty() || readingOffsets.isEmpty()) return emptyList()
         val words = locateWords(source, timedWords)
         if (words.isNotEmpty()) {
-            val sounds = if (phoneticSpans.isEmpty()) {
-                literalKanaSounds(sourceText, pronunciation, timedWords)
+            // A whole-source Kana transcription independently proves every
+            // native cell's sound. A stale or partial optional provider token
+            // must not hide that stronger proof or replace its complete
+            // reading with a misleading substring of the same Hangul line.
+            val wholeKana = literalKanaSounds(sourceText, pronunciation, timedWords)
+            val sounds = if (wholeKana.isNotEmpty()) wholeKana
+            else if (phoneticSpans.isEmpty()) {
+                // Mixed-Han substring uniqueness cannot authenticate clocks.
+                emptyList()
             } else {
                 val letters = contentText(pronunciation)
                 val anchored = locateSounds(sourceText, letters, phoneticSpans)
-                splitVerifiedKana(sourceText, letters, anchored, words, timedWords)
+                val verified = splitVerifiedKana(
+                    sourceText, letters, anchored, words, timedWords,
+                )
+                mergeVerifiedAndLiteralKana(
+                    verified, partialLiteralKanaSounds(sourceText, pronunciation, timedWords),
+                    source.length, letters.length,
+                )
             }
             val verified = verifiedUnits(words, sounds, readingOffsets)
             if (verified.isNotEmpty()) return verified
         }
 
-        val hasLineWindow = lineBeginMs != null && lineEndMs != null &&
-            lineBeginMs >= 0L && lineEndMs > lineBeginMs
-        if (!hasLineWindow && words.sumOf { it.sourceEnd - it.sourceStart } != source.length) {
-            return emptyList()
-        }
-        val begin = if (hasLineWindow) lineBeginMs!! else words.minOf { it.beginMs }
-        val end = if (hasLineWindow) lineEndMs!! else words.maxOf { it.endMs }
+        // A stale/inconsistent line getter cannot create a coarse clock in a
+        // different playback occurrence from the native words. Use the same
+        // validated lifetime as activeVariant's owner instead.
+        val window = occurrenceWindow(
+            sourceText, timedWords, lineBeginMs, lineEndMs,
+        ) ?: return emptyList()
         return listOf(AppleTimedReadingUnit(
             start = readingOffsets.first(),
             end = readingOffsets.last() + 1,
-            beginMs = begin,
-            endMs = end,
+            beginMs = window.beginMs,
+            endMs = window.endMs,
             isWholeLine = true,
         ))
     }
@@ -321,11 +560,11 @@ internal object AppleTimedPronunciationHighlightPolicy {
      * must remain painted during that rest. */
     private inline fun uniqueVariant(
         variants: List<List<AppleTimedReadingUnit>>,
-        matches: (List<AppleTimedReadingUnit>) -> Boolean,
+        matches: (Int, List<AppleTimedReadingUnit>) -> Boolean,
     ): Int? {
         var found = -1
         for (index in variants.indices) {
-            if (!matches(variants[index])) continue
+            if (!matches(index, variants[index])) continue
             // Repeated choruses are separate native occurrences. When both
             // claim this playback position, their ordering in a cached list
             // is not source-clock evidence of which one owns the glyphs.
@@ -338,7 +577,7 @@ internal object AppleTimedPronunciationHighlightPolicy {
     fun speakingVariant(
         positionMs: Long,
         variants: List<List<AppleTimedReadingUnit>>,
-    ): Int? = uniqueVariant(variants) { timed ->
+    ): Int? = uniqueVariant(variants) { _, timed ->
         // A partial verified map can contain an unknown interval between two
         // real source words. It is not evidence of continuous singing.
         hasSpeakingUnit(positionMs, timed)
@@ -367,6 +606,49 @@ internal object AppleTimedPronunciationHighlightPolicy {
         return true
     }
 
+    /** Real native line windows may outlast the few independently provable
+     * Kana words on a mixed Kanji line. Prefer the native line getter for
+     * the first occurrence; otherwise derive a lifetime only from a fully
+     * reproduced, consistently timed native source-word vector. */
+    fun occurrenceWindow(
+        sourceText: String,
+        timedWords: List<AppleTimedSourceWord>,
+        lineBeginMs: Long? = null,
+        lineEndMs: Long? = null,
+    ): AppleTimedReadingOccurrenceWindow? {
+        val source = contentText(sourceText)
+        val sourceWords = timedWords.filter { contentText(it.text).isNotEmpty() }
+        val complete = source.isNotEmpty() &&
+            timedWords.joinToString("") { contentText(it.text) } == source
+        var validNative = complete && sourceWords.isNotEmpty()
+        var previousBegin = Long.MIN_VALUE
+        var previousEnd = Long.MIN_VALUE
+        for (word in sourceWords) {
+            if (word.beginMs < 0L || word.endMs <= word.beginMs ||
+                word.beginMs < previousBegin || word.endMs < previousEnd
+            ) validNative = false
+            previousBegin = word.beginMs
+            previousEnd = word.endMs
+        }
+        val nativeWindow = if (validNative) AppleTimedReadingOccurrenceWindow(
+            sourceWords.first().beginMs, sourceWords.last().endMs,
+        ) else null
+        val hostWindow = if (lineBeginMs != null && lineEndMs != null &&
+            lineBeginMs >= 0L && lineEndMs > lineBeginMs
+        ) AppleTimedReadingOccurrenceWindow(lineBeginMs, lineEndMs) else null
+        val hostContainsKnownWords = hostWindow?.let { window ->
+            sourceWords.all { word ->
+                word.beginMs < 0L || word.endMs <= word.beginMs ||
+                    (window.beginMs <= word.beginMs && window.endMs >= word.endMs)
+            }
+        } == true
+        return if (hostWindow != null && hostContainsKnownWords && (nativeWindow == null ||
+                    (hostWindow.beginMs <= nativeWindow.beginMs &&
+                        hostWindow.endMs >= nativeWindow.endMs)
+                )
+        ) hostWindow else nativeWindow
+    }
+
     /**
      * Keep completed words white until the last trusted native word of this
      * lyric occurrence. Otherwise every short rest resets the entire Hangul
@@ -377,9 +659,15 @@ internal object AppleTimedPronunciationHighlightPolicy {
     fun activeVariant(
         positionMs: Long,
         variants: List<List<AppleTimedReadingUnit>>,
-    ): Int? = uniqueVariant(variants) { timed ->
+        occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
+    ): Int? = uniqueVariant(variants) { index, timed ->
         if (!orderedNativeClocks(timed)) return@uniqueVariant false
-        positionMs >= timed.first().beginMs && positionMs < timed.last().endMs
+        val window = occurrenceWindows.getOrNull(index)?.takeIf {
+            it.beginMs >= 0L && it.beginMs <= timed.first().beginMs &&
+                it.endMs >= timed.last().endMs && it.endMs > it.beginMs
+        }
+        positionMs >= (window?.beginMs ?: timed.first().beginMs) &&
+            positionMs < (window?.endMs ?: timed.last().endMs)
     }
 
     /** Two identical choruses have the same text but different native timecodes. */

@@ -133,7 +133,8 @@ internal class AppleActionSheetMetadataHooks(
                         event = "action_sheet_bind_skip",
                         identity = identity,
                         details = "binding=${binding.javaClass.name}, item=${item.javaClass.name}, " +
-                            "type=$contentType, field=$field, raw=$rawTitle, " +
+                            "type=$contentType, field=$field, " +
+                            "rawPresent=${!rawTitle.isNullOrBlank()}, " +
                             "reason=active_metadata_mismatch",
                     )
                     return@installHook
@@ -153,8 +154,11 @@ internal class AppleActionSheetMetadataHooks(
                         identity = identity,
                         details = "binding=${binding.javaClass.name}, " +
                             "item=${item.javaClass.name}, type=$contentType, field=$field, " +
-                            "raw=$rawTitle, bound=$boundText, " +
-                            "alias=${alias?.title}/${alias?.artist}/${alias?.album}",
+                            "rawPresent=${!rawTitle.isNullOrBlank()}, " +
+                            "boundPresent=${!boundText.isNullOrBlank()}, " +
+                            "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                            "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                            "aliasAlbumPresent=${!alias?.album.isNullOrBlank()}",
                     )
                 }
                 if (host.shouldRequestOverride(mediaId)) {
@@ -204,7 +208,9 @@ internal class AppleActionSheetMetadataHooks(
                 host.logMetadataIdentity(
                     event = "action_sheet_refresh",
                     details = "overrideId=$mediaId, liveBindings=$liveBindings, " +
-                        "alias=${alias.title}/${alias.artist}/${alias.album}",
+                        "aliasTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                        "aliasArtistPresent=${!alias.artist.isNullOrBlank()}, " +
+                        "aliasAlbumPresent=${!alias.album.isNullOrBlank()}",
                 )
             }
         }
@@ -245,8 +251,9 @@ internal class AppleActionSheetMetadataHooks(
                 "Apple Music 播放菜单元数据覆盖: id=${association.mediaId}, " +
                     "field=${association.field}, type=$contentType, " +
                     "binding=${System.identityHashCode(binding)}, " +
-                    "before=$before, target=$value, " +
-                    "after=${titleViews.map { view -> view.text?.toString().orEmpty() }}"
+                    "viewCount=${before.size}, changedViews=${before.count { it != value }}, " +
+                    "targetPresent=${value.isNotBlank()}, " +
+                    "afterMatchCount=${titleViews.count { it.text?.toString() == value }}"
             )
         }
     }

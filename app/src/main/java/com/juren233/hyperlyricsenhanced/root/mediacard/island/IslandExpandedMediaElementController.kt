@@ -11,13 +11,14 @@ import com.juren233.hyperlyricsenhanced.BuildConfig
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.root.mediacard.MediaCoverRotationController
 import com.juren233.hyperlyricsenhanced.root.utils.MediaCardDiagnosticLogger
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 
 internal object IslandExpandedMediaElementController {
     private val states = Collections.synchronizedMap(
-        WeakHashMap<View, ElementState>()
+        WeakHashMap<View, WeakReference<ElementState>>()
     )
     private val circleOutlineProvider = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
@@ -46,8 +47,11 @@ internal object IslandExpandedMediaElementController {
             return
         }
 
-        val state = states.getOrPut(elements.albumView) {
-            ElementState.capture(elements)
+        val state = synchronized(states) {
+            states[elements.albumView]?.get() ?: ElementState.capture(elements).also {
+                it.attachToAlbum()
+                states[elements.albumView] = WeakReference(it)
+            }
         }
 
         when (coverStyle) {
@@ -91,7 +95,7 @@ internal object IslandExpandedMediaElementController {
             event = "restore_begin",
             details = "albumView=${MediaCardDiagnosticLogger.view(elements.albumView)},coverSource=${MediaCardDiagnosticLogger.view(elements.coverSource)},deviceSwitch=${MediaCardDiagnosticLogger.view(elements.deviceSwitch)}",
         )
-        val state = states.remove(elements.albumView) ?: run {
+        val state = states.remove(elements.albumView)?.get() ?: run {
             MediaCardDiagnosticLogger.log(
                 stage = "island_media_elements",
                 event = "restore_skipped",
@@ -184,7 +188,7 @@ internal object IslandExpandedMediaElementController {
     }
 
     fun cleanup() {
-        states.values.toList().forEach { state ->
+        states.values.mapNotNull(WeakReference<ElementState>::get).forEach { state ->
             MediaCoverRotationController.detach(state.elements.albumImage)
             state.restoreAll()
         }
@@ -213,9 +217,21 @@ internal object IslandExpandedMediaElementController {
             IslandMediaVisibilityDiagnosticSampler()
         } else null
 
+        /** The owner View, not the singleton WeakHashMap, keeps restoration state live. */
+        fun attachToAlbum() {
+            elements.albumView.addOnAttachStateChangeListener(this)
+        }
+
         fun updateVisibilityGuard() {
-            if (!coverSourceVisibility.hidden && !deviceSwitchVisibility.hidden) {
-                removeVisibilityGuard("hidden_preferences_disabled")
+            if (!shouldInstallVisibilityGuard(
+                    elements.albumView.isAttachedToWindow,
+                    coverSourceVisibility.hidden,
+                    deviceSwitchVisibility.hidden,
+                )) {
+                removeVisibilityGuard(
+                    if (elements.albumView.isAttachedToWindow) "hidden_preferences_disabled"
+                    else "album_not_attached"
+                )
                 return
             }
             if (!visibilityGuardRegistered) {
@@ -254,11 +270,23 @@ internal object IslandExpandedMediaElementController {
         }
 
         override fun onViewAttachedToWindow(view: View) {
+            if (view === elements.albumView && view !== elements.player) {
+                if (coverSourceVisibility.hidden || deviceSwitchVisibility.hidden) {
+                    updateVisibilityGuard()
+                }
+                return
+            }
+            if (view !== elements.player || !visibilityGuardRegistered) return
             registerPreDraw()
             logVisibility("visibility_guard_attached")
         }
 
         override fun onViewDetachedFromWindow(view: View) {
+            if (view === elements.albumView && view !== elements.player) {
+                removeVisibilityGuard("album_detached")
+                return
+            }
+            if (view !== elements.player) return
             removePreDraw()
             logVisibility("visibility_guard_detached")
         }
@@ -406,10 +434,14 @@ internal object IslandExpandedMediaElementController {
         }
 
         fun restoreAll() {
-            removeVisibilityGuard("restore_all")
-            restoreCover()
-            applyCoverSourceHidden(false)
-            applyDeviceSwitchHidden(false)
+            try {
+                removeVisibilityGuard("restore_all")
+                restoreCover()
+                applyCoverSourceHidden(false)
+                applyDeviceSwitchHidden(false)
+            } finally {
+                elements.albumView.removeOnAttachStateChangeListener(this)
+            }
         }
 
         companion object {
@@ -457,6 +489,13 @@ internal object IslandExpandedMediaElementController {
         layoutParams = params
     }
 }
+
+/** A stale album may still share a live player; don't anchor it through that player. */
+internal fun shouldInstallVisibilityGuard(
+    albumAttached: Boolean,
+    hideCoverSource: Boolean,
+    hideDeviceSwitch: Boolean,
+): Boolean = albumAttached && (hideCoverSource || hideDeviceSwitch)
 
 internal data class IslandExpandedMediaElements(
     val albumView: View,

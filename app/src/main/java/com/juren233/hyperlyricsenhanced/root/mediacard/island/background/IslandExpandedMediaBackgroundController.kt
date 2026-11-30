@@ -17,15 +17,18 @@ import android.view.View
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.root.HookEntry
 import com.juren233.hyperlyricsenhanced.root.SystemUiEnhancementGate
+import com.juren233.hyperlyricsenhanced.root.WeakLeaseLedger
 import com.juren233.hyperlyricsenhanced.root.mediacard.notification.background.MediaBackgroundRendererPool
 import com.juren233.hyperlyricsenhanced.root.mediacard.notification.background.NotificationMediaColorConfig
 import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class IslandExpandedBackgroundTarget(
     val owner: View,
@@ -57,13 +60,19 @@ internal interface IslandExpandedMediaBackgroundApi {
 
 internal object IslandExpandedMediaBackgroundController {
     private const val TAG = "IslandExpandedMediaBackgroundController"
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val states = Collections.synchronizedMap(WeakHashMap<Any, BinderState>())
     private val fakeStates = Collections.synchronizedMap(
-        WeakHashMap<View, FakeState>()
+        WeakHashMap<View, WeakReference<FakeState>>()
     )
+    private val fakeLeases = WeakLeaseLedger<FakeState, LatestPresentation>(::releasePresentation)
     private val foregroundColors = Collections.synchronizedMap(
         WeakHashMap<Any, NotificationMediaColorConfig>()
     )
+    // This weak-key/primitive-value generation survives overlapping release
+    // snapshots without keeping a retired native View alive.
+    private val targetOwnerGenerations = Collections.synchronizedMap(WeakHashMap<View, Long>())
+    private val nextTargetOwnerGeneration = AtomicLong()
     private val latestLock = Any()
 
     @Volatile
@@ -100,10 +109,12 @@ internal object IslandExpandedMediaBackgroundController {
         val binderState = states.getOrPut(binder) { BinderState(api) }
         binderState.api = api
         val activeViews = hosts.mapTo(HashSet()) { it.target.expandedView }
-        binderState.targets.entries.removeAll { (view, state) ->
+        binderState.targets.entries.removeAll { (view, stateRef) ->
             if (view in activeViews) return@removeAll false
-            state.request.incrementAndGet()
-            restoreTarget(state, api)
+            stateRef.get()?.let { state ->
+                state.request.incrementAndGet()
+                restoreTarget(state, api)
+            }
             true
         }
 
@@ -122,7 +133,7 @@ internal object IslandExpandedMediaBackgroundController {
 
     fun restore(binder: Any) {
         val state = states.remove(binder) ?: return
-        state.targets.values.forEach { target ->
+        state.targets.values.mapNotNull(WeakReference<TargetState>::get).forEach { target ->
             target.request.incrementAndGet()
             restoreTarget(target, state.api)
         }
@@ -134,50 +145,111 @@ internal object IslandExpandedMediaBackgroundController {
         api: IslandExpandedMediaBackgroundApi
     ): Boolean {
         if (!isActive()) return false
-        api.prepareCustomBackground(target)
         val view = target.customBackgroundView
         val transitionRoot = target.extensionBackgroundView ?: return false
+        fakeLeases.drain()
         val presentation = acquireLatestPresentation() ?: return false
         var retainedByState = false
         try {
-            val state = fakeStates[view]
-            if (state?.identity == presentation.identity) {
+            val state = fakeStates[transitionRoot]?.get()
+            val contentBounds = Rect(
+                target.transitionContentBounds
+                    ?: descendantBounds(transitionRoot, target.expandedView)
+            )
+            val sameFakeStructure = state != null &&
+                state.target.customBackgroundView === view &&
+                state.contentBounds == contentBounds &&
+                state.target.transitionOccludingViews.size == target.transitionOccludingViews.size &&
+                state.target.transitionOccludingViews.indices.all { index ->
+                    state.target.transitionOccludingViews[index] === target.transitionOccludingViews[index]
+                }
+            // Snapshot native backgrounds before preparation may clear them. A missing
+            // presentation must never clear the fake transition and then return false.
+            // A legitimately null original is still the original; Elvis would capture
+            // the previous module drawable and later restore its recycled bitmap.
+            val originalTransitionBackground = if (state != null) {
+                state.originalTransitionBackground
+            } else {
+                transitionRoot.background
+            }
+            if (state != null && !sameFakeStructure) {
+                state.originalOccludingBackgrounds.forEach { (previousView, background) ->
+                    if (target.transitionOccludingViews.none { it === previousView }) {
+                        previousView.background = background
+                    }
+                }
+            }
+            val originalOccludingBackgrounds = if (sameFakeStructure && state != null) {
+                state.originalOccludingBackgrounds
+            } else {
+                target.transitionOccludingViews.map { currentView ->
+                    val saved = state?.originalOccludingBackgrounds?.firstOrNull {
+                        it.first === currentView
+                    }
+                    currentView to if (saved != null) saved.second else currentView.background
+                }
+            }
+            api.prepareCustomBackground(target)
+            if (sameFakeStructure && state != null && state.identity == presentation.identity) {
                 state.originalOccludingBackgrounds.forEach { (occludingView, _) ->
                     occludingView.background = null
                 }
                 transitionRoot.background = state.transitionBackground
                 view.background = null
             } else {
-                val originalTransitionBackground = state?.originalTransitionBackground
-                    ?: transitionRoot.background
-                val originalOccludingBackgrounds = state?.originalOccludingBackgrounds
-                    ?: target.transitionOccludingViews.map { it to it.background }
                 originalOccludingBackgrounds.forEach { (occludingView, _) ->
                     occludingView.background = null
                 }
                 val transitionBackground = FakeTransitionBackgroundDrawable(
                     presentation.bitmap,
-                    target.transitionContentBounds
-                        ?: descendantBounds(transitionRoot, target.expandedView),
+                    contentBounds,
                     presentation.visibleSource,
                     presentation.colors.backgroundEnd
                 )
-                transitionRoot.background = transitionBackground
-                view.background = null
-                val previous = fakeStates.put(
-                    view,
-                    FakeState(
-                        presentation.identity,
-                        transitionBackground,
-                        presentation,
-                        target,
-                        api,
-                        originalTransitionBackground,
-                        originalOccludingBackgrounds
-                    )
+                val created = FakeState(
+                    transitionRoot,
+                    presentation.identity,
+                    transitionBackground,
+                    target,
+                    api,
+                    contentBounds,
+                    originalTransitionBackground,
+                    originalOccludingBackgrounds
                 )
+                try {
+                    created.attachToTransitionRoot()
+                    created.lease = fakeLeases.track(created, presentation)
+                } catch (error: Throwable) {
+                    created.detachFromTransitionRoot()
+                    throw error
+                }
                 retainedByState = true
-                previous?.let(::releaseFakeState)
+                var installed = false
+                var previous: FakeState? = null
+                try {
+                    // Ownership exists before exposing the bitmap to a View.
+                    previous = fakeStates.put(transitionRoot, WeakReference(created))?.get()
+                    installed = true
+                    transitionRoot.background = transitionBackground
+                    view.background = null
+                    previous?.let(::releaseFakeState)
+                } catch (error: Throwable) {
+                    if (transitionRoot.background === transitionBackground) {
+                        // A host setter failed after applying the drawable:
+                        // retain the new lease until a later safe restore.
+                        previous?.let(::releaseFakeState)
+                    } else {
+                        if (installed) {
+                            if (previous != null) {
+                                fakeStates[transitionRoot] = WeakReference(previous)
+                            } else {
+                                fakeStates.remove(transitionRoot)
+                            }
+                        }
+                        releaseFakeState(created)
+                    }
+                    throw error
+                }
             }
             applyMiniBarTint(miniBar, presentation.colors.textPrimary.withAlpha(0x99))
             return true
@@ -191,7 +263,8 @@ internal object IslandExpandedMediaBackgroundController {
         api: IslandExpandedMediaBackgroundApi,
         force: Boolean = false
     ) {
-        states[binder]?.targets?.values?.forEach { target ->
+        states[binder]?.targets?.values?.forEach { reference ->
+            val target = reference.get() ?: return@forEach
             val colors = target.colors ?: return@forEach
             target.holders.forEach { holder -> applyForeground(holder, colors, api, force) }
         }
@@ -206,7 +279,7 @@ internal object IslandExpandedMediaBackgroundController {
         val colors = states[binder]
             ?.targets
             ?.values
-            ?.firstNotNullOfOrNull(TargetState::colors)
+            ?.firstNotNullOfOrNull { it.get()?.colors }
             ?: return false
         applyForeground(holder, colors, api, force)
         return true
@@ -216,8 +289,8 @@ internal object IslandExpandedMediaBackgroundController {
         if (!isActive()) return
         val matches = synchronized(states) {
             states.entries.mapNotNull { (binder, binderState) ->
-                binderState.targets.values.firstOrNull {
-                    it.target.expandedView === view
+                binderState.targets.values.firstNotNullOfOrNull { reference ->
+                    reference.get()?.takeIf { it.target.expandedView === view }
                 }?.let { targetState ->
                     ExpandedTargetBinding(binder, binderState, targetState)
                 }
@@ -238,17 +311,19 @@ internal object IslandExpandedMediaBackgroundController {
         if (!isActive()) return false
         val hasRealBackground = synchronized(states) {
             states.values.any { binderState ->
-                binderState.targets.values.any { targetState ->
-                    targetState.customApplied &&
-                        targetState.background != null &&
-                        targetState.target.nativeBackgroundViews.any { it === view }
+                binderState.targets.values.any { reference ->
+                    reference.get()?.let { targetState ->
+                        targetState.customApplied &&
+                            targetState.background != null &&
+                            targetState.target.nativeBackgroundViews.any { it === view }
+                    } == true
                 }
             }
         }
         if (hasRealBackground) return true
         return synchronized(fakeStates) {
-            fakeStates.values.any { state ->
-                state.target.nativeBackgroundViews.any { it === view }
+            fakeStates.values.any { reference ->
+                reference.get()?.target?.nativeBackgroundViews?.any { it === view } == true
             }
         }
     }
@@ -257,42 +332,94 @@ internal object IslandExpandedMediaBackgroundController {
         target: IslandExpandedBackgroundTarget,
         api: IslandExpandedMediaBackgroundApi
     ) {
-        val state = fakeStates.remove(target.customBackgroundView) ?: return
-        state.target.extensionBackgroundView?.background = state.originalTransitionBackground
-        state.originalOccludingBackgrounds.forEach { (view, background) ->
-            view.background = background
+        val transitionRoot = target.extensionBackgroundView ?: return
+        val state = fakeStates.remove(transitionRoot)?.get() ?: return
+        if (!restoreFakeState(state, target, api)) {
+            // A host setter still displays the module bitmap. Keep the lease
+            // and allow the next restoration attempt to find this live state.
+            fakeStates[transitionRoot] = WeakReference(state)
         }
-        api.restoreNativeBackground(target)
-        releaseFakeState(state)
     }
 
     fun releaseAll() {
-        executor.shutdownNow()
         val snapshot = synchronized(states) { states.values.toList() }
-        val fakeSnapshot = synchronized(fakeStates) { fakeStates.values.toList() }
+        val fakeSnapshot = synchronized(fakeStates) { fakeStates.values.mapNotNull { it.get() } }
+        // Stop accepting posted render commits before attempting worker shutdown.
         states.clear()
         fakeStates.clear()
         foregroundColors.clear()
-        retireLatestPresentation()
+        runCatching { executor.shutdownNow() }
+            .onFailure { error ->
+                runCatching { HookLogger.e(TAG, "关闭展开媒体背景线程失败", error) }
+            }
+        runCatching { retireLatestPresentation() }
+            .onFailure { error ->
+                runCatching { HookLogger.e(TAG, "关闭时回收展开媒体背景图像失败", error) }
+            }
         val cleanup = Runnable {
-            snapshot.forEach { state ->
-                state.targets.values.forEach { target ->
-                    target.request.incrementAndGet()
-                    restoreTarget(target, state.api)
-                }
+            // BinderState.targets is a native-View-owned WeakHashMap. Read it
+            // only on the main thread, never while another bind mutates it.
+            val targetSnapshot = snapshot.flatMap { state ->
+                state.targets.values.mapNotNull(WeakReference<TargetState>::get)
+                    .map { target -> state.api to target }
             }
-            fakeSnapshot.forEach { state ->
-                state.target.extensionBackgroundView?.background =
-                    state.originalTransitionBackground
-                state.originalOccludingBackgrounds.forEach { (view, background) ->
-                    view.background = background
+            // Clearing states above already makes old worker commits stale;
+            // also retire each target's local render generation here.
+            ExpandedBackgroundReleaseCleanup.invalidateTargets(
+                targets = targetSnapshot,
+                invalidateTarget = { (_, target) -> target.request.incrementAndGet() },
+                onFailure = { error ->
+                    runCatching { HookLogger.e(TAG, "关闭时取消展开媒体背景请求失败", error) }
                 }
-                state.api.restoreNativeBackground(state.target)
-                releaseFakeState(state)
-            }
+            )
+            ExpandedBackgroundReleaseCleanup.restore(
+                targets = targetSnapshot,
+                fakeStates = fakeSnapshot,
+                restoreTarget = { (api, target) ->
+                    if (ExpandedBackgroundReleaseCleanup.isCurrentGeneration(
+                            target.ownerGeneration,
+                            targetOwnerGenerations[target.target.expandedView]
+                        )
+                    ) {
+                        restoreTarget(target, api)
+                    } else {
+                        // Another release may clear its registry before this
+                        // queued cleanup; the View generation is still newer.
+                        target.detachFromExpandedView()
+                    }
+                },
+                restoreFake = { state ->
+                    val current = fakeStates[state.transitionRoot]?.get()
+                    if (state.transitionRoot.background !== state.transitionBackground) {
+                        // Another fake or a native restore superseded this
+                        // drawable, even if its owner map was just cleared.
+                        releaseFakeState(state)
+                        true
+                    } else if (ExpandedBackgroundReleaseCleanup.isUnreplaced(state, current)) {
+                        restoreFakeState(state, state.target, state.api)
+                    } else {
+                        // An older bitmap is still visible despite a newer owner:
+                        // retain its lease and do not touch the replacement state.
+                        false
+                    }
+                },
+                retainFailedFake = { state ->
+                    // A new fake transition may have been installed while cleanup
+                    // was queued. Never overwrite its newer ownership record.
+                    if (fakeStates[state.transitionRoot]?.get() == null) {
+                        fakeStates[state.transitionRoot] = WeakReference(state)
+                    }
+                },
+                drainCollectedLeases = { fakeLeases.drain() },
+                onFailure = { error ->
+                    runCatching { HookLogger.e(TAG, "关闭时恢复展开媒体背景失败", error) }
+                }
+            )
         }
         if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run()
-        else Handler(Looper.getMainLooper()).post(cleanup)
+        else if (!mainHandler.post(cleanup)) {
+            runCatching { HookLogger.e(TAG, "主线程已停止，无法恢复展开媒体背景", null) }
+        }
     }
 
     private fun applyTarget(
@@ -306,13 +433,16 @@ internal object IslandExpandedMediaBackgroundController {
     ) {
         val host = hosts.first()
         val view = host.target.expandedView
-        val targetState = binderState.targets.getOrPut(view) {
-            TargetState(
+        val targetState = binderState.targets[view]?.get() ?: TargetState(
                 target = host.target,
                 miniBar = host.miniBar,
                 originalMiniBarTint = host.miniBar?.backgroundTintList,
-                holders = hosts.map { it.holder }
-            )
+                holders = hosts.map { it.holder },
+                ownerGeneration = nextTargetOwnerGeneration.incrementAndGet()
+            ).also { created ->
+                created.attachToExpandedView()
+                binderState.targets[view] = WeakReference(created)
+                targetOwnerGenerations[view] = created.ownerGeneration
         }
         targetState.target = host.target
         if (targetState.miniBar !== host.miniBar) {
@@ -358,8 +488,16 @@ internal object IslandExpandedMediaBackgroundController {
         val softCoverTone = currentSoftCoverTone()
         val token = "$style:$blurAmount:$autoInvert:$softCoverTone:$packageName:$width:$height"
         if (
-            targetState.customApplied && targetState.token == token &&
+            targetState.renderPending && targetState.token == token &&
             targetState.lastArtwork === artwork
+        ) {
+            if (targetState.customApplied) ensureBackgroundAttached(targetState, api)
+            return
+        }
+        if (
+            !targetState.renderPending && targetState.customApplied &&
+            targetState.appliedToken == token &&
+            targetState.appliedArtwork === artwork
         ) {
             ensureBackgroundAttached(targetState, api)
             targetState.colors?.let { colors ->
@@ -373,19 +511,27 @@ internal object IslandExpandedMediaBackgroundController {
         targetState.lastArtwork = artwork
         targetState.renderPending = true
         val request = targetState.request.incrementAndGet()
-        val classLoader = binder.javaClass.classLoader ?: return
+        val classLoader = binder.javaClass.classLoader ?: run {
+            targetState.renderPending = false
+            return
+        }
 
-        executor.execute {
+        runCatching { executor.execute {
             val renderer = runCatching { MediaBackgroundRendererPool.get(classLoader) }
                 .onFailure { error ->
                 HookLogger.e(TAG, "初始化展开态媒体背景渲染器失败", error)
                 }
                 .getOrNull()
             if (renderer == null) {
-                view.post {
+                val posted = mainHandler.post {
                     if (states[binder] === binderState && targetState.request.get() == request) {
                         targetState.renderPending = false
                     }
+                }
+                if (!posted && states[binder] === binderState &&
+                    targetState.request.get() == request
+                ) {
+                    targetState.renderPending = false
                 }
                 return@execute
             }
@@ -412,71 +558,159 @@ internal object IslandExpandedMediaBackgroundController {
                 HookLogger.e(TAG, "渲染展开态媒体背景失败", error)
             }.getOrNull()
             if (rendered == null) {
-                view.post {
+                val posted = mainHandler.post {
                     if (states[binder] === binderState && targetState.request.get() == request) {
                         targetState.renderPending = false
                     }
                 }
+                if (!posted && states[binder] === binderState &&
+                    targetState.request.get() == request
+                ) {
+                    targetState.renderPending = false
+                }
                 return@execute
             }
-            val presentationBitmap = rendered.bitmap.copy(Bitmap.Config.ARGB_8888, false)
-
-            view.post {
-                if (
-                    states[binder] !== binderState || targetState.request.get() != request ||
-                    currentStyle() != style || !isActive()
-                ) {
-                    rendered.bitmap.recycle()
-                    presentationBitmap.recycle()
-                    return@post
+            // Fake transitions use their own immutable copy. A failure to
+            // allocate it must not discard the valid live background bitmap.
+            val presentationBitmap = runCatching {
+                rendered.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            }.onFailure { error ->
+                runCatching {
+                    HookLogger.w(TAG, "展开态假过渡背景副本不可用: type=${error.javaClass.simpleName}")
                 }
-                if (
-                    targetState.customApplied && targetState.appliedToken == token &&
-                    targetState.artworkFingerprint == rendered.artworkFingerprint
-                ) {
-                    rendered.bitmap.recycle()
-                    ensureBackgroundAttached(targetState, api)
-                    hosts.forEach { applyForeground(it.holder, rendered.colors, api) }
-                    applyMiniBarTint(
+            }.getOrNull()
+
+            // A detached View queues View.post callbacks until attachment,
+            // potentially retaining both render bitmaps indefinitely.
+            val posted = mainHandler.post {
+                val liveView = targetState.target.customBackgroundView
+                val previousBackground = targetState.background
+                val previousTransition = targetState.transitionBackground
+                var bitmapTransferred = false
+                var attemptedInstall = false
+                var presentationMayBePublished = false
+                fun stillCurrent(): Boolean = states[binder] === binderState &&
+                    targetState.request.get() == request &&
+                    targetState.target.customBackgroundView === liveView
+                fun publishFakePresentation() {
+                    if (presentationBitmap != null) {
+                        presentationMayBePublished = true
+                        updateLatest(
+                            token,
+                            rendered.artworkFingerprint,
+                            presentationBitmap,
+                            rendered.colors,
+                            width,
+                            height
+                        )
+                    } else {
+                        // An older song must not become new fake-transition art.
+                        // Existing fake owners retain their own leases safely.
+                        retireLatestPresentation()
+                    }
+                }
+                try {
+                    if (!stillCurrent() || currentStyle() != style || !isActive()) {
+                        rendered.bitmap.recycle()
+                        presentationBitmap?.recycle()
+                        return@post
+                    }
+                    if (
+                        targetState.customApplied && targetState.appliedToken == token &&
+                        targetState.artworkFingerprint == rendered.artworkFingerprint
+                    ) {
+                        rendered.bitmap.recycle()
+                        ensureBackgroundAttached(targetState, api)
+                        hosts.forEach { applyForeground(it.holder, rendered.colors, api) }
+                        applyMiniBarTint(
+                            targetState,
+                            rendered.colors.textPrimary.withAlpha(0x99)
+                        )
+                        if (!stillCurrent()) return@post
+                        targetState.colors = rendered.colors
+                        targetState.appliedArtwork = artwork
+                        publishFakePresentation()
+                        return@post
+                    }
+
+                    api.prepareCustomBackground(targetState.target)
+                    if (!stillCurrent()) {
+                        rendered.bitmap.recycle()
+                        presentationBitmap?.recycle()
+                        return@post
+                    }
+                    attemptedInstall = true
+                    setBackground(
                         targetState,
-                        rendered.colors.textPrimary.withAlpha(0x99)
+                        rendered.bitmap,
+                        currentColorAnimation() && targetState.appliedStyle == style
                     )
+                    bitmapTransferred = true
+                    if (!stillCurrent()) return@post
+                    targetState.customApplied = true
+                    targetState.appliedStyle = style
+                    hosts.forEach { applyForeground(it.holder, rendered.colors, api) }
+                    applyMiniBarTint(targetState, rendered.colors.textPrimary.withAlpha(0x99))
+                    if (!stillCurrent()) return@post
+                    targetState.appliedToken = token
+                    targetState.appliedArtwork = artwork
+                    targetState.artworkFingerprint = rendered.artworkFingerprint
                     targetState.colors = rendered.colors
-                    targetState.renderPending = false
-                    updateLatest(
-                        token,
-                        rendered.artworkFingerprint,
-                        presentationBitmap,
-                        rendered.colors,
-                        width,
-                        height
-                    )
-                    return@post
+                    publishFakePresentation()
+                } catch (error: Throwable) {
+                    if (!bitmapTransferred) {
+                        val discovered = runCatching {
+                            findDisplayedLiveBackground(liveView, rendered.bitmap)
+                        }
+                        discovered.getOrNull()?.let { (background, transition) ->
+                            bitmapTransferred = true
+                            if (stillCurrent()) {
+                                targetState.background = background
+                                targetState.transitionBackground = transition
+                                targetState.customApplied = true
+                                targetState.appliedStyle = style
+                            }
+                        }
+                        // Unknown ownership must not recycle a live Bitmap.
+                        if (discovered.isFailure) bitmapTransferred = true
+                    }
+                    if (!bitmapTransferred && !rendered.bitmap.isRecycled) {
+                        rendered.bitmap.recycle()
+                    }
+                    if (attemptedInstall && !bitmapTransferred && stillCurrent()) {
+                        targetState.background = previousBackground
+                        targetState.transitionBackground = previousTransition
+                    }
+                    if (stillCurrent()) {
+                        targetState.appliedToken = null
+                        targetState.appliedArtwork = null
+                        targetState.artworkFingerprint = null
+                    }
+                    runCatching { HookLogger.e(TAG, "应用展开态媒体背景失败", error) }
+                } finally {
+                    // Also cover early returns after a reentrant host bind.
+                    // updateLatest may have adopted the copy before throwing.
+                    if (!presentationMayBePublished && presentationBitmap != null &&
+                        !presentationBitmap.isRecycled &&
+                        !isLatestPresentationBitmap(presentationBitmap)
+                    ) {
+                        runCatching { presentationBitmap.recycle() }
+                    }
+                    if (stillCurrent()) targetState.renderPending = false
                 }
-
-                api.prepareCustomBackground(targetState.target)
-                setBackground(
-                    targetState,
-                    rendered.bitmap,
-                    currentColorAnimation() && targetState.appliedStyle == style
-                )
-                hosts.forEach { applyForeground(it.holder, rendered.colors, api) }
-                applyMiniBarTint(targetState, rendered.colors.textPrimary.withAlpha(0x99))
-                targetState.customApplied = true
-                targetState.appliedStyle = style
-                targetState.appliedToken = token
-                targetState.artworkFingerprint = rendered.artworkFingerprint
-                targetState.colors = rendered.colors
-                targetState.renderPending = false
-                updateLatest(
-                    token,
-                    rendered.artworkFingerprint,
-                    presentationBitmap,
-                    rendered.colors,
-                    width,
-                    height
-                )
             }
+            if (!posted) {
+                rendered.bitmap.recycle()
+                presentationBitmap?.recycle()
+                if (states[binder] === binderState && targetState.request.get() == request) {
+                    targetState.renderPending = false
+                }
+            }
+        } }.onFailure { error ->
+            if (states[binder] === binderState && targetState.request.get() == request) {
+                targetState.renderPending = false
+            }
+            HookLogger.e(TAG, "展开态媒体背景任务提交失败", error)
         }
     }
 
@@ -484,6 +718,7 @@ internal object IslandExpandedMediaBackgroundController {
         state: TargetState,
         api: IslandExpandedMediaBackgroundApi
     ) {
+        state.detachFromExpandedView()
         state.miniBar?.backgroundTintList = state.originalMiniBarTint
         state.appliedMiniBarColor = null
         state.holders.forEach(foregroundColors::remove)
@@ -493,6 +728,7 @@ internal object IslandExpandedMediaBackgroundController {
         state.appliedStyle = null
         state.renderPending = false
         state.appliedToken = null
+        state.appliedArtwork = null
         state.artworkFingerprint = null
         state.colors = null
         state.background = null
@@ -511,6 +747,27 @@ internal object IslandExpandedMediaBackgroundController {
         view.background = background
         state.transitionBackground = null
     }
+
+    private fun findDisplayedLiveBackground(
+        view: View,
+        bitmap: Bitmap
+    ): Pair<Drawable, Drawable?>? {
+        return when (val current = view.background) {
+            is FixedViewportBitmapDrawable -> current.takeIf { it.owns(bitmap) }
+                ?.let { it to null }
+            is TransitionDrawable -> {
+                val settled = (0 until current.numberOfLayers)
+                    .map { current.getDrawable(it) }
+                    .filterIsInstance<FixedViewportBitmapDrawable>()
+                    .firstOrNull { it.owns(bitmap) }
+                settled?.let { it to current }
+            }
+            else -> null
+        }
+    }
+
+    private fun isLatestPresentationBitmap(bitmap: Bitmap): Boolean =
+        synchronized(latestLock) { latestPresentation?.bitmap === bitmap }
 
     private fun setBackground(state: TargetState, bitmap: Bitmap, animate: Boolean) {
         val view = state.target.customBackgroundView
@@ -570,6 +827,7 @@ internal object IslandExpandedMediaBackgroundController {
         viewportWidth: Int,
         viewportHeight: Int
     ) {
+        fakeLeases.drain()
         val identity = "$token:$fingerprint"
         val visibleSource = centerCropSourceRect(
             presentationBitmap.width,
@@ -600,6 +858,7 @@ internal object IslandExpandedMediaBackgroundController {
     }
 
     private fun acquireLatestPresentation(): LatestPresentation? {
+        fakeLeases.drain()
         return synchronized(latestLock) {
             latestPresentation?.also { it.referenceCount++ }
         }
@@ -618,6 +877,7 @@ internal object IslandExpandedMediaBackgroundController {
     }
 
     private fun retireLatestPresentation() {
+        fakeLeases.drain()
         val bitmap = synchronized(latestLock) {
             val latest = latestPresentation ?: return@synchronized null
             latestPresentation = null
@@ -628,7 +888,33 @@ internal object IslandExpandedMediaBackgroundController {
     }
 
     private fun releaseFakeState(state: FakeState) {
-        releasePresentation(state.presentation)
+        runCatching { state.detachFromTransitionRoot() }
+            .onFailure { HookLogger.e(TAG, "移除假过渡背景监听失败", it) }
+        try {
+            fakeLeases.release(state.lease)
+        } finally {
+            state.lease = null
+        }
+    }
+
+    /** Release the bitmap only after the transition root stops drawing it. */
+    private fun restoreFakeState(
+        state: FakeState,
+        target: IslandExpandedBackgroundTarget,
+        api: IslandExpandedMediaBackgroundApi
+    ): Boolean {
+        runCatching {
+            state.transitionRoot.background = state.originalTransitionBackground
+        }.onFailure { HookLogger.e(TAG, "恢复假过渡原生背景失败", it) }
+        state.originalOccludingBackgrounds.forEach { (view, background) ->
+            runCatching { view.background = background }
+                .onFailure { HookLogger.e(TAG, "恢复假过渡遮挡背景失败", it) }
+        }
+        runCatching { api.restoreNativeBackground(target) }
+            .onFailure { HookLogger.e(TAG, "恢复假过渡原生绘制失败", it) }
+        if (state.transitionRoot.background === state.transitionBackground) return false
+        releaseFakeState(state)
+        return true
     }
 
     private fun applyForeground(
@@ -731,7 +1017,7 @@ internal object IslandExpandedMediaBackgroundController {
 
     private data class BinderState(
         var api: IslandExpandedMediaBackgroundApi,
-        val targets: MutableMap<View, TargetState> = WeakHashMap()
+        val targets: MutableMap<View, WeakReference<TargetState>> = WeakHashMap()
     )
 
     private data class ExpandedTargetBinding(
@@ -745,8 +1031,10 @@ internal object IslandExpandedMediaBackgroundController {
         var miniBar: View?,
         var originalMiniBarTint: ColorStateList?,
         var holders: List<Any>,
+        val ownerGeneration: Long,
         var token: String? = null,
         var appliedToken: String? = null,
+        var appliedArtwork: Drawable? = null,
         var artworkFingerprint: Long? = null,
         var lastArtwork: Drawable? = null,
         var colors: NotificationMediaColorConfig? = null,
@@ -758,7 +1046,19 @@ internal object IslandExpandedMediaBackgroundController {
         var renderPending: Boolean = false,
         var layoutPending: Boolean = false,
         val request: AtomicInteger = AtomicInteger()
-    )
+    ) : View.OnAttachStateChangeListener {
+        /** Only this native expanded View owns its live render state. */
+        fun attachToExpandedView() {
+            target.expandedView.addOnAttachStateChangeListener(this)
+        }
+
+        fun detachFromExpandedView() {
+            target.expandedView.removeOnAttachStateChangeListener(this)
+        }
+
+        override fun onViewAttachedToWindow(view: View) = Unit
+        override fun onViewDetachedFromWindow(view: View) = Unit
+    }
 
     private class LatestPresentation(
         val identity: String,
@@ -769,15 +1069,29 @@ internal object IslandExpandedMediaBackgroundController {
         var retired: Boolean = false
     )
 
-    private data class FakeState(
+    private class FakeState(
+        val transitionRoot: View,
         val identity: String,
         val transitionBackground: Drawable,
-        val presentation: LatestPresentation,
         val target: IslandExpandedBackgroundTarget,
         val api: IslandExpandedMediaBackgroundApi,
+        val contentBounds: Rect,
         val originalTransitionBackground: Drawable?,
         val originalOccludingBackgrounds: List<Pair<View, Drawable?>>
-    )
+    ) : View.OnAttachStateChangeListener {
+        var lease: WeakLeaseLedger.Token<FakeState, LatestPresentation>? = null
+
+        fun attachToTransitionRoot() {
+            transitionRoot.addOnAttachStateChangeListener(this)
+        }
+
+        fun detachFromTransitionRoot() {
+            transitionRoot.removeOnAttachStateChangeListener(this)
+        }
+
+        override fun onViewAttachedToWindow(view: View) = Unit
+        override fun onViewDetachedFromWindow(view: View) = Unit
+    }
 
     private class FixedViewportBitmapDrawable(
         private val bitmap: Bitmap,
@@ -794,6 +1108,8 @@ internal object IslandExpandedMediaBackgroundController {
             this.viewportHeight
         )
         private val destination = Rect()
+
+        fun owns(bitmap: Bitmap): Boolean = this.bitmap === bitmap
 
         override fun draw(canvas: Canvas) {
             if (bitmap.isRecycled || bounds.isEmpty) return

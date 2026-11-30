@@ -121,8 +121,10 @@ data class TrackIdentity(
         val otherAlbum = other.album.trim()
         if (selfAlbum.isNotEmpty() && otherAlbum.isNotEmpty() && selfAlbum != otherAlbum) return false
 
-        return selfId.isNotEmpty() || otherId.isNotEmpty() ||
-            (selfTitle.isNotEmpty() && otherTitle.isNotEmpty())
+        // An ID present on just one side proves nothing about the other
+        // track. Without two IDs, require at least an exact shared title;
+        // otherwise blank source metadata can attach to any active song.
+        return selfTitle.isNotEmpty() && otherTitle.isNotEmpty()
     }
 
     companion object {

@@ -70,6 +70,25 @@ class AppleLyricsSupplementStateOwnersTest {
         assertNull(state.consumeRenderPlan(vector))
     }
 
+    @Test fun `late pronunciation fallback belongs to one holder and never enters source cache`() {
+        val state = AppleLyricsPronunciationState()
+        val holder = Any()
+        val otherHolder = Any()
+        val payload = AppleLineWidePronunciationPayload(
+            songId = "song-a", lineKey = "60:61", sourceText = "溺れ死にそう",
+            pronunciation = "오보레 시니소", revision = 71L,
+        )
+        state.rememberLateLineWideForHolder(payload, holder)
+        assertSame(payload, state.lineWideForHolder(holder, "song-a", null, 71L))
+        assertNull(state.lineWideForHolder(otherHolder, "song-a", null, 71L))
+        assertNull(state.lineWideForHolder(
+            otherHolder, "song-a", null, 71L,
+            listOf("溺れ", "死にそう", "한국어 뜻"),
+        ))
+        state.beginHolderBinding(holder)
+        assertNull(state.lineWideForHolder(holder, "song-a", null, 71L))
+    }
+
     @Test
     fun `lyric object context is addressed by identity`() {
         class Line {

@@ -164,10 +164,12 @@ internal class AppleInAppMetadataResolutionCoordinator(
                     host.logMetadataIdentity(
                         event = "associated_artist_alias_hydrated",
                         details = "contentId=$mediaId, artistIds=$normalizedIds, " +
-                            "before=${previousAlias?.title}/${previousAlias?.artist}/" +
-                            "${previousAlias?.album}, " +
-                            "after=${updatedAlias.title}/${updatedAlias.artist}/" +
-                            updatedAlias.album,
+                            "beforeTitlePresent=${!previousAlias?.title.isNullOrBlank()}, " +
+                            "beforeArtistPresent=${!previousAlias?.artist.isNullOrBlank()}, " +
+                            "beforeAlbumPresent=${!previousAlias?.album.isNullOrBlank()}, " +
+                            "afterTitlePresent=${!updatedAlias.title.isNullOrBlank()}, " +
+                            "afterArtistPresent=${!updatedAlias.artist.isNullOrBlank()}, " +
+                            "afterAlbumPresent=${!updatedAlias.album.isNullOrBlank()}",
                     )
                 }
                 AppleQueueOpenCost.time(AppleQueueOpenCost.Kind.APPLY_REFS) {
@@ -255,7 +257,8 @@ internal class AppleInAppMetadataResolutionCoordinator(
                     "Apple Music 元数据链路: " +
                         "seq=${host.nextTraceSequence()}, " +
                         "event=original_song_visible_dispatch, contentId=$mediaId, " +
-                        "title=${account?.title}, artist=${account?.artist}, " +
+                        "titlePresent=${!account?.title.isNullOrBlank()}, " +
+                        "artistPresent=${!account?.artist.isNullOrBlank()}, " +
                         "priority=$priority, " +
                         "resolved=${metadataStore.isOriginalResolved(mediaId)}, " +
                         "hasAlias=${metadataStore.hasOriginalMetadata(mediaId)}"
@@ -391,7 +394,9 @@ internal class AppleInAppMetadataResolutionCoordinator(
                         event = "original_cache_resolve_finished",
                         details = "contentId=$mediaId, entityType=$entityType, hit=true, " +
                             "confirmed=true, preBind=$preBind, " +
-                            "resolved=${alias.title}/${alias.artist}/${alias.album}",
+                            "resolvedTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                            "resolvedArtistPresent=${!alias.artist.isNullOrBlank()}, " +
+                            "resolvedAlbumPresent=${!alias.album.isNullOrBlank()}",
                     )
                 }
             },
@@ -417,7 +422,8 @@ internal class AppleInAppMetadataResolutionCoordinator(
         )
         ProviderLogger.info(
             "Apple App 原地区歌曲解析开始: id=$mediaId, " +
-                "title=${account.title}, artist=${account.artist}, preBind=$preBind"
+                "titlePresent=${!account.title.isNullOrBlank()}, " +
+                "artistPresent=${!account.artist.isNullOrBlank()}, preBind=$preBind"
         )
         var bindingPhase = true
         catalogResolver.resolveOriginalMetadata(
@@ -467,8 +473,10 @@ internal class AppleInAppMetadataResolutionCoordinator(
                         )
                         ProviderLogger.info(
                             "Apple App 原地区合作歌曲别名拒绝: id=$mediaId, " +
-                                "account=${account.title}/${account.artist}, " +
-                                "candidate=${alias.title}/${alias.artist}"
+                                "accountTitlePresent=${!account.title.isNullOrBlank()}, " +
+                                "accountArtistPresent=${!account.artist.isNullOrBlank()}, " +
+                                "candidateTitlePresent=${!alias.title.isNullOrBlank()}, " +
+                                "candidateArtistPresent=${!alias.artist.isNullOrBlank()}"
                         )
                     }
                     safeAlias?.language?.takeIf {
@@ -588,7 +596,9 @@ internal class AppleInAppMetadataResolutionCoordinator(
         if (BuildConfig.DEBUG) {
             host.logMetadataIdentity(
                 event = "original_artist_language_remembered",
-                details = "contentId=$mediaId, artistKeys=$regionKeys, language=$canonicalLanguage",
+                details = "contentId=$mediaId, artistKeyCount=${regionKeys.size}, " +
+                    "hasNameKey=${regionKeys.any { it.startsWith("name:") }}, " +
+                    "language=$canonicalLanguage",
             )
         }
         regionKeys.forEach { key ->
@@ -720,7 +730,9 @@ internal class AppleInAppMetadataResolutionCoordinator(
                 event = "catalog_resolve_finished",
                 details = "requestedId=$mediaId, lookupIds=$lookupIds, " +
                     "entityType=$entityType, selection=$selection, hit=${alias != null}, " +
-                    "resolved=${alias?.title}/${alias?.artist}/${alias?.album}",
+                    "resolvedTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                    "resolvedArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                    "resolvedAlbumPresent=${!alias?.album.isNullOrBlank()}",
             )
             if (
                 alias != null &&

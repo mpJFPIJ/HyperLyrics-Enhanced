@@ -23,6 +23,7 @@ internal object OpenAiStreamResponseParser {
     data class Progress(val eventsSeen: Int, val contentFragments: Int, val reasoningFragments: Int)
 
     private const val MAX_CHARS = 512 * 1024
+    private const val MAX_EVENT_CHARS = 1024 * 1024
     private val json = Json { ignoreUnknownKeys = true }
 
     fun read(
@@ -74,12 +75,19 @@ internal object OpenAiStreamResponseParser {
 
         while (true) {
             if (System.nanoTime() - deadlineNanos >= 0L) failed("sse_deadline")
-            val line = reader.readLine() ?: break
+            val line = try {
+                BoundedHttpBodyReader.readLineBounded(reader, MAX_EVENT_CHARS)
+            } catch (_: BoundedHttpBodyReader.LimitExceeded) {
+                failed("sse_event_too_large")
+            } ?: break
             when {
                 line.isEmpty() -> flush()
                 line.startsWith("data:") -> {
+                    val fragment = line.substringAfter(':').trimStart()
+                    val appendSize = fragment.length + if (event.isNotEmpty()) 1 else 0
+                    if (event.length > MAX_EVENT_CHARS - appendSize) failed("sse_event_too_large")
                     if (event.isNotEmpty()) event.append('\n')
-                    event.append(line.substringAfter(':').trimStart())
+                    event.append(fragment)
                 }
                 line.startsWith("event:") -> eventType = line.substringAfter(':').trim()
             }

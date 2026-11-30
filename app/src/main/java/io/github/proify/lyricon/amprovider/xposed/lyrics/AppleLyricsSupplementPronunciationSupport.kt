@@ -7,6 +7,7 @@
 package io.github.proify.lyricon.amprovider.xposed
 
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import com.juren233.hyperlyricsenhanced.BuildConfig
@@ -119,18 +120,52 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                     ).text
                 }
                 val result = AppleLyricTextTransform.transform(text.orEmpty()) ?: text.orEmpty()
+                // A native line may first return a blank meaning during
+                // adapter onBind and return its translation later, after the
+                // holder context has unwound. Record its exact native object
+                // only while scoped, never by matching a chorus text/time.
+                // Avoid extra raw-line reads for unscoped blank getters.
+                val rawNativeSource = if ((canObserveClock || result.isNotBlank()) &&
+                    lineBegin != null && lineEnd != null && lineEnd > lineBegin
+                ) nativeOriginalLineText(chain.thisObject) else null
+                val nativeLineStamp = if (!observedSongId.isNullOrBlank() &&
+                    !rawNativeSource.isNullOrBlank() && lineBegin != null &&
+                    lineEnd != null && lineEnd > lineBegin
+                ) AppleTranslationNativeLineStamp(
+                    observedSongId, observedRevision, rawNativeSource,
+                    lineBegin, lineEnd,
+                ) else null
+                if (canObserveClock && nativeLineStamp != null &&
+                    AppleLyricsNativeWindowBindingPolicy.presentationUnchanged(
+                        observedSongId, observedRevision,
+                        currentAppleLyricsSongId, nativeOnlineTranslationStore.revision(),
+                    )
+                ) {
+                    translationLineHighlight.noteScopedNativeLine(
+                        nativeLine = chain.thisObject,
+                        holder = timedContext?.holder,
+                        adapterOwner = timedContext?.adapterInstance,
+                        adapterPosition = timedContext?.position,
+                        stamp = nativeLineStamp,
+                    )
+                }
                 // Capture the native line clock in the same holder's render
                 // stack. The translation may wrap into multiple TextViews:
                 // all its fragments must share ONE active-line highlight.
                 if (lineBegin != null &&
                     lineEnd != null && lineEnd > lineBegin && result.isNotBlank()
                 ) {
-                    val rawSource = nativeOriginalLineText(chain.thisObject)
-                    val hasNativeContextConsumer = timedContext?.holder != null ||
-                        (timedContext?.adapterInstance != null &&
-                            timedContext?.position?.let { it >= 0 } == true)
+                    val restoredOwner = if (timedContext == null && nativeLineStamp != null)
+                        translationLineHighlight.resolveUnscopedNativeLine(
+                            chain.thisObject, nativeLineStamp,
+                        ) else null
+                    val meaningHolder = timedContext?.holder ?: restoredOwner?.holder
+                    val meaningAdapter = timedContext?.adapterInstance ?: restoredOwner?.adapter
+                    val meaningPosition = timedContext?.position ?: restoredOwner?.position
+                    val hasNativeContextConsumer = meaningHolder != null ||
+                        (meaningAdapter != null && meaningPosition?.let { it >= 0 } == true)
                     val displayedNativeSource = if (
-                        rawSource != null && hasNativeContextConsumer &&
+                        rawNativeSource != null && hasNativeContextConsumer &&
                         AppleLyricTextTransform.isTransformEnabled()
                     ) {
                         // The host transforms each real native word getter,
@@ -152,23 +187,34 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                             }.getOrNull().orEmpty()
                         }
                         AppleNativeTranslationHighlightPolicy.displayedNativeWordSource(
-                            originalLine = rawSource,
+                            originalLine = rawNativeSource,
                             rawWords = rawNativeWords,
                             displayWord = { AppleLyricTextTransform.transform(it) ?: it },
                         )
                     } else null
-                    translationLineHighlight.remember(
-                        holder = timedContext?.holder,
-                        songId = currentAppleLyricsSongId,
-                        sourceText = rawSource,
-                        beginMs = lineBegin,
-                        endMs = lineEnd,
-                        translation = result,
-                        revision = observedRevision,
-                        adapterPosition = timedContext?.position,
-                        adapterOwner = timedContext?.adapterInstance,
-                        displayedSourceText = displayedNativeSource,
-                    )
+                    // The native getter may have reentered a different song
+                    // while resolving text or a transformed source word. A
+                    // holder-only scoped call is valid, but a stale scoped
+                    // holder is NEVER replaceable with a same-text match.
+                    if (AppleTranslationGetterProvenancePolicy.canRemember(
+                            timedContext, observedSongId, observedRevision,
+                            currentAppleLyricsSongId, nativeOnlineTranslationStore.revision(),
+                            restoredOwner = restoredOwner != null,
+                        )
+                    ) {
+                        translationLineHighlight.remember(
+                            holder = meaningHolder,
+                            songId = observedSongId,
+                            sourceText = rawNativeSource,
+                            beginMs = lineBegin,
+                            endMs = lineEnd,
+                            translation = result,
+                            revision = observedRevision,
+                            adapterPosition = meaningPosition,
+                            adapterOwner = meaningAdapter,
+                            displayedSourceText = displayedNativeSource,
+                        )
+                    }
                 }
                 if (BuildConfig.DEBUG) {
                     ProviderLogger.debug(
@@ -307,8 +353,8 @@ internal fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetters(clazz
     )
 }
 
-/** Cache the full reading before Apple renders its native word cells. */
-private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
+/** Construct an exact-owner fallback without publishing it to a holder yet. */
+private fun AppleLyricsSupplementHooks.lineWideApplePronunciationPayload(
     originalText: String?,
     pronunciation: String,
     begin: Long?,
@@ -316,10 +362,10 @@ private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
     timedWords: List<AppleTimedSourceWord>,
     phoneticSpans: List<ApplePronunciationSourceToken>,
     rawWords: List<String>,
-) {
-    val songId = currentAppleLyricsSongId?.takeIf(String::isNotBlank) ?: return
-    val source = originalText?.takeIf(String::isNotBlank) ?: return
-    val payload = AppleLineWidePronunciationPayload(
+): AppleLineWidePronunciationPayload? {
+    val songId = currentAppleLyricsSongId?.takeIf(String::isNotBlank) ?: return null
+    val source = originalText?.takeIf(String::isNotBlank) ?: return null
+    return AppleLineWidePronunciationPayload(
         songId = songId,
         lineKey = "${begin ?: -1L}:${end ?: -1L}:${source.hashCode()}",
         sourceText = source,
@@ -336,10 +382,25 @@ private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
             }
         } else null,
     )
+}
+
+/** Cache the full reading before Apple renders its native word cells. */
+private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
+    originalText: String?,
+    pronunciation: String,
+    begin: Long?,
+    end: Long?,
+    timedWords: List<AppleTimedSourceWord>,
+    phoneticSpans: List<ApplePronunciationSourceToken>,
+    rawWords: List<String>,
+) {
+    val payload = lineWideApplePronunciationPayload(
+        originalText, pronunciation, begin, end, timedWords, phoneticSpans, rawWords,
+    ) ?: return
     pronunciationState.rememberLineWide(payload, diagnostics.currentBindingContext()?.holder)
     if (lineWideRegisteredDiagnosticCount.incrementAndGet() <= 24) {
         ApplePronunciationAnchorReporter.record(
-            "stage=linewide_registered sourceChars=${source.length} " +
+            "stage=linewide_registered sourceChars=${payload.sourceText.length} " +
                 "readingChars=${pronunciation.length} " +
                 "timedWords=${timedWords.size} sourceSpans=${phoneticSpans.size} " +
                 "holderKnown=${if (diagnostics.currentBindingContext()?.holder != null) 1 else 0}",
@@ -354,6 +415,32 @@ private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
  * measurement deadline. Every pending callback is scoped to the exact holder
  * binding generation and song/revision; weak references avoid retaining rows.
  */
+internal data class AppleLineWideRetryOwner(
+    val generation: Long?, val songId: String?, val revision: Long,
+)
+
+internal object AppleLineWideRetryCoalescingPolicy {
+    fun sameOwner(existing: AppleLineWideRetryOwner, requested: AppleLineWideRetryOwner): Boolean =
+        existing == requested
+
+    /** Preserve the longer retry budget of the earlier bind. Advancing to
+     * retry=4 at a retry=1 deadline could exhaust the chain before a native
+     * source-only relayout settles, with no later holder callback to recover. */
+    fun mergedAttempt(existing: Int, incoming: Int): Int = minOf(existing, incoming)
+
+    /** A later native layout callback can need a 40ms recheck while the
+     * holder's prior 120ms backoff is still queued. Keep one ticket but let
+     * the earliest deadline win, including the reverse arrival order. */
+    fun shouldPullDeadlineEarlier(
+        existingDueAtMs: Long, nowMs: Long, newDelayMs: Long,
+    ): Boolean = nowMs + newDelayMs < existingDueAtMs
+
+    /** Do not let a late callback from a previous bind consume the next
+     * holder generation's slot even when their lyric text is identical. */
+    fun ownsSlot(currentTicket: Any?, callbackTicket: Any): Boolean =
+        currentTicket === callbackTicket
+}
+
 internal class AppleNativePronunciationLayoutRecheck(
     private val hooks: AppleLyricsSupplementHooks,
 ) {
@@ -363,13 +450,113 @@ internal class AppleNativePronunciationLayoutRecheck(
         val listener: View.OnLayoutChangeListener,
     )
 
+    private class WeakRetryBindingContext(context: AppleLyricsBindingDiagnosticContext) {
+        private val holderRef = context.holder?.let { WeakReference(it) }
+        private val hadHolder = context.holder != null
+        private val adapterRef = context.adapterInstance?.let { WeakReference(it) }
+        private val songId = context.songId
+        private val adapterClass = context.adapterClass
+        private val adapterIdentity = context.adapterIdentity
+        private val methodName = context.methodName
+        private val position = context.position
+        private val translationEnabled = context.translationEnabled
+        private val pronunciationEnabled = context.pronunciationEnabled
+        private val presentationRevision = context.presentationRevision
+
+        fun restore(): AppleLyricsBindingDiagnosticContext? {
+            val holder = holderRef?.get()
+            if (hadHolder && holder == null) return null
+            return AppleLyricsBindingDiagnosticContext(
+                songId = songId, adapterClass = adapterClass,
+                adapterIdentity = adapterIdentity, methodName = methodName,
+                holder = holder, position = position,
+                translationEnabled = translationEnabled,
+                pronunciationEnabled = pronunciationEnabled,
+                adapterInstance = adapterRef?.get(),
+                presentationRevision = presentationRevision,
+            )
+        }
+    }
+
+    private class RetryTicket(
+        val owner: AppleLineWideRetryOwner,
+        var attempt: Int,
+        var dueAtUptimeMs: Long,
+        val callback: Runnable,
+    )
+
     private val subscriptions = java.util.WeakHashMap<View, Subscription>()
+    private val pendingRetries = java.util.WeakHashMap<View, RetryTicket>()
 
     fun forget(root: View) {
+        pendingRetries.remove(root)?.let { root.removeCallbacks(it.callback) }
         val subscription = subscriptions.remove(root) ?: return
         subscription.sourceViews.forEach { reference ->
             reference.get()?.removeOnLayoutChangeListener(subscription.listener)
         }
+    }
+
+    /** Coalesce all retry sources for the exact live native holder binding.
+     * Every stored callback carries only a weak root and weak holder/adapter
+     * context; a WeakHashMap VALUE must never retain its View KEY. */
+    fun scheduleRetry(
+        root: View,
+        context: AppleLyricsBindingDiagnosticContext,
+        generation: Long?,
+        songId: String?,
+        revision: Long,
+        retry: Int,
+        delayMs: Long,
+    ) {
+        val owner = AppleLineWideRetryOwner(generation, songId, revision)
+        val nowMs = SystemClock.uptimeMillis()
+        val existing = pendingRetries[root]
+        if (existing != null && AppleLineWideRetryCoalescingPolicy.sameOwner(
+                existing.owner, owner,
+            )
+        ) {
+            existing.attempt = AppleLineWideRetryCoalescingPolicy.mergedAttempt(
+                existing.attempt, retry,
+            )
+            if (AppleLineWideRetryCoalescingPolicy.shouldPullDeadlineEarlier(
+                    existing.dueAtUptimeMs, nowMs, delayMs,
+                )
+            ) {
+                root.removeCallbacks(existing.callback)
+                if (root.postDelayed(existing.callback, delayMs)) {
+                    existing.dueAtUptimeMs = nowMs + delayMs
+                } else {
+                    // A failed re-post must not leave a false live ticket.
+                    pendingRetries.remove(root)
+                }
+            }
+            return
+        }
+        if (existing != null) {
+            pendingRetries.remove(root)
+            root.removeCallbacks(existing.callback)
+        }
+        val rootRef = WeakReference(root)
+        val contextSnapshot = WeakRetryBindingContext(context)
+        lateinit var ticket: RetryTicket
+        val callback = Runnable {
+            val currentRoot = rootRef.get() ?: return@Runnable
+            if (!AppleLineWideRetryCoalescingPolicy.ownsSlot(
+                    pendingRetries[currentRoot], ticket,
+                )
+            ) return@Runnable
+            pendingRetries.remove(currentRoot)
+            if (!currentRoot.isAttachedToWindow ||
+                hooks.lineWideBindingGeneration[currentRoot] != owner.generation ||
+                hooks.currentAppleLyricsSongId != owner.songId ||
+                hooks.nativeOnlineTranslationStore.revision() != owner.revision
+            ) return@Runnable
+            val currentContext = contextSnapshot.restore() ?: return@Runnable
+            hooks.bindLineWidePronunciation(currentContext, currentRoot, retry = ticket.attempt)
+        }
+        ticket = RetryTicket(owner, retry, nowMs + delayMs, callback)
+        pendingRetries[root] = ticket
+        if (!root.postDelayed(callback, delayMs)) pendingRetries.remove(root)
     }
 
     fun observe(
@@ -394,6 +581,10 @@ internal class AppleNativePronunciationLayoutRecheck(
         val position = context.position
         val translationEnabled = context.translationEnabled
         val pronunciationEnabled = context.pronunciationEnabled
+        // The listener lives in a WeakHashMap whose VALUE must not strongly
+        // capture its View KEY through BindingDiagnosticContext.holder.
+        // All other context fields above are already detached snapshots.
+        val presentationRevision = context.presentationRevision
         var previousGeometry = hooks.lineWidePronunciationRow.nativeSourceGeometry(root)
         var scheduled = false
         val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -429,7 +620,7 @@ internal class AppleNativePronunciationLayoutRecheck(
                     translationEnabled = translationEnabled,
                     pronunciationEnabled = pronunciationEnabled,
                     adapterInstance = adapterRef?.get(),
-                    presentationRevision = context.presentationRevision,
+                    presentationRevision = presentationRevision,
                 )
                 // A layout recheck must not bind a second translation highlighter.
                 hooks.bindLineWidePronunciation(freshContext, stillCurrent, retry = 3)
@@ -451,7 +642,9 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
     retry: Int = 0,
 ) {
     val songId = currentAppleLyricsSongId
-    val observedCells = lineWidePronunciationRow.visibleNativeCellTexts(root).orEmpty()
+    val observedCells = runCatching {
+        lineWidePronunciationRow.visibleNativeCellTexts(root).orEmpty()
+    }.getOrDefault(emptyList())
     val revision = nativeOnlineTranslationStore.revision()
     val bindingGeneration = root?.let { lineWideBindingGeneration[it] }
     val bindingIsCurrent = {
@@ -461,56 +654,70 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             requestedAppleLyricsRowVisibility().pronunciation &&
             showHangulSupplementPronunciation() && !shouldHideMandarinPronunciation()
     }
-    val payload = pronunciationState.lineWideForHolder(
-        holder = context.holder,
-        songId = songId,
-        observedSourceText = null,
-        revision = revision,
-        observedSourceCells = observedCells,
-    )
+    val payload = runCatching {
+        pronunciationState.lineWideForHolder(
+            holder = context.holder,
+            songId = songId,
+            observedSourceText = null,
+            revision = revision,
+            observedSourceCells = observedCells,
+        )
+    }.getOrNull()
     // Verify the actual Japanese source cells, independent of whether the
     // following translation is Korean, English, Chinese or something else.
     // This also prevents recycled holders from displaying the wrong line.
     // A ViewHolder-specific payload came from the same native lyric instance;
     // it may safely precede a Japanese-language translation. Source-only cached
     // lookups still require a strict no-Japanese-continuation guard.
-    val holderPayload = pronunciationState.lineWideForHolder(
-        holder = context.holder,
-        songId = songId,
-        observedSourceText = null,
-        revision = revision,
-    )
+    val holderPayload = runCatching {
+        pronunciationState.lineWideForHolder(
+            holder = context.holder,
+            songId = songId,
+            observedSourceText = null,
+            revision = revision,
+        )
+    }.getOrNull()
     val trustedHolder = payload != null && payload === holderPayload
-    val sourceMatches = payload == null ||
-        (if (trustedHolder) AppleLineWidePronunciationRowPolicy.insertionIndex(
-            payload.displayedSourceText, observedCells,
-        ) else AppleLineWidePronunciationRowPolicy.verifiedInsertionIndex(
-            payload.displayedSourceText, observedCells,
-        )) != null
-    val shown = lineWidePronunciationRow.bind(
-        root = root,
-        payload = payload.takeIf { sourceMatches },
-        currentSongId = songId,
-        currentRevision = revision,
-        visible = requestedAppleLyricsRowVisibility().pronunciation &&
-            showHangulSupplementPronunciation() && !shouldHideMandarinPronunciation(),
-        currentSourcePriority = pronunciationSourcePriority(),
-        trustedHolder = trustedHolder,
-        playbackPositionMs = { appleLyricsCurrentPlaybackPositionMs() },
-        timelineAdvancing = { playbackHooks().isTimelineAdvancing() },
-        isCurrentBinding = bindingIsCurrent,
-        onNeedsRebind = {
-            if (root != null && root.isAttachedToWindow && bindingIsCurrent()) {
-                // ReadingView already posts this outside layout; binding at
-                // retry=1 avoids duplicating the translation highlight while
-                // preserving delayed native-measurement retry windows.
-                bindLineWidePronunciation(context, root, retry = 1)
-            }
-        },
-    )
-    // The built-in Apple pronunciation text is often much smaller than the
-    // Japanese text. Keep its native position and timing, scale text only.
-    lineWidePronunciationRow.fitNativeHangulSize(root)
+    val sourceMatches = runCatching {
+        payload == null || (if (trustedHolder) {
+            AppleLineWidePronunciationRowPolicy.insertionIndex(
+                payload.displayedSourceText, observedCells,
+            )
+        } else {
+            AppleLineWidePronunciationRowPolicy.verifiedInsertionIndex(
+                payload.displayedSourceText, observedCells,
+            )
+        }) != null
+    }.getOrDefault(false)
+    val shown = AppleRowBindFailureIsolation.bindPronunciation(bind = {
+        val result = lineWidePronunciationRow.bind(
+            root = root,
+            payload = payload.takeIf { sourceMatches },
+            currentSongId = songId,
+            currentRevision = revision,
+            visible = requestedAppleLyricsRowVisibility().pronunciation &&
+                showHangulSupplementPronunciation() && !shouldHideMandarinPronunciation(),
+            currentSourcePriority = pronunciationSourcePriority(),
+            trustedHolder = trustedHolder,
+            playbackPositionMs = { appleLyricsCurrentPlaybackPositionMs() },
+            timelineAdvancing = { playbackHooks().isTimelineAdvancing() },
+            isCurrentBinding = bindingIsCurrent,
+            onNeedsRebind = {
+                if (root != null && root.isAttachedToWindow && bindingIsCurrent()) {
+                    // ReadingView already posts this outside layout; binding at
+                    // retry=1 avoids duplicating the translation highlight while
+                    // preserving delayed native-measurement retry windows.
+                    bindLineWidePronunciation(context, root, retry = 1)
+                }
+            },
+        )
+        // Preserve Apple's native position and timing while scaling text.
+        lineWidePronunciationRow.fitNativeHangulSize(root)
+        result
+    }, recover = { failure ->
+        runCatching { lineWidePronunciationRow.clear(root) }
+        runCatching { Log.w("AppleLyricsSupplement", "Pronunciation bind failed", failure) }
+    })
     if (retry == 0) {
         val meaningEnabled = AppleNativeTranslationHighlightPolicy.eligibleKoreanMeaning(
             translationVisible = requestedAppleLyricsRowVisibility().translation,
@@ -524,8 +731,10 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             enabled = meaningEnabled,
             playbackPositionMs = { appleLyricsCurrentPlaybackPositionMs() },
             observedSourceCells = observedCells,
-            observeSourceCells = {
-                lineWidePronunciationRow.visibleNativeCellTexts(root).orEmpty()
+            observeSourceCells = { currentRoot ->
+                runCatching {
+                    lineWidePronunciationRow.visibleNativeCellTexts(currentRoot).orEmpty()
+                }.getOrDefault(emptyList())
             },
             holderAdapterPosition = context.position,
             adapterOwner = context.adapterInstance,
@@ -569,16 +778,15 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             (canInterleave || nativeOnlineTranslationStore.hasHangulPronunciation(songId) ||
                 nativeOnlineTranslationStore.hasAiHangulPronunciation(songId))))
     ) {
-        val generation = lineWideBindingGeneration[root]
-        root.postDelayed({
-            if (lineWideBindingGeneration[root] == generation &&
-                currentAppleLyricsSongId == songId &&
-                nativeOnlineTranslationStore.revision() == revision &&
-                root.isAttachedToWindow
-            ) {
-                bindLineWidePronunciation(context, root, retry + 1)
-            }
-        }, if (retry == 0) 36L else if (retry == 1) 120L else 40L)
+        lineWideLayoutRecheck.scheduleRetry(
+            root = root,
+            context = context,
+            generation = lineWideBindingGeneration[root],
+            songId = songId,
+            revision = revision,
+            retry = retry + 1,
+            delayMs = if (retry == 0) 36L else if (retry == 1) 120L else 40L,
+        )
     }
     AppleLyricUiRuntimeProbe.record(
         "native_lyric_holder",
@@ -655,8 +863,74 @@ internal fun AppleLyricsSupplementHooks.hookApplePronunciationWordRendering() {
                             }
                             return@enter false
                         }
-                        val context = buildApplePronunciationWordRenderContext(vector, plan)
-                            ?: return@enter false
+                        val attempt = buildApplePronunciationWordRenderContext(vector, plan)
+                        if (attempt.context == null) {
+                            // An early native render probe can see zero cells
+                            // before the vector settles. Only a proved
+                            // unrenderable native map triggers fallback; the old
+                            // retry semantics remain for incomplete probes.
+                            if (!attempt.unrenderableNativeWords) return@enter false
+                            // The vector may differ from the getter snapshot.
+                            // Do not let a second render attempt reuse the
+                            // stale native word plan. The outer holder bind
+                            // can still install the intact line-wide Hangul
+                            // reading only if all native pronunciation cells
+                            // can be hidden in THIS same render scope.
+                            val owner = diagnostics.currentBindingContext()
+                            val fallback = ApplePronunciationRenderFailurePolicy.currentFallback(
+                                plan, currentAppleLyricsSongId,
+                                nativeOnlineTranslationStore.revision(),
+                                binding = owner,
+                                sourcePriority = pronunciationSourcePriority(),
+                                hangulVisible = requestedAppleLyricsRowVisibility().pronunciation &&
+                                    showHangulSupplementPronunciation() &&
+                                    !shouldHideMandarinPronunciation(),
+                            )
+                            val silentWords = ApplePronunciationWordRenderMapPolicy.silentFallback(
+                                attempt.observedWordKeys, attempt.nativeWordCount,
+                            )
+                            if (fallback != null && owner?.holder != null && silentWords != null) {
+                                pronunciationState.rememberLateLineWideForHolder(
+                                    fallback.copy(timedWords = nativeMainWordTimings(vector)),
+                                    owner.holder,
+                                )
+                                // U+200B, not the empty string: Apple's
+                                // renderer may reveal the original Japanese
+                                // source when a pronunciation override is "".
+                                val silentContext = ApplePronunciationWordRenderContext(
+                                    displayTextByWord = silentWords,
+                                    wordIdMethod = lyricsRuntimeMember(
+                                        AppleMusicRuntimeMember.LYRICS_NATIVE_WORD_ID_METHOD,
+                                    ),
+                                    beginMethod = lyricsRuntimeMember(
+                                        AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD,
+                                    ),
+                                    endMethod = lyricsRuntimeMember(
+                                        AppleMusicRuntimeMember.LYRICS_NATIVE_END_METHOD,
+                                    ),
+                                )
+                                if (wordKeyAmbiguityDiagnosticCount.incrementAndGet() <= 24) {
+                                    ApplePronunciationAnchorReporter.record(
+                                        "stage=render_word_fallback_registered " +
+                                            "nativeCells=${nativeVectorSize(vector)}",
+                                    )
+                                }
+                                consumeApplePronunciationRenderPlan(vector)
+                                // The scoped hook pops only when enter=true.
+                                // Make this the FINAL action: if earlier
+                                // diagnostics fail, no ThreadLocal context
+                                // must leak into the Japanese source getter.
+                                pronunciationState.pushWordRenderContext(silentContext)
+                                return@enter true
+                            }
+                            // With a missing key or truncated vector we
+                            // cannot suppress every native pronunciation
+                            // cell. Never add a second Hangul row beside
+                            // unsuppressible Japanese; retain the pending
+                            // plan if a later native probe becomes readable.
+                            return@enter false
+                        }
+                        val context = requireNotNull(attempt.context)
                         consumeApplePronunciationRenderPlan(vector)
                         reportApplePronunciationRuntimeDiagnostic(
                             stage = "render_plan_consumed",
@@ -826,23 +1100,31 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     (lyricsNativeCall(line, AppleMusicRuntimeMember.LYRICS_NATIVE_END_METHOD)
                         as Number).toLong()
                 }.getOrNull()
-                val nativeTexts = AppleLyricTextTransform.withRawReads {
-                    nativeVectorItems(mainWords, limit = 256)
-                        .filterNot { word ->
-                            runCatching {
-                                lyricsNativeCall(
-                                    word, AppleMusicRuntimeMember.LYRICS_NATIVE_WHITESPACE_METHOD,
-                                ) as? Boolean
-                            }.getOrNull() == true
-                        }
-                        .map { word ->
-                            runCatching {
-                                lyricsNativeCall(
-                                    word, AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD,
-                                ) as? String
-                            }.getOrNull().orEmpty()
-                        }
+                val nativeWordCount = nativeVectorSize(mainWords)
+                val nativeVectorWords = nativeVectorItems(
+                    mainWords, limit = ApplePronunciationWordRenderMapPolicy.MAX_NATIVE_WORDS,
+                )
+                val nativeReadouts = AppleLyricTextTransform.withRawReads {
+                    nativeVectorWords.map { word ->
+                        val whitespace = runCatching {
+                            lyricsNativeCall(
+                                word, AppleMusicRuntimeMember.LYRICS_NATIVE_WHITESPACE_METHOD,
+                            ) as? Boolean
+                        }.getOrNull() == true
+                        val text = runCatching {
+                            lyricsNativeCall(
+                                word, AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD,
+                            ) as? String
+                        }.getOrNull()
+                        text to whitespace
+                    }
                 }
+                val nativeTexts = nativeReadouts.filterNot { it.second }
+                    .map { it.first.orEmpty() }
+                val blankWhitespaceIndices = nativeReadouts.indices.filter { index ->
+                    val (text, whitespace) = nativeReadouts[index]
+                    whitespace && text?.isBlank() == true
+                }.toSet()
                 val isAiReading = userPronunciation == null &&
                     selectedPronunciation.fromSupplement &&
                     mainTimingPronunciation == onlinePronunciation && begin != null && end != null &&
@@ -866,17 +1148,51 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     },
                     pronunciation = pronunciation,
                 )
-                val candidateWords = nativeProjection?.words ?: if (sourceSpans.isNullOrEmpty()) {
-                    AppleInterleavedReadingPolicy.verifiedKanaWords(
-                        originalText.orEmpty(), nativeTexts, pronunciation,
-                    )
-                } else null
-                val safeWordReadings = candidateWords?.takeIf { words ->
+                // Independently exact all-Kana native words outrank stale
+                // optional provider spans even when those spans are present.
+                // Mixed Kanji and non-additive Kana keep the source-verified
+                // projector and its original fail-closed line-wide fallback.
+                val candidateWords = ApplePronunciationPolicy.preferExactWholeKanaWords(
+                    originalText.orEmpty(), nativeTexts, pronunciation,
+                    nativeProjection?.words,
+                )
+                val verifiedWordReadings = candidateWords?.takeIf { words ->
                     ApplePronunciationPolicy.verifiedNativeSegments(
                         pronunciation, nativeTexts, words,
                     ) != null
                 }
-                if (nativeProjection?.approximate == true && safeWordReadings != null) {
+                // Avoid reflected word-id/clock reads for lines that already
+                // need the fallback. Only a complete source-to-sound map can
+                // request ownership of Apple's individually keyed word cells.
+                val nativeKeys = if (verifiedWordReadings != null)
+                    nativeVectorWords.map { word -> lyricsWordKey(word) } else emptyList()
+                val nativeKeysUnique = verifiedWordReadings == null ||
+                    ApplePronunciationWordRenderMapPolicy.hasUnambiguousOwnership(
+                        nativeKeys,
+                        expectedWordCount = nativeWordCount,
+                        blankWhitespaceIndices = blankWhitespaceIndices,
+                    )
+                val safeWordReadings = verifiedWordReadings?.takeIf { nativeKeysUnique }
+                if (!nativeKeysUnique) {
+                    // Duplicate source-cell identities overwrite sound;
+                    // missing identities leave source glyphs in the reading.
+                    // Keep the full sound in the line-wide path instead.
+                    if (wordKeyAmbiguityDiagnosticCount.incrementAndGet() <= 24) {
+                        val presentKeys = nativeKeys.filterNotNull()
+                        val duplicateKeys = presentKeys.size - presentKeys.toSet().size
+                        ApplePronunciationAnchorReporter.record(
+                            "stage=native_word_key_ambiguous_fallback " +
+                                "nativeCells=$nativeWordCount " +
+                                "enumeratedCells=${nativeVectorWords.size} " +
+                                "missingNativeKeys=${nativeKeys.count { it == null }} " +
+                                "duplicateNativeKeys=$duplicateKeys " +
+                                "alignedWordRows=${verifiedWordReadings?.size ?: 0}",
+                        )
+                    }
+                }
+                if (nativeProjection?.approximate == true && safeWordReadings != null &&
+                    safeWordReadings === nativeProjection?.words
+                ) {
                     reportApplePronunciationRuntimeDiagnostic(
                         stage = "native_reading_approximate_fallback",
                         details = "words=${nativeTexts.size},sourceSpans=${sourceSpans?.size ?: 0}," +
@@ -895,7 +1211,17 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     nativeWords = nativeTexts,
                     alignedWords = safeWordReadings,
                 )
-                if (presentation == ApplePronunciationPresentationMode.LINE_WIDE) {
+                if (presentation == ApplePronunciationPresentationMode.HIDDEN) {
+                    // The old-cache pronunciation can contain an unattached
+                    // Hangul jamo. Do not route it to the Latin word splitter
+                    // or silently display its Japanese main-word vector as
+                    // another phonetic line. Wait for a valid refreshed track.
+                    if (onlineFallback) pronunciationState.forgetLineWide(
+                        currentAppleLyricsSongId, originalText,
+                        diagnostics.currentBindingContext()?.holder,
+                    )
+                    emptyApplePronunciationWords(original, mainWords) ?: original
+                } else if (presentation == ApplePronunciationPresentationMode.LINE_WIDE) {
                     if (onlineFallback) {
                         rememberLineWideApplePronunciation(
                             originalText = originalText,
@@ -941,6 +1267,21 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                             vector = vector,
                             pronunciation = pronunciation,
                             alignedWords = safeWordReadings,
+                            lateLineWideFallback = if (onlineFallback &&
+                                RomanizationPolicy.isHangulPronunciation(pronunciation)
+                            ) lineWideApplePronunciationPayload(
+                                originalText, pronunciation, begin, end,
+                                timedWords = emptyList(),
+                                phoneticSpans = sourceSpans.orEmpty().map { span ->
+                                    ApplePronunciationSourceToken(
+                                        sourceStart = span.start,
+                                        sourceEnd = span.end,
+                                        hangul = span.hangul,
+                                        sourceText = span.source,
+                                    )
+                                },
+                                rawWords = nativeTexts,
+                            ) else null,
                         )
                         reportApplePronunciationRuntimeDiagnostic(
                             stage = "word_track_registered",
@@ -1320,8 +1661,16 @@ private fun AppleLyricsSupplementHooks.registerApplePronunciationRenderPlan(
     vector: Any,
     pronunciation: String,
     alignedWords: List<com.juren233.hyperlyricsenhanced.lyric.model.LyricWordPronunciation>? = null,
+    lateLineWideFallback: AppleLineWidePronunciationPayload? = null,
 ) {
-    pronunciationState.registerRenderPlan(vector, ApplePronunciationRenderPlan(pronunciation, alignedWords))
+    val owner = if (lateLineWideFallback != null)
+        ApplePronunciationRenderOwner.fromBinding(diagnostics.currentBindingContext()) else null
+    pronunciationState.registerRenderPlan(vector, ApplePronunciationRenderPlan(
+        pronunciation = pronunciation,
+        alignedWords = alignedWords,
+        lateLineWideFallback = lateLineWideFallback.takeIf { owner != null },
+        lateFallbackOwner = owner,
+    ))
 }
 
 private fun AppleLyricsSupplementHooks.consumeApplePronunciationRenderPlan(vector: Any): ApplePronunciationRenderPlan? =
@@ -1335,33 +1684,57 @@ internal fun AppleLyricsSupplementHooks.clearPendingApplePronunciationRenderPlan
  * 为 Apple 主句原生 word 生成仅在当前渲染栈生效的发音文本映射。
  * 发音片段沿用每个主句 word 的原生时间，不创建额外 native 对象。
  */
+private data class ApplePronunciationWordRenderAttempt(
+    val context: ApplePronunciationWordRenderContext? = null,
+    val unrenderableNativeWords: Boolean = false,
+    val observedWordKeys: List<ApplePronunciationWordKey?> = emptyList(),
+    val nativeWordCount: Int = 0,
+)
+
 private fun AppleLyricsSupplementHooks.buildApplePronunciationWordRenderContext(
     vector: Any,
     plan: ApplePronunciationRenderPlan,
-): ApplePronunciationWordRenderContext? {
-    val words = nativeVectorItems(vector, limit = 256)
-    val contentWords = words.filterNot { word ->
+): ApplePronunciationWordRenderAttempt {
+    val nativeCount = nativeVectorSize(vector)
+    val words = nativeVectorItems(
+        vector, limit = ApplePronunciationWordRenderMapPolicy.MAX_NATIVE_WORDS,
+    )
+    val contentIndices = words.indices.filter { index ->
         runCatching {
             lyricsNativeCall(
-                word,
+                words[index],
                 AppleMusicRuntimeMember.LYRICS_NATIVE_WHITESPACE_METHOD,
             ) as? Boolean
-        }.getOrNull() == true
+        }.getOrNull() != true
     }
-    val mainWordTexts = AppleLyricTextTransform.withRawReads {
-        contentWords.map { word ->
+    val rawWordTexts = AppleLyricTextTransform.withRawReads {
+        words.map { word ->
             runCatching {
                 lyricsNativeCall(word, AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD)
                     as? String
-            }.getOrNull().orEmpty()
+            }.getOrNull()
         }
     }
+    val mainWordTexts = contentIndices.map { index -> rawWordTexts[index].orEmpty() }
+    val contentIndexSet = contentIndices.toHashSet()
+    val blankWhitespaceIndices = words.indices.filter { index ->
+        index !in contentIndexSet && rawWordTexts[index]?.isBlank() == true
+    }.toSet()
     val segments = ApplePronunciationPolicy.displaySegments(
         pronunciation = plan.pronunciation,
         mainWordTexts = mainWordTexts,
         alignedWords = plan.alignedWords,
     )
-    if (segments.isEmpty()) return null
+    if (segments.isEmpty()) {
+        if (!ApplePronunciationRenderFailurePolicy.hasUnmappablePopulatedVector(
+                plan.pronunciation, nativeCount, words.size, mainWordTexts,
+        )) return ApplePronunciationWordRenderAttempt()
+        return ApplePronunciationWordRenderAttempt(
+            unrenderableNativeWords = true,
+            observedWordKeys = words.map { word -> lyricsWordKey(word) },
+            nativeWordCount = nativeCount,
+        )
+    }
     reportApplePronunciationRuntimeDiagnostic(
         stage = "word_segments_mapped",
         details = "mainWordCount=${mainWordTexts.size}, " +
@@ -1369,22 +1742,55 @@ private fun AppleLyricsSupplementHooks.buildApplePronunciationWordRenderContext(
         dedupeKey = "word_segments_mapped:${mainWordTexts.size}:${segments.size}",
     )
 
-    val displayTextByWord = LinkedHashMap<ApplePronunciationWordKey, String>(words.size)
-    words.forEach { word ->
-        lyricsWordKey(word)?.let { key -> displayTextByWord[key] = "" }
+    // A stable native key can be shared by multiple JavaCPP wrappers of ONE
+    // word, but duplicate keys inside this single vector are not a unique
+    // source-cell mapping. Never silently assign the second cell's Hangul to
+    // the first or expose an unkeyed Japanese source glyph as a reading.
+    val keys = words.map { word -> lyricsWordKey(word) }
+    val displayTextByWord = if (RomanizationPolicy.isHangulPronunciation(plan.pronunciation)) {
+        ApplePronunciationWordRenderMapPolicy.build(
+            allWords = keys,
+            contentWords = contentIndices.map(keys::get),
+            segments = segments,
+            expectedWordCount = nativeCount,
+            blankWhitespaceIndices = blankWhitespaceIndices,
+        ) ?: run {
+            if (wordKeyAmbiguityDiagnosticCount.incrementAndGet() <= 24) {
+                val presentKeys = keys.filterNotNull()
+                val duplicateKeys = presentKeys.size - presentKeys.toSet().size
+                ApplePronunciationAnchorReporter.record(
+                    "stage=render_word_key_ambiguous " +
+                        "nativeCells=$nativeCount enumeratedCells=${words.size} " +
+                        "missingNativeKeys=${keys.count { it == null }} " +
+                        "duplicateNativeKeys=$duplicateKeys " +
+                        "alignedWordRows=${contentIndices.size}",
+                )
+            }
+            return ApplePronunciationWordRenderAttempt(
+                unrenderableNativeWords = true,
+                observedWordKeys = keys,
+                nativeWordCount = nativeCount,
+            )
+        }
+    } else {
+        // Preserve the pre-C legacy Latin behavior; C's strict source-to-sound
+        // ownership proof applies only to independently aligned Hangul cells.
+        LinkedHashMap<ApplePronunciationWordKey, String>(keys.size).apply {
+            keys.forEach { key -> key?.let { put(it, "") } }
+            contentIndices.forEachIndexed { index, wordIndex ->
+                keys[wordIndex]?.let { put(it, segments[index]) }
+            }
+        }
     }
-    contentWords.forEachIndexed { index, word ->
-        val key = lyricsWordKey(word) ?: return@forEachIndexed
-        val segment = segments[index]
-        // Apple already lays out the native cells; inserted trailing spaces
-        // create false word gaps and can trigger an unwanted Hangul wrap.
-        displayTextByWord[key] = segment
-    }
-    return ApplePronunciationWordRenderContext(
-        displayTextByWord = displayTextByWord,
-        wordIdMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_WORD_ID_METHOD),
-        beginMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD),
-        endMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_END_METHOD),
+    // Apple already lays out native cells; do not inject text separators or
+    // guessed clock boundaries into the position-preserving word renderer.
+    return ApplePronunciationWordRenderAttempt(
+        context = ApplePronunciationWordRenderContext(
+            displayTextByWord = displayTextByWord,
+            wordIdMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_WORD_ID_METHOD),
+            beginMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD),
+            endMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_END_METHOD),
+        ),
     )
 }
 

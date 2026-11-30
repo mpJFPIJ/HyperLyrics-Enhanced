@@ -112,8 +112,10 @@ internal class AppleVisibleMetadataDiagnostics(
                                 "Apple Music 元数据链路: " +
                                     "seq=${host.nextTraceSequence()}, " +
                                     "event=debug_visible_view, trigger=$trigger, " +
-                                    "selected=$mediaId, alias=${alias?.title}/${alias?.artist}, " +
-                                    "text=${text.take(120)}, " +
+                                    "selected=$mediaId, " +
+                                    "aliasTitlePresent=${!alias?.title.isNullOrBlank()}, " +
+                                    "aliasArtistPresent=${!alias?.artist.isNullOrBlank()}, " +
+                                    "textPresent=${text.isNotBlank()}, " +
                                     "view=${viewDescription(view)}, " +
                                     "parents=${viewParentChain(view)}"
                             )

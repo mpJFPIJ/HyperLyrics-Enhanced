@@ -12,12 +12,15 @@ import com.juren233.hyperlyricsenhanced.service.scheduler.LyricScheduler
 import com.juren233.hyperlyricsenhanced.service.scheduler.LyricSchedulerListener
 import com.juren233.hyperlyricsenhanced.utils.LogManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import com.juren233.hyperlyricsenhanced.common.RootConstants
 import com.juren233.hyperlyricsenhanced.common.ClassicAodSongInfoConfig
@@ -38,13 +41,23 @@ class AppLyricSink(
     @Volatile
     private var cachedLyricLines: List<LrcLine>? = null
     @Volatile
-    private var cachedLyricHash: Int = 0
+    private var cachedRawInput: AppLyricRawInputKey? = null
 
     private val sourceManager = ServiceSourceManager(context)
     private val lyricScheduler = LyricScheduler(context, scope, this)
+    private val songNoticeLock = Any()
+    @Volatile
+    private var latestProcessedSongEpoch = -1L
+    @Volatile
+    private var latestNotifiedSongEpoch = -1L
 
     private var collectJob: Job? = null
+    @Volatile
     private var fetchJob: Job? = null
+    @Volatile
+    private var activeFetchRawInput: AppLyricRawInputKey? = null
+    @Volatile
+    private var previousLyricSource: Int? = null
     @Volatile
     private var isCurrentlyPlaying: Boolean = false
     @Volatile
@@ -54,21 +67,33 @@ class AppLyricSink(
 
     /**
      * 取词代次。新 fetch 启动、切歌、停止、清空状态时自增；
-     * getLyrics 路径无挂起点，被 cancel 的旧 fetch 仍会跑完，必须凭代次拒绝回写，
-     * 否则新旧两个 fetch 完成回调并发重启调度器（Issue #34 孤儿 ticker 的源头）。
+     * Some providers run blocking IO even when coroutine cancellation occurs.
+     * Revalidate this generation after IO returns so an obsolete result never
+     * revives an older song or scheduler (Issue #34).
      */
     private val fetchGeneration = AtomicLong(0L)
 
-    fun startCollecting(lyricUpdateFlow: Flow<SyncData>, newSongFlow: Flow<Unit>) {
-        collectJob = scope.launch(Dispatchers.Default) {
+    fun startCollecting(lyricUpdateFlow: Flow<SyncData>, newSongFlow: Flow<Long>) {
+        // Metadata snapshots, early song notices and fetch publications must
+        // share the service Main dispatcher to avoid check/commit races.
+        collectJob = scope.launch {
             lyricUpdateFlow.conflate().collectLatest { data -> processSyncData(data) }
         }
         scope.launch {
-            newSongFlow.collect {
-                fetchJob?.cancel()
-                fetchJob = null
-                fetchGeneration.incrementAndGet()
-                lyricScheduler.stop()
+            newSongFlow.collect { songEpoch ->
+                synchronized(songNoticeLock) {
+                    latestNotifiedSongEpoch = maxOf(latestNotifiedSongEpoch, songEpoch)
+                    if (AppLyricFetchPolicy.shouldRetireForEarlySongNotice(
+                            songEpoch, latestProcessedSongEpoch,
+                        )
+                    ) {
+                        fetchJob?.cancel()
+                        fetchJob = null
+                        fetchGeneration.incrementAndGet()
+                        activeFetchRawInput = null
+                        lyricScheduler.stop()
+                    }
+                }
             }
         }
     }
@@ -79,6 +104,8 @@ class AppLyricSink(
         fetchJob?.cancel()
         fetchJob = null
         fetchGeneration.incrementAndGet()
+        activeFetchRawInput = null
+        previousLyricSource = null
         lyricScheduler.stop()
     }
 
@@ -86,12 +113,15 @@ class AppLyricSink(
         fetchJob?.cancel()
         fetchJob = null
         fetchGeneration.incrementAndGet()
+        activeFetchRawInput = null
+        previousLyricSource = null
         currentSongIdentifier = ""
         isCurrentlyPlaying = false
         cachedLyricLines = null
-        cachedLyricHash = 0
+        cachedRawInput = null
         lastDispatchedLrc = ""
         lyricScheduler.stop()
+        DynamicLyricData.clearBitmaps()
         DynamicLyricData.updateLoadingAlbumArt(false)
         DynamicLyricData.updateFetchingLyrics(false)
         DynamicLyricData.updateAnchor(0L, false)
@@ -100,7 +130,24 @@ class AppLyricSink(
         notificationPresenter.clearNotifications()
     }
 
+    private fun suspendLyricPresentation() {
+        fetchJob?.cancel()
+        fetchJob = null
+        fetchGeneration.incrementAndGet()
+        activeFetchRawInput = null
+        lyricScheduler.stop()
+        DynamicLyricData.updateFetchingLyrics(false)
+    }
+
     private suspend fun processSyncData(data: SyncData) {
+        val obsoleteSongEvent = synchronized(songNoticeLock) {
+            if (data.songEpoch < latestNotifiedSongEpoch) true
+            else {
+                latestProcessedSongEpoch = maxOf(latestProcessedSongEpoch, data.songEpoch)
+                false
+            }
+        }
+        if (obsoleteSongEvent) return
         if (data.currentPackageName.isEmpty()) {
             clearState()
             return
@@ -122,6 +169,7 @@ class AppLyricSink(
         )
 
         if (pauseListening || (!isWhitelisted && !classicAodSongInfoEnabled)) {
+            suspendLyricPresentation()
             isCurrentlyPlaying = false
             DynamicLyricData.updateAnchor(data.position, false)
             DynamicLyricData.updateRightTitles(
@@ -143,6 +191,9 @@ class AppLyricSink(
         }
         if (!cachedNotificationEnabled) {
             LogManager.w("AppLyricSink", "通知权限未授予，跳过处理")
+            suspendLyricPresentation()
+            isCurrentlyPlaying = false
+            DynamicLyricData.updateAnchor(data.position, false)
             return
         }
 
@@ -158,22 +209,32 @@ class AppLyricSink(
             val shouldExtract = progressColorEnabled || highlightColorEnabled || songInfoHighlightColorEnabled
 
             val colors = if (shouldExtract) {
-                AlbumImageHelper.extractColors(data.albumBitmap)
+                // Palette extraction scales and inspects bitmap pixels; it
+                // must not block Main while metadata/ticker commits serialize.
+                withContext(Dispatchers.Default) { AlbumImageHelper.extractColors(data.albumBitmap) }
             } else {
                 val default = "#E0E0E0".toColorInt()
                 AlbumImageHelper.ExtractedColors(default, default)
             }
+            // The bitmap calculation may have been superseded by a new song
+            // notice while on Default. Never publish that older palette.
+            if (data.songEpoch < latestNotifiedSongEpoch) return
             LogManager.d("AppLyricSink", "正在提取封面取色: 主色=${String.format("#%06X", 0xFFFFFF and colors.main)}, 次色=${String.format("#%06X", 0xFFFFFF and colors.secondary)}")
             DynamicLyricData.updateColor(colors.main, colors.secondary)
         }
 
         // 1. 新歌初始化与缓存清空
         if (isSongChanged) {
-            fetchJob?.cancel()
-            fetchJob = null
+            synchronized(songNoticeLock) {
+                fetchJob?.cancel()
+                fetchJob = null
+                fetchGeneration.incrementAndGet()
+                activeFetchRawInput = null
+                currentSongIdentifier = data.identifier
+            }
             cachedLyricLines = null
-            cachedLyricHash = 0
-            currentSongIdentifier = data.identifier
+            cachedRawInput = null
+            DynamicLyricData.updateFetchingLyrics(false)
             lyricScheduler.stop()
 
             // 一切歌，就发送 艺术家 - 标题 的通知，当作占位符
@@ -192,56 +253,126 @@ class AppLyricSink(
         currentSyncData = data
 
         val lyricSource = sp.getInt(ServiceConstants.KEY_SERVICE_LYRIC_SOURCE, ServiceConstants.DEFAULT_SERVICE_LYRIC_SOURCE)
+        val sourceChanged = AppLyricFetchPolicy.sourceChanged(previousLyricSource, lyricSource)
+        previousLyricSource = lyricSource
+        if (sourceChanged && !isSongChanged) {
+            fetchJob?.cancel()
+            fetchJob = null
+            fetchGeneration.incrementAndGet()
+            activeFetchRawInput = null
+            cachedLyricLines = null
+            cachedRawInput = null
+            lastDispatchedLrc = ""
+            DynamicLyricData.updateFetchingLyrics(false)
+            lyricScheduler.stop()
+        }
 
         // 2. 本地元数据与在线歌词获取和解析（如果在歌曲生命周期中延迟到达或需要重新解析）
         val source = sourceManager.getSource(lyricSource)
-        val currentRawLyric = when (lyricSource) {
-            ServiceConstants.LYRIC_SOURCE_AUTO -> data.lyricInfoRaw ?: data.lyricRaw
-            ServiceConstants.LYRIC_SOURCE_LYRIC_INFO -> data.lyricInfoRaw
-            ServiceConstants.LYRIC_SOURCE_LRC -> data.lyricRaw
-            else -> null
+        val currentRawInput = AppLyricFetchPolicy.inputKey(
+            lyricSource, data.lyricInfoRaw, data.lyricRaw,
+        )
+        // A -> B -> A while B is in flight must revoke B, even though the
+        // existing A cache means no *new* fetch is necessary.
+        if (AppLyricFetchPolicy.shouldCancelStaleFetch(
+                fetchJob?.isActive == true, activeFetchRawInput, currentRawInput,
+            )
+        ) {
+            fetchJob?.cancel()
+            fetchJob = null
+            fetchGeneration.incrementAndGet()
+            activeFetchRawInput = null
         }
-        val currentRawHash = currentRawLyric?.hashCode() ?: 0
 
-        val needFetchLyrics = (cachedLyricLines == null && fetchJob == null) ||
-                              (currentRawLyric != null && currentRawHash != cachedLyricHash)
+        val needFetchLyrics = AppLyricFetchPolicy.shouldFetch(
+            hasCachedLines = cachedLyricLines != null,
+            cachedRawInput = cachedRawInput,
+            currentRawInput = currentRawInput,
+            activeFetch = fetchJob?.isActive == true,
+            activeFetchRawInput = activeFetchRawInput,
+        )
 
+        if (data.songEpoch < latestNotifiedSongEpoch) return
         if (needFetchLyrics && lyricSource != ServiceConstants.LYRIC_SOURCE_TITLE) {
             fetchJob?.cancel()
             val generation = fetchGeneration.incrementAndGet()
-            fetchJob = scope.launch(Dispatchers.IO) {
+            activeFetchRawInput = currentRawInput
+            fetchJob = scope.launch {
                 val isOnline = lyricSource == ServiceConstants.LYRIC_SOURCE_ONLINE
-                if (isOnline) {
-                    DynamicLyricData.updateFetchingLyrics(true)
-                }
+                try {
+                    var attempt = 0
+                    while (true) {
+                        if (attempt > 0) {
+                            val retryDelay = AppLyricFetchPolicy.onlineRetryDelayMs(lyricSource, attempt)
+                                ?: break
+                            delay(retryDelay)
+                        }
+                        if (isOnline) DynamicLyricData.updateFetchingLyrics(true)
+                        var fetchFailed = false
+                        val rawLines = try {
+                            withContext(Dispatchers.IO) { source.getLyrics(data) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            fetchFailed = true
+                            LogManager.w(
+                                "AppLyricSink",
+                                "歌词获取失败，按退避策略重试: type=${failure.javaClass.simpleName}",
+                            )
+                            null
+                        }
 
-                val rawLines = source.getLyrics(data)
+                        // Superseded fetches may finish despite cancellation.
+                        // Verify and publish on Main using the newest state.
+                        val latest = currentSyncData
+                        if (latest == null || currentSongIdentifier != data.identifier ||
+                            latest.identifier != data.identifier || latest.songEpoch != data.songEpoch ||
+                            fetchGeneration.get() != generation ||
+                            data.songEpoch < latestNotifiedSongEpoch
+                        ) break
+                        if (!fetchFailed && !rawLines.isNullOrEmpty()) {
+                            cachedLyricLines = rawLines
+                            cachedRawInput = currentRawInput
+                            lastDispatchedLrc = ""
+                            lyricScheduler.updateLyrics(rawLines, isSongChanged)
+                            lyricScheduler.updateSyncData(latest)
+                            lyricScheduler.startSchedulers(
+                                isSongChanged, playStateChanged || latest.isPlaying != data.isPlaying,
+                            )
+                            notificationPresenter.updateState(DynamicLyricData.currentState, force = true)
+                        } else if (!fetchFailed) {
+                            // 歌词拉取完成但为空，代表“歌词源无数据”静态状态
+                            cachedLyricLines = emptyList()
+                            cachedRawInput = currentRawInput
+                            lyricScheduler.updateLyrics(null, isSongChanged)
+                            lyricScheduler.updateSyncData(latest)
+                            lyricScheduler.startSchedulers(
+                                isSongChanged, playStateChanged || latest.isPlaying != data.isPlaying,
+                            )
 
-                if (isOnline) {
-                    DynamicLyricData.updateFetchingLyrics(false)
-                }
-
-                // getLyrics 无挂起点，被更新的取词取代后仍会跑到这里：凭代次拒绝回写，
-                // 防止新旧 fetch 双完成并发重启调度器。
-                if (currentSongIdentifier == data.identifier && fetchGeneration.get() == generation) {
-                    if (!rawLines.isNullOrEmpty()) {
-                        cachedLyricLines = rawLines
-                        cachedLyricHash = currentRawHash
-                        lastDispatchedLrc = ""
-                        lyricScheduler.updateLyrics(rawLines, isSongChanged)
-                        lyricScheduler.updateSyncData(data)
-                        lyricScheduler.startSchedulers(isSongChanged, playStateChanged)
-                        notificationPresenter.updateState(DynamicLyricData.currentState, force = true)
-                    } else {
-                        // 歌词拉取完成但为空，代表“歌词源无数据”静态状态
-                        cachedLyricLines = emptyList()
-                        cachedLyricHash = currentRawHash
-                        lyricScheduler.updateLyrics(null, isSongChanged)
-
-                        val noLyricText = context.getString(com.juren233.hyperlyricsenhanced.R.string.no_lyric_data)
-                        lastDispatchedLrc = noLyricText
-                        notificationPresenter.dispatchLyricContent(noLyricText, data, false)
-                        notificationPresenter.updateState(DynamicLyricData.currentState, force = true)
+                            val noLyricText = context.getString(com.juren233.hyperlyricsenhanced.R.string.no_lyric_data)
+                            if (lastDispatchedLrc != noLyricText) {
+                                lastDispatchedLrc = noLyricText
+                                notificationPresenter.dispatchLyricContent(noLyricText, latest, false)
+                                notificationPresenter.updateState(DynamicLyricData.currentState, force = true)
+                            }
+                        }
+                        if (!isOnline || !rawLines.isNullOrEmpty()) break
+                        // Keep the no-lyric placeholder visible but do not keep
+                        // the UI stuck in an active fetching state during backoff.
+                        DynamicLyricData.updateFetchingLyrics(false)
+                        attempt++
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    LogManager.w(
+                        "AppLyricSink",
+                        "歌词获取失败，等待后续媒体更新重试: type=${failure.javaClass.simpleName}",
+                    )
+                } finally {
+                    if (fetchGeneration.get() == generation) {
+                        if (isOnline) DynamicLyricData.updateFetchingLyrics(false)
                     }
                 }
             }
@@ -255,6 +386,7 @@ class AppLyricSink(
         if (linesCache != null) {
             if (linesCache.isNotEmpty()) {
                 // 有有效的滚动歌词：更新调度状态
+                lyricScheduler.updateLyrics(linesCache, isSongChanged)
                 lyricScheduler.updateSyncData(data)
                 lyricScheduler.startSchedulers(isSongChanged, playStateChanged)
             } else {

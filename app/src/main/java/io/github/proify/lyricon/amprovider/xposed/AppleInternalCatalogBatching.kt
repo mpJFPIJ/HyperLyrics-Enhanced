@@ -173,7 +173,9 @@ private fun AppleInternalCatalogResolver.publishOriginalEntityResult(
             "storefronts=${storefronts.joinToString(",")}, " +
             "fallback=${storefronts.size > 1}, " +
             "batch=$batchSize, priority=${request.priority}, hit=${alias != null}, " +
-            "value=${alias?.title}/${alias?.artist}/${alias?.album}"
+            "titlePresent=${!alias?.title.isNullOrBlank()}, " +
+            "artistPresent=${!alias?.artist.isNullOrBlank()}, " +
+            "albumPresent=${!alias?.album.isNullOrBlank()}"
     )
     request.callbacks.forEach { callback -> resultDelivery.enqueue { callback(alias) } }
 }
@@ -494,7 +496,8 @@ internal fun AppleInternalCatalogResolver.finishLocalizedRequest(
             "entityType=${request.entityType}, " +
             "selection=${request.selection}, storefront=${request.storefront}, " +
             "language=${request.language}, priority=${request.priority}, " +
-            "value=${alias?.title}/${alias?.artist}"
+            "titlePresent=${!alias?.title.isNullOrBlank()}, " +
+            "artistPresent=${!alias?.artist.isNullOrBlank()}"
     )
     callbacks.forEach { callback -> resultDelivery.enqueue { callback(alias) } }
 }
@@ -539,7 +542,9 @@ internal fun AppleInternalCatalogResolver.finishResolve(
     val callbacks = dispatch.drainOriginalSongCallbacks(metadata.id)
     ProviderLogger.info(
         "Apple 内部原名查询完成: id=${metadata.id}, genre=${metadata.genre}, " +
-            "languages=$canonicalLanguages, selected=${originalAlias?.title}/${originalAlias?.artist}"
+            "languages=$canonicalLanguages, aliasFound=${originalAlias != null}, " +
+            "titlePresent=${!originalAlias?.title.isNullOrBlank()}, " +
+            "artistPresent=${!originalAlias?.artist.isNullOrBlank()}"
     )
     val resolution = OriginalResolution(
         alias = originalAlias,

@@ -208,6 +208,25 @@ class AppleLyricsScrollPresentationStateTest {
         assertFalse(state.ownsViewport(host, adapterA, "A"))
     }
 
+    @Test fun `viewport bind result identifies delayed native rows without granting stale ownership`() {
+        val state = AppleLyricsScrollPresentationState()
+        val host = Any()
+        val oldAdapter = Any()
+        val newAdapter = Any()
+        assertEquals(AppleLyricsViewportBindResult.ADMITTED,
+            state.bindPresentedViewport(host, oldAdapter, "A", hasAttachedRows = false))
+        state.clearSnapshot()
+
+        assertEquals(AppleLyricsViewportBindResult.REJECTED_PRIOR_VISIT,
+            state.bindPresentedViewport(host, oldAdapter, "B", hasAttachedRows = false))
+        assertEquals(AppleLyricsViewportBindResult.DEFERRED_ATTACHED_ROWS,
+            state.bindPresentedViewport(host, newAdapter, "B", hasAttachedRows = true))
+        assertFalse(state.ownsViewport(host, newAdapter, "B"))
+        assertEquals(AppleLyricsViewportBindResult.ADMITTED,
+            state.bindPresentedViewport(host, newAdapter, "B", hasAttachedRows = false))
+        assertTrue(state.ownsViewport(host, newAdapter, "B"))
+    }
+
     @Test
     fun `drag cancels only the matching hosts restore and releases the preserved anchor`() {
         val state = AppleLyricsScrollPresentationState()
@@ -283,6 +302,50 @@ class AppleLyricsScrollPresentationStateTest {
         assertFalse(state.shouldPreserveTopSnapshot("b", 0))
 
         state.clearPreservedTopSnapshotIfScrolled("a", 4)
+        assertFalse(state.shouldPreserveTopSnapshot("a", 0))
+    }
+
+    @Test
+    fun `drag in first row revokes failed restore after listener already ended`() {
+        val state = AppleLyricsScrollPresentationState()
+        val host = Any()
+        val adapter = Any()
+        state.bindPresentedViewport(host, adapter, "a", hasAttachedRows = false)
+        assertTrue(state.acceptSnapshot(host, adapter, "a", snapshot(20)))
+        val listener = Listener()
+        state.setPendingRestore(host, listener)
+        assertTrue(state.clearPendingRestoreIf(listener))
+        state.markRestoreFailed("a")
+        state.finishPresentation()
+        assertTrue(state.shouldPreserveTopSnapshot("a", 0))
+        // The restore listener has already been removed on failure. An
+        // explicit drag entirely within row 0 cannot rely on a nonzero
+        // first-visible position to clear the protected row-20 anchor.
+        assertNull(state.cancelRestoreForUserDrag(Any()))
+        assertTrue(state.shouldPreserveTopSnapshot("a", 0))
+        assertNull(state.cancelRestoreForUserDrag(host))
+        assertFalse(state.shouldPreserveTopSnapshot("a", 0))
+        assertNull(state.snapshotFor("a"))
+        assertTrue(state.acceptSnapshot(host, adapter, "a", snapshot(0)))
+        assertEquals(0, state.snapshotFor("a")?.firstPosition)
+    }
+
+    @Test
+    fun `drag for another host cannot erase failed anchor or active presentation`() {
+        val state = AppleLyricsScrollPresentationState()
+        val host = Any()
+        val adapter = Any()
+        state.bindPresentedViewport(host, adapter, "a", hasAttachedRows = false)
+        assertTrue(state.acceptSnapshot(host, adapter, "a", snapshot(20)))
+        state.markRestoreFailed("a")
+        state.beginPresentation()
+        assertNull(state.cancelRestoreForUserDrag(Any()))
+        assertTrue(state.isPresentationInFlight())
+        assertTrue(state.shouldPreserveTopSnapshot("a", 0))
+        assertNull(state.cancelRestoreForUserDrag(host))
+        // The already-finished listener is not a license to finish a
+        // possibly independent in-flight presentation transaction.
+        assertTrue(state.isPresentationInFlight())
         assertFalse(state.shouldPreserveTopSnapshot("a", 0))
     }
 

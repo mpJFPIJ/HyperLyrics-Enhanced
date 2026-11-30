@@ -14,6 +14,7 @@ import io.github.proify.extensions.json
 import com.juren233.hyperlyricsenhanced.lyric.model.Song
 import io.github.proify.lyricon.amprovider.xposed.model.AppleSong
 import kotlinx.serialization.ExperimentalSerializationApi
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -78,6 +79,30 @@ internal object AppleSongCacheAtomicFile {
             )
         } finally {
             staged.delete()
+        }
+    }
+}
+
+/** Cache files are reconstructible, so reject implausibly large or growing compressed input. */
+internal object AppleSongCacheReadLimit {
+    private const val MAX_COMPRESSED_CACHE_BYTES = 17 * 1024 * 1024
+
+    fun read(file: File, maxBytes: Int = MAX_COMPRESSED_CACHE_BYTES): ByteArray? {
+        require(maxBytes > 0 && maxBytes < Int.MAX_VALUE)
+        if (!file.isFile || file.length() > maxBytes) return null
+        return file.inputStream().use { input ->
+            val output = ByteArrayOutputStream(minOf(maxBytes, 8192))
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val count = input.read(buffer, 0, minOf(buffer.size, maxBytes - total + 1))
+                if (count < 0) break
+                if (count == 0) throw IOException("Song cache reader made no progress")
+                if (total > maxBytes - count) return null
+                output.write(buffer, 0, count)
+                total += count
+            }
+            output.toByteArray()
         }
     }
 }
@@ -215,12 +240,12 @@ object DiskSongManager {
         decode: (String) -> T,
     ): T? {
         if (!BuildConfig.DEBUG) {
-            return file.takeIf(File::exists)?.readBytes()?.inflate()?.let {
+            return AppleSongCacheReadLimit.read(file)?.inflate()?.let {
                 decode(it.toString(Charsets.UTF_8))
             }
         }
         val startNs = System.nanoTime()
-        val bytes = file.takeIf(File::exists)?.readBytes()
+        val bytes = AppleSongCacheReadLimit.read(file)
         val readNs = System.nanoTime()
         if (bytes == null) {
             ProviderLogger.diagnostic(

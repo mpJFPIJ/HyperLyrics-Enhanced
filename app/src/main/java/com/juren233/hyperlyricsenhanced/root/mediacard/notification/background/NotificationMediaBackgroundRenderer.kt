@@ -29,10 +29,13 @@ import com.juren233.hyperlyricsenhanced.common.color.ColorExtractor
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaFlowTone
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaSoftArtworkFactory
 import com.juren233.hyperlyricsenhanced.root.mediacard.background.MediaSoftPaletteExtractor
+import com.juren233.hyperlyricsenhanced.root.mediacard.notification.BestEffortCleanup
+import com.juren233.hyperlyricsenhanced.root.utils.HookLogger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import java.lang.ref.WeakReference
 
 internal data class NotificationMediaColorConfig(
     val textPrimary: Int,
@@ -48,10 +51,14 @@ internal data class RenderedNotificationMediaBackground(
 )
 
 internal class NotificationMediaBackgroundRenderer(
-    private val classLoader: ClassLoader
+    classLoader: ClassLoader
 ) {
-    private val monet = MonetApi.create(classLoader)
     private val cacheLock = Any()
+    // MediaBackgroundRendererPool uses this ClassLoader as a WeakHashMap key.
+    // Neither the cached renderer nor Monet's Method/Field descriptors may
+    // strongly retain that key, or retired plugin loaders never collect.
+    private val classLoaderRef = WeakReference(classLoader)
+    private var monetRef = WeakReference(MonetApi.create(classLoader))
     @Volatile
     private var closed = false
     private val profileCache = LruCache<Long, ArtworkProfile>(12)
@@ -62,8 +69,18 @@ internal class NotificationMediaBackgroundRenderer(
             oldValue: CachedBackground,
             newValue: CachedBackground?
         ) {
-            if (oldValue.bitmap !== newValue?.bitmap && !oldValue.bitmap.isRecycled) {
-                oldValue.bitmap.recycle()
+            runCatching {
+                if (oldValue.bitmap !== newValue?.bitmap && !oldValue.bitmap.isRecycled) {
+                    oldValue.bitmap.recycle()
+                }
+            }.onFailure { error ->
+                runCatching {
+                    HookLogger.e(
+                        "NotificationMediaBackgroundRenderer",
+                        "回收媒体背景缓存位图失败",
+                        error
+                    )
+                }
             }
         }
     }
@@ -71,8 +88,30 @@ internal class NotificationMediaBackgroundRenderer(
     fun close() {
         synchronized(cacheLock) {
             closed = true
-            renderCache.evictAll()
-            profileCache.evictAll()
+            monetRef.clear()
+            classLoaderRef.clear()
+            BestEffortCleanup.run(
+                actions = listOf(
+                    { renderCache.evictAll() },
+                    { profileCache.evictAll() }
+                ),
+                onFailure = { error ->
+                    HookLogger.e(
+                        "NotificationMediaBackgroundRenderer",
+                        "关闭媒体背景缓存失败",
+                        error
+                    )
+                }
+            )
+        }
+    }
+
+    private fun monetApi(): MonetApi? = synchronized(cacheLock) {
+        if (closed) return@synchronized null
+        monetRef.get() ?: classLoaderRef.get()?.let { loader ->
+            runCatching { MonetApi.create(loader) }.getOrNull()?.also { resolved ->
+                monetRef = WeakReference(resolved)
+            }
         }
     }
 
@@ -145,39 +184,43 @@ internal class NotificationMediaBackgroundRenderer(
     ): RenderedNotificationMediaBackground? {
         if (closed || width <= 0 || height <= 0) return null
         val source = artwork.toBitmapSafe() ?: return null
-        val fingerprint = source.fingerprint()
-        val darkMode = context.resources.configuration.uiMode and 0x30 == 0x20
-        val cacheKey = RenderCacheKey(
-            fingerprint,
-            style,
-            blurAmount,
-            autoInvert,
-            softCoverTone,
-            darkMode,
-            width,
-            height
-        )
-        cachedBackground(cacheKey)?.let { cached ->
-            source.recycle()
-            return cached
+        try {
+            val fingerprint = source.fingerprint()
+            val darkMode = context.resources.configuration.uiMode and 0x30 == 0x20
+            val cacheKey = RenderCacheKey(
+                fingerprint,
+                style,
+                blurAmount,
+                autoInvert,
+                softCoverTone,
+                darkMode,
+                width,
+                height
+            )
+            cachedBackground(cacheKey)?.let { return it }
+            val profile = artworkProfile(source, fingerprint) ?: return null
+            val colors = colorConfig(style, profile, autoInvert, softCoverTone)
+            val result = when (style) {
+                1 -> renderCoverArt(source, colors, darkMode, fingerprint, width, height)
+                2 -> renderBlurredCover(source, colors, blurAmount, width, height)
+                3 -> renderRadialGradient(source, colors, width, height)
+                4 -> renderLinearGradient(source, colors, width, height)
+                5 -> renderSoftCover(profile.rawColors, softCoverTone, width, height)
+                else -> null
+            } ?: return null
+            // Cache allocation is optional. The freshly rendered result still
+            // belongs to the caller even when its separate cache copy fails.
+            runCatching { cacheBackground(cacheKey, result, colors) }
+                .onFailure { error ->
+                    runCatching {
+                        HookLogger.w("NotificationMediaBackgroundRenderer",
+                            "媒体背景缓存副本不可用: type=${error.javaClass.simpleName}")
+                    }
+                }
+            return RenderedNotificationMediaBackground(result, colors, fingerprint)
+        } finally {
+            if (!source.isRecycled) source.recycle()
         }
-        val profile = artworkProfile(source, fingerprint) ?: run {
-            source.recycle()
-            return null
-        }
-        val colors = colorConfig(style, profile, autoInvert, softCoverTone)
-        val result = when (style) {
-            1 -> renderCoverArt(source, colors, darkMode, fingerprint, width, height)
-            2 -> renderBlurredCover(source, colors, blurAmount, width, height)
-            3 -> renderRadialGradient(source, colors, width, height)
-            4 -> renderLinearGradient(source, colors, width, height)
-            5 -> renderSoftCover(profile.rawColors, softCoverTone, width, height)
-            else -> null
-        }
-        source.recycle()
-        result ?: return null
-        cacheBackground(cacheKey, result, colors)
-        return RenderedNotificationMediaBackground(result, colors, fingerprint)
     }
 
     private fun colorConfig(
@@ -234,58 +277,63 @@ internal class NotificationMediaBackgroundRenderer(
         height: Int
     ): Bitmap {
         val tile = artwork.scaleOwned(132, 132)
-        val smallTile = tile.scaleOwned(66, 66)
-        val mosaic = createBitmap(264, 264)
-        val canvas = Canvas(mosaic)
-        val random = Random((fingerprint xor (fingerprint ushr 32)).toInt())
-        val positions = arrayOf(0f to 0f, 132f to 0f, 0f to 132f, 132f to 132f, 99f to 99f)
-        positions.forEachIndexed { index, position ->
-            val source = if (index < 4) tile else smallTile
-            val matrix = Matrix().apply {
-                postRotate(random.nextInt(4) * 90f, source.width / 2f, source.height / 2f)
-                postScale(
-                    if (random.nextBoolean()) -1f else 1f,
-                    if (random.nextBoolean()) -1f else 1f,
-                    source.width / 2f,
-                    source.height / 2f
-                )
+        return tile.useOwned {
+            val smallTile = tile.scaleOwned(66, 66)
+            smallTile.useOwned {
+                val mosaic = createBitmap(264, 264)
+                mosaic.useOwned {
+                    val canvas = Canvas(mosaic)
+                    val random = Random((fingerprint xor (fingerprint ushr 32)).toInt())
+                    val positions = arrayOf(0f to 0f, 132f to 0f, 0f to 132f, 132f to 132f, 99f to 99f)
+                    positions.forEachIndexed { index, position ->
+                        val source = if (index < 4) tile else smallTile
+                        val matrix = Matrix().apply {
+                            postRotate(random.nextInt(4) * 90f, source.width / 2f, source.height / 2f)
+                            postScale(
+                                if (random.nextBoolean()) -1f else 1f,
+                                if (random.nextBoolean()) -1f else 1f,
+                                source.width / 2f,
+                                source.height / 2f
+                            )
+                        }
+                        val transformed = Bitmap.createBitmap(
+                            source, 0, 0, source.width, source.height, matrix, true
+                        )
+                        try {
+                            canvas.drawBitmap(transformed, position.first, position.second, null)
+                        } finally {
+                            if (transformed !== source) transformed.recycle()
+                        }
+                    }
+
+                    val correction = when (mosaic.brightness()) {
+                        in 0f..<50f -> 40f
+                        in 50f..<100f -> 20f
+                        in 100f..<200f -> -20f
+                        else -> -40f
+                    }
+                    val colorMatrix = ColorMatrix(floatArrayOf(
+                        1f, 0f, 0f, 0f, correction,
+                        0f, 1f, 0f, 0f, correction,
+                        0f, 0f, 1f, 0f, correction,
+                        0f, 0f, 0f, 1f, 0f
+                    ))
+                    val corrected = createBitmap(mosaic.width, mosaic.height)
+                    corrected.useOwned {
+                        val correctedCanvas = Canvas(corrected)
+                        correctedCanvas.drawBitmap(mosaic, 0f, 0f, Paint().apply {
+                            colorFilter = ColorMatrixColorFilter(colorMatrix)
+                        })
+                        correctedCanvas.drawColor(colors.backgroundStart.withAlpha(111))
+                        val overlay = if (darkMode) 0 else 248
+                        correctedCanvas.drawColor(Color.argb(20, overlay, overlay, overlay))
+
+                        val blurred = corrected.hardwareBlur(40f)
+                        blurred.useOwned { blurred.centerCrop(width, height) }
+                    }
+                }
             }
-            val transformed = Bitmap.createBitmap(
-                source, 0, 0, source.width, source.height, matrix, true
-            )
-            canvas.drawBitmap(transformed, position.first, position.second, null)
-            if (transformed !== source) transformed.recycle()
         }
-        tile.recycle()
-        smallTile.recycle()
-
-        val correction = when (mosaic.brightness()) {
-            in 0f..<50f -> 40f
-            in 50f..<100f -> 20f
-            in 100f..<200f -> -20f
-            else -> -40f
-        }
-        val colorMatrix = ColorMatrix(floatArrayOf(
-            1f, 0f, 0f, 0f, correction,
-            0f, 1f, 0f, 0f, correction,
-            0f, 0f, 1f, 0f, correction,
-            0f, 0f, 0f, 1f, 0f
-        ))
-        val corrected = createBitmap(mosaic.width, mosaic.height)
-        val correctedCanvas = Canvas(corrected)
-        correctedCanvas.drawBitmap(mosaic, 0f, 0f, Paint().apply {
-            colorFilter = ColorMatrixColorFilter(colorMatrix)
-        })
-        mosaic.recycle()
-        correctedCanvas.drawColor(colors.backgroundStart.withAlpha(111))
-        val overlay = if (darkMode) 0 else 248
-        correctedCanvas.drawColor(Color.argb(20, overlay, overlay, overlay))
-
-        val blurred = corrected.hardwareBlur(40f)
-        corrected.recycle()
-        val result = blurred.centerCrop(width, height)
-        blurred.recycle()
-        return result
     }
 
     private fun renderBlurredCover(
@@ -296,20 +344,19 @@ internal class NotificationMediaBackgroundRenderer(
         height: Int
     ): Bitmap {
         val base = artwork.centerCrop(max(width, height), max(width, height))
-        val canvas = Canvas(base)
-        canvas.drawCircleGradient(
-            colors.backgroundStart,
-            colors.backgroundEnd,
-            centerXFraction = 0.42f,
-            startAlpha = 48,
-            endAlpha = 225,
-            radiusScale = 0.9f
-        )
-        val blurred = base.hardwareBlur(height * blurAmount.coerceIn(1, 20) / 100f)
-        base.recycle()
-        val result = blurred.centerCrop(width, height)
-        blurred.recycle()
-        return result
+        return base.useOwned {
+            val canvas = Canvas(base)
+            canvas.drawCircleGradient(
+                colors.backgroundStart,
+                colors.backgroundEnd,
+                centerXFraction = 0.42f,
+                startAlpha = 48,
+                endAlpha = 225,
+                radiusScale = 0.9f
+            )
+            val blurred = base.hardwareBlur(height * blurAmount.coerceIn(1, 20) / 100f)
+            blurred.useOwned { blurred.centerCrop(width, height) }
+        }
     }
 
     private fun renderRadialGradient(
@@ -319,14 +366,20 @@ internal class NotificationMediaBackgroundRenderer(
         height: Int
     ): Bitmap {
         val result = artwork.centerCrop(width, height)
-        Canvas(result).drawCircleGradient(
-            colors.backgroundStart,
-            colors.backgroundEnd,
-            startAlpha = 32,
-            endAlpha = 235,
-            radiusScale = 0.8f
-        )
-        return result
+        var completed = false
+        try {
+            Canvas(result).drawCircleGradient(
+                colors.backgroundStart,
+                colors.backgroundEnd,
+                startAlpha = 32,
+                endAlpha = 235,
+                radiusScale = 0.8f
+            )
+            completed = true
+            return result
+        } finally {
+            if (!completed) result.recycle()
+        }
     }
 
     private fun renderLinearGradient(
@@ -336,27 +389,32 @@ internal class NotificationMediaBackgroundRenderer(
         height: Int
     ): Bitmap {
         val result = createBitmap(width, height)
-        val canvas = Canvas(result)
-        canvas.drawColor(colors.backgroundStart)
-        val coverWidth = min(width, (height * 1.25f).roundToInt())
-        val coverLeft = width - coverWidth
-        val cover = artwork.centerCrop(coverWidth, height)
-        canvas.drawBitmap(cover, coverLeft.toFloat(), 0f, null)
-        cover.recycle()
-        val shader = LinearGradient(
-            coverLeft.toFloat(), 0f, width.toFloat(), 0f,
-            intArrayOf(
-                colors.backgroundStart,
-                colors.backgroundStart.withAlpha(144),
-                colors.backgroundStart.withAlpha(24)
-            ),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(coverLeft.toFloat(), 0f, width.toFloat(), height.toFloat(), Paint().apply {
-            this.shader = shader
-        })
-        return result
+        var completed = false
+        try {
+            val canvas = Canvas(result)
+            canvas.drawColor(colors.backgroundStart)
+            val coverWidth = min(width, (height * 1.25f).roundToInt())
+            val coverLeft = width - coverWidth
+            val cover = artwork.centerCrop(coverWidth, height)
+            cover.useOwned { canvas.drawBitmap(cover, coverLeft.toFloat(), 0f, null) }
+            val shader = LinearGradient(
+                coverLeft.toFloat(), 0f, width.toFloat(), 0f,
+                intArrayOf(
+                    colors.backgroundStart,
+                    colors.backgroundStart.withAlpha(144),
+                    colors.backgroundStart.withAlpha(24)
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(coverLeft.toFloat(), 0f, width.toFloat(), height.toFloat(), Paint().apply {
+                this.shader = shader
+            })
+            completed = true
+            return result
+        } finally {
+            if (!completed) result.recycle()
+        }
     }
 
     private fun renderSoftCover(
@@ -403,7 +461,7 @@ internal class NotificationMediaBackgroundRenderer(
             extracted.getOrNull(1)?.let { Color.valueOf(it) },
             extracted.getOrNull(2)?.let { Color.valueOf(it) }
         )
-        val palette = monet.palette(wallpaperColors) ?: return null
+        val palette = monetApi()?.palette(wallpaperColors) ?: return null
         val profile = ArtworkProfile(palette, bitmap.brightness(), extracted.toList())
         synchronized(cacheLock) {
             if (!closed) profileCache.put(fingerprint, profile)
@@ -415,11 +473,10 @@ internal class NotificationMediaBackgroundRenderer(
         return synchronized(cacheLock) {
             if (closed) return@synchronized null
             renderCache.get(key)?.let { cached ->
-                RenderedNotificationMediaBackground(
-                    cached.bitmap.copy(Bitmap.Config.ARGB_8888, true),
-                    cached.colors,
-                    key.fingerprint
-                )
+                runCatching { cached.bitmap.copy(Bitmap.Config.ARGB_8888, true) }
+                    .getOrNull()?.let { copy ->
+                        RenderedNotificationMediaBackground(copy, cached.colors, key.fingerprint)
+                    }
             }
         }
     }
@@ -431,8 +488,18 @@ internal class NotificationMediaBackgroundRenderer(
     ) {
         synchronized(cacheLock) {
             if (closed) return
-            val cacheBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            renderCache.put(key, CachedBackground(cacheBitmap, colors))
+            val cacheBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return
+            try {
+                renderCache.put(key, CachedBackground(cacheBitmap, colors))
+            } catch (error: Throwable) {
+                val stillCached = runCatching {
+                    renderCache.get(key)?.bitmap === cacheBitmap
+                }.getOrDefault(false)
+                if (!cacheBitmap.isRecycled && !stillCached) {
+                    cacheBitmap.recycle()
+                }
+                throw error
+            }
         }
     }
 
@@ -440,16 +507,29 @@ internal class NotificationMediaBackgroundRenderer(
         val width = intrinsicWidth.takeIf { it > 0 } ?: return null
         val height = intrinsicHeight.takeIf { it > 0 } ?: return null
         return runCatching {
-            val bitmap = createBitmap(width, height)
             val originalBounds = Rect(bounds)
+            val bitmap = createBitmap(width, height)
+            var succeeded = false
             try {
                 setBounds(0, 0, width, height)
                 draw(Canvas(bitmap))
+                succeeded = true
             } finally {
-                setBounds(originalBounds)
+                val restored = runCatching { setBounds(originalBounds) }
+                if (!succeeded || restored.isFailure) bitmap.recycle()
+                restored.getOrThrow()
             }
             bitmap
         }.getOrNull()
+    }
+
+    /** The returned result must not alias this temporary owned bitmap. */
+    private fun <T> Bitmap.useOwned(block: (Bitmap) -> T): T {
+        try {
+            return block(this)
+        } finally {
+            if (!isRecycled) recycle()
+        }
     }
 
     private fun Bitmap.centerCrop(targetWidth: Int, targetHeight: Int): Bitmap {
@@ -457,20 +537,32 @@ internal class NotificationMediaBackgroundRenderer(
         val scaledWidth = (width * scale).toInt().coerceAtLeast(targetWidth)
         val scaledHeight = (height * scale).toInt().coerceAtLeast(targetHeight)
         val scaled = scale(scaledWidth, scaledHeight)
-        val result = Bitmap.createBitmap(
-            scaled,
-            (scaled.width - targetWidth) / 2,
-            (scaled.height - targetHeight) / 2,
-            targetWidth,
-            targetHeight
-        ).copy(Bitmap.Config.ARGB_8888, true)
-        if (scaled !== this) scaled.recycle()
-        return result
+        try {
+            val window = Bitmap.createBitmap(
+                scaled,
+                (scaled.width - targetWidth) / 2,
+                (scaled.height - targetHeight) / 2,
+                targetWidth,
+                targetHeight
+            )
+            try {
+                return window.copy(Bitmap.Config.ARGB_8888, true)
+                    ?: error("Unable to copy cropped cover bitmap")
+            } finally {
+                if (window !== scaled && window !== this) window.recycle()
+            }
+        } finally {
+            if (scaled !== this) scaled.recycle()
+        }
     }
 
     private fun Bitmap.scaleOwned(targetWidth: Int, targetHeight: Int): Bitmap {
         val scaled = scale(targetWidth, targetHeight)
-        return if (scaled === this) copy(Bitmap.Config.ARGB_8888, true) else scaled
+        return if (scaled === this) {
+            copy(Bitmap.Config.ARGB_8888, true) ?: error("Unable to copy scaled cover bitmap")
+        } else {
+            scaled
+        }
     }
 
     private fun Bitmap.brightness(): Float {
@@ -507,31 +599,38 @@ internal class NotificationMediaBackgroundRenderer(
             width, height, PixelFormat.RGBA_8888, 1,
             HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
         )
-        val node = RenderNode("HyperLyrics EnhancedMediaBlur")
-        val renderer = HardwareRenderer()
         try {
-            renderer.setSurface(reader.surface)
-            renderer.setContentRoot(node)
-            node.setPosition(0, 0, width, height)
-            node.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.MIRROR))
-            node.beginRecording().also { canvas ->
-                canvas.drawBitmap(this, 0f, 0f, null)
-                node.endRecording()
-            }
-            renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
-            reader.acquireNextImage().use { image ->
-                val buffer = image?.hardwareBuffer ?: error("No blur output buffer")
-                buffer.use {
-                    return Bitmap.wrapHardwareBuffer(buffer, null)
-                        ?.copy(Bitmap.Config.ARGB_8888, false)
-                        ?: error("Unable to copy blur output")
-                }
-            }
-        } finally {
-            node.discardDisplayList()
-            renderer.destroy()
-            reader.close()
-        }
+            val node = RenderNode("HyperLyrics EnhancedMediaBlur")
+            try {
+                val renderer = HardwareRenderer()
+                try {
+                    renderer.setSurface(reader.surface)
+                    renderer.setContentRoot(node)
+                    node.setPosition(0, 0, width, height)
+                    node.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.MIRROR))
+                    val canvas = node.beginRecording()
+                    try {
+                        canvas.drawBitmap(this, 0f, 0f, null)
+                    } finally {
+                        node.endRecording()
+                    }
+                    renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+                    reader.acquireNextImage().use { image ->
+                        val buffer = image?.hardwareBuffer ?: error("No blur output buffer")
+                        buffer.use {
+                            val wrapped = Bitmap.wrapHardwareBuffer(buffer, null)
+                                ?: error("Unable to wrap blur output")
+                            try {
+                                return wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                    ?: error("Unable to copy blur output")
+                            } finally {
+                                wrapped.recycle()
+                            }
+                        }
+                    }
+                } finally { renderer.destroy() }
+            } finally { node.discardDisplayList() }
+        } finally { reader.close() }
     }
 
     private fun Int.withAlpha(alpha: Int): Int {

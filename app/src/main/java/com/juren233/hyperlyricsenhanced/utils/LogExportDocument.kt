@@ -10,14 +10,16 @@ import java.io.Writer
  * The SAF provider's own final write is not transactional.
  */
 internal object LogExportDocument {
-    fun write(
+    suspend fun write(
         cacheDir: File,
         openDestination: () -> Writer,
-        compose: (Writer) -> Unit,
+        compose: suspend (Writer) -> Unit,
     ) {
         val staged = File.createTempFile("hle-log-document-", ".tmp", cacheDir)
         try {
-            staged.bufferedWriter(Charsets.UTF_8).use(compose)
+            staged.bufferedWriter(Charsets.UTF_8).use { writer ->
+                compose(writer)
+            }
             openDestination().use { destination ->
                 staged.bufferedReader(Charsets.UTF_8).use { source ->
                     source.copyTo(destination)

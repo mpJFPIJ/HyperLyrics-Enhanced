@@ -45,3 +45,20 @@
 - [x] **Step 5:** Commit the fix with the local-only verification status recorded. No diagnostic-signed APK was distributed as a personal-signing update.
 
 **Verification boundary:** Python source/contract tests passed (306/306) and `git diff --check` passed locally. The additional Kotlin/JVM regression tests, Android lint/build, original-host binary profile and real-device A–K gates were **not** executed for these commits.
+
+### Task 2: Repair Android 17 CI SDK package identity
+
+**Files:**
+- Modify: `.github/workflows/android-release.yml` (diagnostic and release jobs)
+- Modify: `app/build.gradle.kts` (compile SDK minor version)
+- Test: `scripts/tests/test_ci_android_gate_contract.py`
+- Document: `docs/diagnostics/2026-11-30-api37-minor-ci-recovery.md`
+
+**Interfaces:**
+- Consumes: hosted `sdkmanager` catalog's `platforms;android-37.0` package.
+- Produces: `compileSdk { version = release(37) { minorApiLevel = 0 } }` and matching SDK setup in both jobs.
+
+- [x] **Step 1:** Tighten the Python SDK identity contract; observe both checks fail on `android-37`/`compileSdk = 37`.
+- [x] **Step 2:** Declare API 37.0 explicitly in Gradle and both GitHub Actions jobs; do not lower the SDK or change `targetSdk`.
+- [x] **Step 3:** Rerun the nine focused contracts, entire 306-test Python suite, and diff whitespace validation; all passed locally.
+- [ ] **Step 4:** Dispatch the new remote commit's manual diagnostic job and verify Kotlin/JVM, lint, APKs, ABI, and download integrity. Only this step can clear the Android CI block.

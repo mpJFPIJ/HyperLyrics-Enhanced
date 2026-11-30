@@ -42,7 +42,12 @@ val ciBuildRun = providers.gradleProperty("ciBuildRun").orNull
 
 android {
     namespace = "com.juren233.hyperlyricsenhanced"
-    compileSdk = 37
+    // Android 17's platform package is android-37.0, not android-37.
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 0
+        }
+    }
     defaultConfig {
         applicationId = "com.juren233.hyperlyricsenhanced"
         minSdk = 33

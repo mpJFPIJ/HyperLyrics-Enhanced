@@ -42,7 +42,8 @@ jobs:
       - name: Setup diagnostic Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: platform-tools platforms;android-37 build-tools;34.0.0
+          # Android 17 is published as SDK Platform 37.0, not android-37.
+          packages: platform-tools platforms;android-37.0 build-tools;34.0.0
 
       - name: Setup diagnostic Gradle wrapper
         uses: gradle/actions/setup-gradle@v6
@@ -231,9 +232,10 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         uses: android-actions/setup-android@v4
         with:
-          # Compile/target SDK is 37; build-tools 34 stays installed because
+          # Compile/target API is 37, installed as SDK Platform 37.0;
+          # build-tools 34 stays installed because
           # the direct APK signature checks use its explicit apksigner path.
-          packages: platform-tools platforms;android-37 build-tools;34.0.0
+          packages: platform-tools platforms;android-37.0 build-tools;34.0.0
 
       - name: 配置 Gradle Setup Gradle
         if: steps.gate.outputs.skip != 'true'

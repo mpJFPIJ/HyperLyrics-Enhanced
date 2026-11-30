@@ -83,7 +83,7 @@ class CiAndroidGateContractTest(unittest.TestCase):
             self.assertIn(stage, source, stage)
         self.assertEqual(sorted(source.index(stage) for stage in required_stages),
                          [source.index(stage) for stage in required_stages])
-        self.assertIn("platforms;android-37", source)
+        self.assertIn("platforms;android-37.0", source)
         self.assertIn("java-version: '21'", source)
         self.assertIn("gradle-version: wrapper", source)
         self.assertIn('ciBuildCommit="$GITHUB_SHA"', source)
@@ -151,9 +151,15 @@ class CiAndroidGateContractTest(unittest.TestCase):
         workflow = (
             ROOT / ".github/workflows/android-release.yml"
         ).read_text(encoding="utf-8")
-        sdk = re.search(r"(?m)^\s*compileSdk\s*=\s*(\d+)\s*$", gradle)
+        sdk = re.search(
+            r"compileSdk\s*\{\s*version\s*=\s*release\((\d+)\)\s*\{\s*"
+            r"minorApiLevel\s*=\s*(\d+)\s*\}",
+            gradle,
+        )
         self.assertIsNotNone(sdk)
-        self.assertIn(f"platforms;android-{sdk.group(1)}", workflow)
+        requested_package = f"platforms;android-{sdk.group(1)}.{sdk.group(2)}"
+        self.assertEqual(2, workflow.count(requested_package))
+        self.assertNotIn(f"platforms;android-{sdk.group(1)} ", workflow)
         self.assertIn("build-tools;34.0.0", workflow)
 
     def test_ci_runs_same_python_contract_discovery_as_final_gate(self):

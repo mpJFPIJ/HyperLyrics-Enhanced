@@ -478,6 +478,7 @@ internal object AppleReadingPulsePolicy {
         variants: List<List<AppleTimedReadingUnit>>,
         timelineAdvancing: Boolean = true,
         occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
+        ownershipVariants: List<List<AppleTimedReadingUnit>> = variants,
     ): Long {
         if (!onScreen) return 400L
         val position = positionMs ?: return 400L
@@ -489,19 +490,15 @@ internal object AppleReadingPulsePolicy {
         val upcoming = if (active) null else nextUpcomingBeginMs(position, variants)
         val ordinary = nextDelayMs(onScreen, position, upcoming, active, timelineAdvancing)
         if (!timelineAdvancing || active) return ordinary
-        // Only the native line lifetime, not a guessed syllable clock, keeps
-        // completed words lit after the last provable Kana. Wake near its
-        // actual ending so the retained highlight also retires promptly.
-        var nearestEnd = Long.MAX_VALUE
-        for (index in variants.indices) {
-            val window = occurrenceWindows.getOrNull(index) ?: continue
-            if (variants[index].isEmpty() || position < window.beginMs ||
-                position >= window.endMs
-            ) continue
-            nearestEnd = minOf(nearestEnd, window.endMs - position)
-        }
-        return if (nearestEnd in 1L..450L) {
-            minOf(ordinary, maxOf(16L, minOf(60L, nearestEnd)))
+        // Ownership can change at another visual row's line boundary, or
+        // at the start/end of a verified occurrence without timed glyphs.
+        // Observe the same lifetime as the painter, not just this fragment.
+        val nextBoundary = AppleTimedPronunciationHighlightPolicy.nextPaintOwnershipBoundaryMs(
+            position, ownershipVariants, occurrenceWindows,
+        )
+        val untilBoundary = nextBoundary?.minus(position)
+        return if (untilBoundary != null && untilBoundary in 1L..450L) {
+            minOf(ordinary, maxOf(16L, minOf(60L, untilBoundary)))
         } else ordinary
     }
 
@@ -1061,6 +1058,7 @@ internal class AppleLineWidePronunciationRow {
                     variants = cadenceVariants,
                     timelineAdvancing = timelineAdvancing(),
                     occurrenceWindows = occurrenceWindows,
+                    ownershipVariants = ownershipVariants,
                 )
                 schedulePulse(AppleReadingPulsePolicy.seekRecoveryDelayMs(
                     ordinaryDelayMs = ordinaryDelay,

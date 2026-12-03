@@ -680,14 +680,46 @@ internal object AppleTimedPronunciationHighlightPolicy {
         fullVariants: List<List<AppleTimedReadingUnit>>,
         occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
     ): Int? = uniqueVariant(fullVariants) { index, timed ->
-        val window = occurrenceWindows.getOrNull(index)?.takeIf {
-            it.beginMs >= 0L && it.endMs > it.beginMs &&
-                (timed.isEmpty() || orderedNativeClocks(timed) &&
-                    it.beginMs <= timed.first().beginMs && it.endMs >= timed.last().endMs)
-        }
+        val window = validatedPaintWindow(timed, occurrenceWindows.getOrNull(index))
         if (window != null) positionMs >= window.beginMs && positionMs < window.endMs
         else orderedNativeClocks(timed) &&
             positionMs >= timed.first().beginMs && positionMs < timed.last().endMs
+    }
+
+    private fun validatedPaintWindow(
+        timed: List<AppleTimedReadingUnit>,
+        window: AppleTimedReadingOccurrenceWindow?,
+    ): AppleTimedReadingOccurrenceWindow? = window?.takeIf {
+        it.beginMs >= 0L && it.endMs > it.beginMs &&
+            (timed.isEmpty() || orderedNativeClocks(timed) &&
+                it.beginMs <= timed.first().beginMs && it.endMs >= timed.last().endMs)
+    }
+
+    /** A visual fragment can stop moving while full-occurrence ownership
+     * changes. Wake on that boundary without animating all other fragments
+     * at 16 ms; include empty-but-verified competing occurrences. */
+    fun nextPaintOwnershipBoundaryMs(
+        positionMs: Long,
+        fullVariants: List<List<AppleTimedReadingUnit>>,
+        occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?>,
+    ): Long? {
+        var nearest: Long? = null
+        fun observe(boundary: Long) {
+            if (boundary > positionMs && (nearest == null || boundary < nearest!!))
+                nearest = boundary
+        }
+        for (index in fullVariants.indices) {
+            val timed = fullVariants[index]
+            val window = validatedPaintWindow(timed, occurrenceWindows.getOrNull(index))
+            if (window != null) {
+                observe(window.beginMs)
+                observe(window.endMs)
+            } else if (orderedNativeClocks(timed)) {
+                observe(timed.first().beginMs)
+                observe(timed.last().endMs)
+            }
+        }
+        return nearest
     }
 
     /** Two identical choruses have the same text but different native timecodes. */

@@ -799,6 +799,27 @@ class AppleLineWidePronunciationRowPolicyTest {
         ))
     }
 
+    @Test fun stationaryReadingWakesAtFullOccurrenceOwnershipBoundaries() {
+        val firstWord = AppleTimedReadingUnit(0, 1, 100L, 200L)
+        val laterWord = AppleTimedReadingUnit(1, 2, 600L, 900L)
+        val fragment = listOf(listOf(firstWord), emptyList())
+        val full = listOf(listOf(firstWord, laterWord), emptyList())
+        val windows = listOf(null, AppleTimedReadingOccurrenceWindow(700L, 800L))
+        fun delay(position: Long, advancing: Boolean = true, visible: Boolean = true) =
+            AppleReadingPulsePolicy.nextDelayForReading(
+                onScreen = visible, positionMs = position, variants = fragment,
+                timelineAdvancing = advancing, occurrenceWindows = windows,
+                ownershipVariants = full,
+            )
+        assertEquals(400L, delay(201L))
+        assertEquals(16L, delay(690L))
+        assertEquals(16L, delay(790L))
+        assertEquals(16L, delay(890L))
+        assertEquals(400L, delay(900L))
+        assertEquals(120L, delay(690L, advancing = false))
+        assertEquals(400L, delay(690L, visible = false))
+    }
+
     @Test fun sparseKanaLifetimeWakesNearRealLineEndWithoutContinuousFramePulses() {
         val partial = listOf(listOf(
             AppleTimedReadingUnit(2, 3, 250L, 300L, sourceWordIndex = 1),

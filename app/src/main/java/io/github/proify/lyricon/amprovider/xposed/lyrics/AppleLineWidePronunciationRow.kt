@@ -2309,6 +2309,7 @@ internal class AppleLineWidePronunciationRow {
             return false
         }
         clear(root)
+        if (!ownerCurrent()) return false
         val inlineOverlays = linkedMapOf<Int, AppleNativeSoftWrapReadingOverlay>()
         val inlineInstalled = mixedWrap != null && runCatching {
             for ((cell, verified) in mixedWrap.inlineRowsByCell) {
@@ -2342,99 +2343,112 @@ internal class AppleLineWidePronunciationRow {
         val insertedReadings = mutableListOf<ReadingView>()
         val insertionResult = runCatching {
             committedRows.forEach { row ->
-            check(ownerCurrent())
-            val precedingNativeCell = sourceChildren[row.insertAfterSourceCell]
-            val inlineOverlay = inlineOverlays[row.insertAfterSourceCell]
-            val inlineRows = mixedWrap?.inlineRowsByCell?.get(row.insertAfterSourceCell)
-                .takeIf { inlineOverlay != null }
-            val reading = ReadingView(anchor.context).apply {
-                this.playbackPositionMs = playbackPositionMs
-                this.timelineAdvancing = timelineAdvancing
-                this.isCurrentBinding = isCurrentBinding
-                this.onNeedsRebind = onNeedsRebind
-                this.seekRecoveryProvider = seekProvider
-                this.sourceWords = sourceWords
-                this.boundSourceWordTexts = observedWordTexts
-                this.boundSourceAnchor = anchor
-                this.boundSourceCells = sourceChildren
-                this.boundWordSourceCells = sourceWordOwnerCells
-                this.boundSourceWordIds = sourceWordIds
-                this.nativeWordOpacityAligned = nativeWordOpacityAligned
-                this.boundPayload = payload
-                this.sourceCellAbove = precedingNativeCell
-                this.readingStart = row.readingStart
-                this.readingEnd = row.readingEnd
-                this.measuredSourceWidth = anchor.width
-                this.sourceMeasureKey = nativeMeasureKey
-                this.targetReadingTextPx = targetTextSize
-                this.inlineVisualRows = inlineRows
-                bindPaintRoot(root)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, targetTextSize)
-                // Any syllable with no verified native timing stays visibly dim.
-                setTextColor(Color.rgb(110, 110, 110))
-                typeface = sourceStyle.typeface
-                gravity = Gravity.START
-                // The native flexbox measures the layout; the holder overlay
-                // repaints the same glyphs without its horizontal gradient mask.
-                includeFontPadding = true
-                // ReadingView uses a Japanese source typeface for Hangul.
-                // Force fallback-glyph ascent/descent into measured line
-                // spacing regardless of the host application's target SDK.
-                setFallbackLineSpacing(true)
-                setSingleLine(false)
-                maxLines = Int.MAX_VALUE
-                ellipsize = null
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    breakStrategy = LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
-                    hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                check(ownerCurrent())
+                val precedingNativeCell = sourceChildren[row.insertAfterSourceCell]
+                val inlineOverlay = inlineOverlays[row.insertAfterSourceCell]
+                val inlineRows = mixedWrap?.inlineRowsByCell?.get(row.insertAfterSourceCell)
+                    .takeIf { inlineOverlay != null }
+                val reading = ReadingView(anchor.context).apply {
+                    this.playbackPositionMs = playbackPositionMs
+                    this.timelineAdvancing = timelineAdvancing
+                    this.isCurrentBinding = isCurrentBinding
+                    this.onNeedsRebind = onNeedsRebind
+                    this.seekRecoveryProvider = seekProvider
+                    this.sourceWords = sourceWords
+                    this.boundSourceWordTexts = observedWordTexts
+                    this.boundSourceAnchor = anchor
+                    this.boundSourceCells = sourceChildren
+                    this.boundWordSourceCells = sourceWordOwnerCells
+                    this.boundSourceWordIds = sourceWordIds
+                    this.nativeWordOpacityAligned = nativeWordOpacityAligned
+                    this.boundPayload = payload
+                    this.sourceCellAbove = precedingNativeCell
+                    this.readingStart = row.readingStart
+                    this.readingEnd = row.readingEnd
+                    this.measuredSourceWidth = anchor.width
+                    this.sourceMeasureKey = nativeMeasureKey
+                    this.targetReadingTextPx = targetTextSize
+                    this.inlineVisualRows = inlineRows
+                    bindPaintRoot(root)
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, targetTextSize)
+                    // Any syllable with no verified native timing stays visibly dim.
+                    setTextColor(Color.rgb(110, 110, 110))
+                    typeface = sourceStyle.typeface
+                    gravity = Gravity.START
+                    // The native flexbox measures the layout; the holder overlay
+                    // repaints the same glyphs without its horizontal gradient mask.
+                    includeFontPadding = true
+                    // ReadingView uses a Japanese source typeface for Hangul.
+                    // Force fallback-glyph ascent/descent into measured line
+                    // spacing regardless of the host application's target SDK.
+                    setFallbackLineSpacing(true)
+                    setSingleLine(false)
+                    maxLines = Int.MAX_VALUE
+                    ellipsize = null
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        breakStrategy = LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
+                        hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                    }
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        setLineBreakWordStyle(
+                            android.graphics.text.LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE,
+                        )
+                    }
+                    setTimedText(row.text, AppleInterleavedReadingTimingPolicy.project(
+                        variants = timedVariants,
+                        fullPronunciation = text,
+                        rows = visibleSoftRows ?: committedRows,
+                        row = row,
+                        verifiedCrossRow = visibleSoftRows != null || rows != null,
+                    ), occurrenceWindows, pulseVariants =
+                        if (inlineOverlay != null) timedVariants else null)
+                    inheritSeekRecovery(seekDeadline)
                 }
-                if (Build.VERSION.SDK_INT >= 33) {
-                    setLineBreakWordStyle(
-                        android.graphics.text.LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE,
-                    )
+                // Register before addView: host attachment callbacks may run
+                // synchronously, fail, or replace the current holder generation.
+                insertedReadings += reading
+                if (inlineOverlay != null) {
+                    reading.inlineWrapOverlay = inlineOverlay
+                    inlineOverlay.bindOwner { reading.nativeSourcePaintCurrent() }
                 }
-                setTimedText(row.text, AppleInterleavedReadingTimingPolicy.project(
-                    variants = timedVariants,
-                    fullPronunciation = text,
-                    rows = visibleSoftRows ?: committedRows,
-                    row = row,
-                    verifiedCrossRow = visibleSoftRows != null || rows != null,
-                ), occurrenceWindows, pulseVariants =
-                    if (inlineOverlay != null) timedVariants else null)
-                inheritSeekRecovery(seekDeadline)
-            }
-            // Register before addView: host attachment callbacks may run
-            // synchronously, fail, or replace the current holder generation.
-            insertedReadings += reading
-            if (inlineOverlay != null) {
-                reading.inlineWrapOverlay = inlineOverlay
-                inlineOverlay.bindOwner { reading.nativeSourcePaintCurrent() }
-            }
-            check(ownerCurrent())
-            // Source rows remain unmodified and in their original order.
-            // Inserting after each native row means the next native row now
-            // naturally follows its preceding Korean reading.
-            anchor.addView(
-                reading,
-                anchor.indexOfChild(precedingNativeCell) + 1,
-                ViewGroup.LayoutParams(
-                    AppleLineWidePronunciationRowPolicy.fullWidth(nativeMeasureKey.contentWidth),
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-            check(ownerCurrent())
-            readingViews.add(reading)
+                check(ownerCurrent())
+                // Source rows remain unmodified and in their original order.
+                // Inserting after each native row means the next native row now
+                // naturally follows its preceding Korean reading.
+                anchor.addView(
+                    reading,
+                    anchor.indexOfChild(precedingNativeCell) + 1,
+                    ViewGroup.LayoutParams(
+                        AppleLineWidePronunciationRowPolicy.fullWidth(nativeMeasureKey.contentWidth),
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                check(ownerCurrent())
+                readingViews.add(reading)
             }
             check(ownerCurrent())
         }
         if (insertionResult.isFailure || !ownerCurrent()) {
             // A partially inserted reading must not leave an outer drawable
             // or modified native TextView spacing behind on an unknown host.
-            inlineOverlays.values.forEach { it.clear() }
-            if (ownerCurrent()) runCatching { clear(root) }
-            else insertedReadings.forEach { reading ->
-                if (reading.parent === anchor) runCatching { anchor.removeView(reading) }
-                readingViews.remove(reading)
+            if (ownerCurrent()) {
+                inlineOverlays.values.forEach { it.clear() }
+                runCatching { clear(root) }
+            } else {
+                // A reentrant bind can legitimately reuse an already
+                // inserted child and replace its live binding callback.
+                // Do not destroy the child or overlay it has adopted.
+                val transferred = insertedReadings.filter {
+                    it.parent === anchor && it.isCurrentBinding !== isCurrentBinding
+                }
+                inlineOverlays.values.forEach { overlay ->
+                    if (transferred.none { it.inlineWrapOverlay === overlay }) overlay.clear()
+                }
+                insertedReadings.filter { it.isCurrentBinding === isCurrentBinding }
+                    .forEach { reading ->
+                        if (reading.parent === anchor) runCatching { anchor.removeView(reading) }
+                        readingViews.remove(reading)
+                    }
             }
             AppleLyricUiRuntimeProbe.record(
                 "linewide_bind_rollback",

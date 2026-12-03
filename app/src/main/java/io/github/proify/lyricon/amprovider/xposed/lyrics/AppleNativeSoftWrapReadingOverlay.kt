@@ -538,6 +538,7 @@ internal class AppleNativeSoftWrapReadingOverlay(
     }
     private var sampledClip = false
     private var installed = false
+    private var spacingWriteAttempted = false
 
     fun bindOwner(check: () -> Boolean) {
         ownership.bind(check)
@@ -656,6 +657,7 @@ internal class AppleNativeSoftWrapReadingOverlay(
             check(abs(source.lineSpacingExtra - originalLineSpacingExtra) < 0.5f &&
                 abs(source.lineSpacingMultiplier - originalLineSpacingMultiplier) < 0.01f)
             syncViewportBounds()
+            spacingWriteAttempted = true
             source.setLineSpacing(originalLineSpacingExtra + reservedGapPx,
                 originalLineSpacingMultiplier)
             // The nested native flexbox masks lower halves of added text.
@@ -786,11 +788,13 @@ internal class AppleNativeSoftWrapReadingOverlay(
     private fun restoreOriginalSpacingIfOwned() {
         spacingOwners.restoreAndRelease(source, spacingToken) {
             // A host-authored change is not our spacing to undo.
-            if (abs(source.lineSpacingExtra - (originalLineSpacingExtra + reservedGapPx)) < 0.5f &&
+            if (spacingWriteAttempted &&
+                abs(source.lineSpacingExtra - (originalLineSpacingExtra + reservedGapPx)) < 0.5f &&
                 abs(source.lineSpacingMultiplier - originalLineSpacingMultiplier) < 0.01f
             ) runCatching {
                 source.setLineSpacing(originalLineSpacingExtra, originalLineSpacingMultiplier)
             }
+            spacingWriteAttempted = false
         }
     }
 

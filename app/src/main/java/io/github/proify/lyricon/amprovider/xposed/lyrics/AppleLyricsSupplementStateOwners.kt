@@ -8,6 +8,7 @@ package io.github.proify.lyricon.amprovider.xposed
 import io.github.proify.lyricon.amprovider.xposed.internal.ThreadLocalStack
 import io.github.proify.lyricon.amprovider.xposed.internal.WeakIdentityMap
 import java.lang.reflect.Executable
+import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -44,8 +45,26 @@ internal class AppleLyricsPronunciationState {
         IdentityHashMap<Any, ApplePronunciationRenderPlan>()
     )
     private val wordRenderContexts = ThreadLocalStack<ApplePronunciationWordRenderContext>()
-    private val lineWideByHolder = WeakIdentityMap<Any, AppleLineWidePronunciationPayload>()
-    private val lineWideBySource = LinkedHashMap<String, AppleLineWidePronunciationPayload>()
+    /** A known native adapter/row is not interchangeable with another
+     * occurrence of the same source text. Keep adapter identity weak. */
+    private class LineWideScope(adapterOwner: Any?, adapterPosition: Int?) {
+        private val adapter = adapterOwner?.let { WeakReference(it) }
+        private val position = adapterPosition?.takeIf { it >= 0 }
+
+        val isUnscoped: Boolean get() = adapter == null && position == null
+
+        fun matches(adapterOwner: Any?, adapterPosition: Int?): Boolean =
+            (adapter == null || adapter.get()?.let { it === adapterOwner } == true) &&
+                (position == null || position == adapterPosition)
+    }
+
+    private data class LineWideEntry(
+        val payload: AppleLineWidePronunciationPayload,
+        val scope: LineWideScope,
+    )
+
+    private val lineWideByHolder = WeakIdentityMap<Any, LineWideEntry>()
+    private val lineWideBySource = LinkedHashMap<String, LineWideEntry>()
     private val displayKeyByRawSource = HashMap<String, String>()
     private val ambiguousLineWideSources = HashSet<String>()
     private var lineWideSongId: String? = null
@@ -126,9 +145,18 @@ internal class AppleLyricsPronunciationState {
     fun rememberLineWide(
         payload: AppleLineWidePronunciationPayload,
         holder: Any?,
+        adapterOwner: Any? = null,
+        adapterPosition: Int? = null,
     ) {
+        val scope = LineWideScope(adapterOwner, adapterPosition)
         synchronized(lineWideBySource) {
-            holder?.let { lineWideByHolder[it] = payload }
+            holder?.let {
+                val previous = lineWideByHolder[it]
+                val retainedScope = previous?.scope?.takeIf {
+                    scope.isUnscoped && previous.payload == payload
+                } ?: scope
+                lineWideByHolder[it] = LineWideEntry(payload, retainedScope)
+            }
             if (lineWideSongId != payload.songId || lineWideRevision != payload.revision) {
                 lineWideBySource.clear()
                 displayKeyByRawSource.clear()
@@ -144,7 +172,8 @@ internal class AppleLyricsPronunciationState {
                 displayKeyByRawSource.remove(raw)
             }
             if (source.isBlank() || source in ambiguousLineWideSources) return@synchronized
-            val previous = lineWideBySource[source]
+            val previousEntry = lineWideBySource[source]
+            val previous = previousEntry?.payload
             if (previous != null &&
                 (previous.pronunciation != payload.pronunciation ||
                     previous.rawSourceKey != raw ||
@@ -170,15 +199,18 @@ internal class AppleLyricsPronunciationState {
                 val otherTimings = earlierTimings.filter { it != payload.timedWords }.distinct()
                 // Refresh this exact source's recency when it is reobserved.
                 lineWideBySource.remove(source)
-                lineWideBySource[source] = payload.copy(repeatTimings = otherTimings)
+                val retainedScope = previousEntry?.scope?.takeIf { scope.isUnscoped } ?: scope
+                lineWideBySource[source] = LineWideEntry(
+                    payload.copy(repeatTimings = otherTimings), retainedScope,
+                )
                 // Unlike a whole-map reset, one stale fallback eviction does
                 // not erase all other valid measured-line pronunciation plans.
                 while (lineWideBySource.size > MAX_RENDER_PLANS) {
                     val oldest = lineWideBySource.entries.iterator()
                     val expired = oldest.next()
                     oldest.remove()
-                    if (displayKeyByRawSource[expired.value.rawSourceKey] == expired.key) {
-                        displayKeyByRawSource.remove(expired.value.rawSourceKey)
+                    if (displayKeyByRawSource[expired.value.payload.rawSourceKey] == expired.key) {
+                        displayKeyByRawSource.remove(expired.value.payload.rawSourceKey)
                     }
                 }
             }
@@ -191,8 +223,12 @@ internal class AppleLyricsPronunciationState {
     fun rememberLateLineWideForHolder(
         payload: AppleLineWidePronunciationPayload,
         holder: Any,
+        adapterOwner: Any? = null,
+        adapterPosition: Int? = null,
     ) {
-        lineWideByHolder[holder] = payload
+        lineWideByHolder[holder] = LineWideEntry(
+            payload, LineWideScope(adapterOwner, adapterPosition),
+        )
     }
 
     fun lineWideForHolder(
@@ -201,10 +237,21 @@ internal class AppleLyricsPronunciationState {
         observedSourceText: String?,
         revision: Long,
         observedSourceCells: List<String> = emptyList(),
+        adapterOwner: Any? = null,
+        adapterPosition: Int? = null,
     ): AppleLineWidePronunciationPayload? {
         val pending = holder?.let { lineWideByHolder[it] }
-        if (pending != null && pending.songId == songId && pending.revision == revision) {
-            return pending
+        if (pending != null && pending.payload.songId == songId &&
+            pending.payload.revision == revision
+        ) {
+            // Never recover a contradictory holder's clock from its own
+            // source cache. Wait for the current holder's genuine getter.
+            if (!pending.scope.matches(adapterOwner, adapterPosition)) return null
+            val observed = observedSourceText?.let(AppleLineWidePronunciationRowPolicy::sourceKey)
+            if (!observed.isNullOrBlank() && observed != pending.payload.rawSourceKey &&
+                observed != AppleLineWidePronunciationRowPolicy.sourceKey(pending.payload.displayedSourceText)
+            ) return null
+            return pending.payload
         }
         if (songId == null ||
             (observedSourceText.isNullOrBlank() && observedSourceCells.isEmpty())
@@ -215,8 +262,9 @@ internal class AppleLyricsPronunciationState {
                 val exact = lineWideBySource[
                     AppleLineWidePronunciationRowPolicy.sourceKey(observedSourceText)
                 ]
-                if (exact != null && AppleLineWidePronunciationRowPolicy.safeSourceFallback(exact))
-                    return exact
+                if (exact != null && exact.scope.matches(adapterOwner, adapterPosition) &&
+                    AppleLineWidePronunciationRowPolicy.safeSourceFallback(exact.payload)
+                ) return exact.payload
             }
             // An English/Chinese translation can follow Japanese cells, so the
             // rendered text as a whole is not the original lyric's identity.
@@ -224,11 +272,12 @@ internal class AppleLyricsPronunciationState {
             // when two registered lines could both match the same holder.
             if (observedSourceCells.isEmpty()) return null
             return lineWideBySource.values.singleOrNull { candidate ->
-                AppleLineWidePronunciationRowPolicy.safeSourceFallback(candidate) &&
+                candidate.scope.matches(adapterOwner, adapterPosition) &&
+                    AppleLineWidePronunciationRowPolicy.safeSourceFallback(candidate.payload) &&
                     AppleLineWidePronunciationRowPolicy.verifiedInsertionIndex(
-                    candidate.displayedSourceText, observedSourceCells,
-                ) != null
-            }
+                        candidate.payload.displayedSourceText, observedSourceCells,
+                    ) != null
+            }?.payload
         }
     }
 
@@ -236,20 +285,23 @@ internal class AppleLyricsPronunciationState {
     fun hasLineWide(
         songId: String?, sourceText: String?, revision: Long, sourcePriority: Int = 0,
         holder: Any? = null,
+        adapterOwner: Any? = null,
+        adapterPosition: Int? = null,
     ): Boolean {
         if (songId.isNullOrBlank() || sourceText.isNullOrBlank()) return false
         val sourceKey = AppleLineWidePronunciationRowPolicy.sourceKey(sourceText)
         val exactHolder = holder?.let { lineWideByHolder[it] }
-        if (exactHolder != null && exactHolder.songId == songId &&
-            exactHolder.revision == revision && exactHolder.sourcePriority == sourcePriority &&
-            exactHolder.rawSourceKey == sourceKey
-        ) return true
+        if (exactHolder != null && exactHolder.payload.songId == songId &&
+            exactHolder.payload.revision == revision && exactHolder.payload.rawSourceKey == sourceKey
+        ) return exactHolder.scope.matches(adapterOwner, adapterPosition) &&
+            exactHolder.payload.sourcePriority == sourcePriority
         synchronized(lineWideBySource) {
             if (lineWideSongId != songId || lineWideRevision != revision) return false
             val display = displayKeyByRawSource[sourceKey] ?: return false
             val candidate = lineWideBySource[display] ?: return false
-            return candidate.sourcePriority == sourcePriority &&
-                AppleLineWidePronunciationRowPolicy.safeSourceFallback(candidate)
+            return candidate.scope.matches(adapterOwner, adapterPosition) &&
+                candidate.payload.sourcePriority == sourcePriority &&
+                AppleLineWidePronunciationRowPolicy.safeSourceFallback(candidate.payload)
         }
     }
 
@@ -259,7 +311,7 @@ internal class AppleLyricsPronunciationState {
         val source = AppleLineWidePronunciationRowPolicy.sourceKey(sourceText)
         synchronized(lineWideBySource) {
             if (holder != null) {
-                val bound = lineWideByHolder[holder]
+                val bound = lineWideByHolder[holder]?.payload
                 if (bound != null && bound.songId == songId && bound.rawSourceKey == source) {
                     lineWideByHolder.remove(holder)
                 }

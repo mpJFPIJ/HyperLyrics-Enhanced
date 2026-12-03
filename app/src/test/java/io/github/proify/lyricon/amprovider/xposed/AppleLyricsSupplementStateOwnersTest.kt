@@ -184,6 +184,67 @@ class AppleLyricsSupplementStateOwnersTest {
         assertNull(state.lineWideForHolder(holder, "song-a", null, 71L))
     }
 
+    @Test fun `scoped reading never lends its chorus clock to another row`() {
+        val state = AppleLyricsPronunciationState()
+        val holder = Any()
+        val adapter = Any()
+        val otherAdapter = Any()
+        val payload = AppleLineWidePronunciationPayload(
+            songId = "song", lineKey = "first", sourceText = "愛",
+            pronunciation = "아이", revision = 9L,
+        )
+        state.rememberLineWide(payload, holder, adapter, 12)
+        assertSame(payload, state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        assertNull(state.lineWideForHolder(
+            holder, "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 13,
+        ))
+        assertNull(state.lineWideForHolder(
+            holder, "song", "愛", 9L, adapterOwner = otherAdapter, adapterPosition = 12,
+        ))
+        assertNull(state.lineWideForHolder(holder, "song", "愛", 9L))
+        assertFalse(state.hasLineWide("song", "愛", 9L, holder = holder,
+            adapterOwner = adapter, adapterPosition = 13))
+        assertTrue(state.hasLineWide("song", "愛", 9L, holder = holder,
+            adapterOwner = adapter, adapterPosition = 12))
+        // A later unscoped observation must not erase existing row proof.
+        state.rememberLineWide(payload, null)
+        assertNull(state.lineWideForHolder(
+            Any(), "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 13,
+        ))
+        assertEquals(payload, state.lineWideForHolder(
+            Any(), "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+    }
+
+    @Test fun `fresh scoped bind replaces stale holder and late fallback is scoped`() {
+        val state = AppleLyricsPronunciationState()
+        val holder = Any()
+        val adapter = Any()
+        val first = AppleLineWidePronunciationPayload(
+            songId = "song", lineKey = "first", sourceText = "愛",
+            pronunciation = "아이", revision = 9L,
+        )
+        val second = first.copy(lineKey = "second")
+        state.rememberLineWide(first, holder, adapter, 12)
+        state.beginHolderBinding(holder)
+        state.rememberLateLineWideForHolder(second, holder, adapter, 13)
+        assertSame(second, state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 13,
+        ))
+        assertNull(state.lineWideForHolder(
+            holder, "song", "別", 9L, adapterOwner = adapter, adapterPosition = 13,
+        ))
+        assertNull(state.lineWideForHolder(
+            holder, "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        state.beginHolderBinding(holder)
+        assertNull(state.lineWideForHolder(
+            holder, "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 13,
+        ))
+    }
+
     @Test
     fun `lyric object context is addressed by identity`() {
         class Line {

@@ -236,12 +236,15 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                 // Do not also expose raw native pronunciation text when Apple
                 // fails to allocate an empty native pronunciation vector.
                 val originalSource = nativeOriginalLineText(chain.thisObject)
+                val readingBinding = diagnostics.currentBindingContext()
                 if (showHangulSupplementPronunciation() && pronunciationState.hasLineWide(
                         currentAppleLyricsSongId,
                         originalSource,
                         nativeOnlineTranslationStore.revision(),
                         pronunciationSourcePriority(),
-                        holder = diagnostics.currentBindingContext()?.holder,
+                        holder = readingBinding?.holder,
+                        adapterOwner = readingBinding?.adapterInstance,
+                        adapterPosition = readingBinding?.position,
                     )
                 ) return@installResultOverrideHook ""
                 val originalSourceText = nativeOriginalLineText(chain.thisObject)
@@ -397,7 +400,10 @@ private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
     val payload = lineWideApplePronunciationPayload(
         originalText, pronunciation, begin, end, timedWords, phoneticSpans, rawWords,
     ) ?: return
-    pronunciationState.rememberLineWide(payload, diagnostics.currentBindingContext()?.holder)
+    val binding = diagnostics.currentBindingContext()
+    pronunciationState.rememberLineWide(
+        payload, binding?.holder, binding?.adapterInstance, binding?.position,
+    )
     if (lineWideRegisteredDiagnosticCount.incrementAndGet() <= 24) {
         ApplePronunciationAnchorReporter.record(
             "stage=linewide_registered sourceChars=${payload.sourceText.length} " +
@@ -661,6 +667,8 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             observedSourceText = null,
             revision = revision,
             observedSourceCells = observedCells,
+            adapterOwner = context.adapterInstance,
+            adapterPosition = context.position,
         )
     }.getOrNull()
     // Verify the actual Japanese source cells, independent of whether the
@@ -675,6 +683,8 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             songId = songId,
             observedSourceText = null,
             revision = revision,
+            adapterOwner = context.adapterInstance,
+            adapterPosition = context.position,
         )
     }.getOrNull()
     val trustedHolder = payload != null && payload === holderPayload
@@ -893,6 +903,8 @@ internal fun AppleLyricsSupplementHooks.hookApplePronunciationWordRendering() {
                                 pronunciationState.rememberLateLineWideForHolder(
                                     fallback.copy(timedWords = nativeMainWordTimings(vector)),
                                     owner.holder,
+                                    owner.adapterInstance,
+                                    owner.position,
                                 )
                                 // U+200B, not the empty string: Apple's
                                 // renderer may reveal the original Japanese

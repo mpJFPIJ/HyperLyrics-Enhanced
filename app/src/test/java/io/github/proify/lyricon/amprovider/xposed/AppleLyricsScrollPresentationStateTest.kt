@@ -15,6 +15,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleLyricsScrollPresentationStateTest {
+    @Test fun lastRestoreDispatchGetsOneObservationButNoExtraCommand() {
+        val policy = AppleLyricsRestoreCompletionPolicy
+        assertTrue(policy.canDispatch(8))
+        assertFalse(policy.canDispatch(9))
+        assertFalse(policy.shouldFinishFailure(8, dispatched = true))
+        assertTrue(policy.shouldFinishFailure(8, dispatched = false))
+        assertFalse(policy.shouldFinishFailure(7, dispatched = false))
+    }
+
+    @Test fun outgoingActiveLineCompletionCannotReplaceNewerApplication() {
+        val controller = AppleLyricsActiveLineUpdateController({ _, _ -> }, 500L) {}
+        val old = Any()
+        val next = Any()
+        controller.applyIfChanged(old, 4) {
+            controller.stop()
+            controller.applyIfChanged(next, 5) {}
+        }
+        assertNull(controller.applyIfChanged(next, 5) { error("duplicate") })
+        assertTrue(controller.applyIfChanged(old, 4) {}?.isSuccess == true)
+        controller.applyIfChanged(old, 6) { controller.stop() }
+        assertTrue(controller.applyIfChanged(old, 6) {}?.isSuccess == true)
+    }
+
     @Test fun `a temporarily unavailable native adapter mapping is retried on the next layout`() {
         var calls = 0
         assertNull(AppleLyricsPlaybackMappingPolicy.resolve(1_000L) {

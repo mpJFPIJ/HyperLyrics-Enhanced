@@ -221,6 +221,7 @@ internal class AppleLyricsActiveLineUpdateController(
     private val update: () -> Unit,
 ) {
     private var scheduled = false
+    private var applicationSequence = 0L
     // -1 is a real, applied "no active lyrics" state; use a distinct initial
     // sentinel so a gap first observed after a song change clears stale state.
     private var lastAppliedIndex = Int.MIN_VALUE
@@ -240,20 +241,25 @@ internal class AppleLyricsActiveLineUpdateController(
     }
 
     fun applyIfChanged(adapter: Any, index: Int, apply: () -> Unit): Result<Unit>? {
-        synchronized(this) {
+        val ticket = synchronized(this) {
             if (lastAppliedAdapter.get() === adapter && lastAppliedIndex == index) return null
+            ++applicationSequence
         }
-        // Resolving members and constructing arguments can both fail before invocation.
+        // Host invocation may synchronously reset or replace the adapter.
+        // Never acknowledge an outgoing application over that newer state.
         return runCatching(apply).onSuccess {
             synchronized(this) {
-                lastAppliedAdapter = WeakReference(adapter)
-                lastAppliedIndex = index
+                if (ticket == applicationSequence) {
+                    lastAppliedAdapter = WeakReference(adapter)
+                    lastAppliedIndex = index
+                }
             }
         }
     }
 
     @Synchronized
     fun stop() {
+        applicationSequence++
         lastAppliedAdapter.clear()
         lastAppliedIndex = Int.MIN_VALUE
     }
@@ -328,6 +334,16 @@ internal class AppleLyricsRestoreAttemptGate {
         if (identicalDispatches == 0) unchangedSamples = 0
         identicalDispatches++
     }
+}
+
+/** The last dispatched request needs a subsequent layout observation.
+ * Limit commands to the existing budget; one extra observation is not
+ * another dispatch. The independent wall-clock timeout remains authoritative. */
+internal object AppleLyricsRestoreCompletionPolicy {
+    const val MAX_ATTEMPTS = 8
+    fun canDispatch(attempt: Int): Boolean = attempt in 1..MAX_ATTEMPTS
+    fun shouldFinishFailure(attempt: Int, dispatched: Boolean): Boolean =
+        attempt >= MAX_ATTEMPTS && !dispatched
 }
 
 internal data class AppleLyricsRestoreObservedChild(val position: Int?, val offset: Int?)

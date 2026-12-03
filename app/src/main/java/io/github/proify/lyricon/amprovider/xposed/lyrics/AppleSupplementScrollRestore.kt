@@ -382,45 +382,6 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
         }
     }
 
-    // R2/I2 clears all RecyclerView children before the first layout of the new source.
-    // Seed the host LayoutManager's pending target immediately so that first layout is
-    // built at the preserved lyric position instead of drawing a transient top frame.
-    resolveRestoreTarget()?.let { target ->
-        val observed = blurHooks.appleLyricsRestorePositionedObservation(
-            recycler, target.anchor.position,
-        )
-        val shouldDispatch = attemptGate.shouldDispatch(
-                target.anchor.position,
-                target.anchor.offset,
-                observed.position,
-                observed.offset,
-            )
-        val resolvedMethod = if (shouldDispatch) blurHooks.appleLyricsScrollToPositionWithOffset(
-            layoutManager = target.layoutManager,
-            position = target.anchor.position,
-            offset = target.anchor.offset,
-        ) else null
-        if (shouldDispatch) attemptGate.noteDispatchResult(
-            target.anchor.position, target.anchor.offset,
-            observed.position, observed.offset, dispatched = resolvedMethod != null,
-        )
-        if (BuildConfig.DEBUG) {
-            ProviderLogger.diagnostic(
-                "Apple Music 歌词滚动预定位: id=$songId, " +
-                    "target=${target.anchor.position}, offset=${target.anchor.offset}, " +
-                    "activePositions=${target.activePositions.sorted()}, " +
-                    "activeTarget=${target.anchor.activePosition ?: "none"}, " +
-                    "playbackTarget=${target.playbackMappedPosition ?: "none"}, " +
-                    "itemCount=${target.itemCount}, " +
-                    "method=${resolvedMethod ?: "unresolved"}, " +
-                    "savedSource=[${snapshot.sourceTimingDebug ?: "none"}], " +
-                    "currentSource=[${target.sourceTimingDebug ?: "none"}], " +
-                    "savedAdapter=[${snapshot.adapterTimingDebug ?: "none"}], " +
-                    "currentAdapter=[${target.adapterTimingDebug ?: "none"}]"
-            )
-        }
-    }
-
     listener = ViewTreeObserver.OnPreDrawListener {
         if (!scrollPresentationState.ownsPendingRestore(listener)) return@OnPreDrawListener true
         val sampledScrollState = blurHooks.appleLyricsRecyclerScrollState(recycler)
@@ -480,6 +441,10 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
             finishRestore(success = true)
             return@OnPreDrawListener true
         }
+        if (!AppleLyricsRestoreCompletionPolicy.canDispatch(attempts)) {
+            finishRestore()
+            return@OnPreDrawListener true
+        }
         if (!attemptGate.shouldDispatch(
                 targetPosition, targetOffset, currentPosition, currentOffset,
             )
@@ -499,18 +464,23 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
             if (attempts >= 8) finishRestore()
             return@OnPreDrawListener true
         }
+        if (!scrollPresentationState.ownsPendingRestore(listener) ||
+            currentAppleLyricsSongId != songId ||
+            !AppleLyricsScrollStatePolicy.mayRestore(blurHooks.appleLyricsRecyclerScrollState(recycler))
+        ) return@OnPreDrawListener true
         val resolvedMethod = blurHooks.appleLyricsScrollToPositionWithOffset(
             layoutManager = layoutManager,
             position = targetPosition,
             offset = targetOffset,
         )
+        if (!scrollPresentationState.ownsPendingRestore(listener)) return@OnPreDrawListener true
         attemptGate.noteDispatchResult(
             targetPosition, targetOffset, currentPosition, currentOffset,
             dispatched = resolvedMethod != null,
         )
         if (resolvedMethod != null) {
             ProviderLogger.debug(
-                "Apple Music 歌词滚动位置已恢复: id=$songId, " +
+                "Apple Music 歌词滚动位置恢复请求已调用: id=$songId, " +
                     "position=$targetPosition, offset=$targetOffset, " +
                     "attempt=$attempts, method=$resolvedMethod"
             )
@@ -520,7 +490,11 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
                     "position=$targetPosition, layout=${layoutManager.javaClass.name}",
             )
         }
-        if (attempts >= 8) finishRestore()
+        if (AppleLyricsRestoreCompletionPolicy.shouldFinishFailure(
+                attempts, dispatched = resolvedMethod != null,
+            )
+        ) finishRestore()
+        else if (resolvedMethod != null) recycler.postInvalidateOnAnimation()
         true
     }
     attachListener = object : View.OnAttachStateChangeListener {
@@ -535,6 +509,51 @@ internal fun AppleLyricsSupplementHooks.restoreAppleLyricsScrollSnapshot(fragmen
     scrollPresentationState.setPendingRestore(recycler, listener, attachListener)
     recycler.addOnAttachStateChangeListener(attachListener)
     recycler.viewTreeObserver.addOnPreDrawListener(listener)
+    // R2/I2 clears all RecyclerView children before the first layout of the new source.
+    // Seed the host LayoutManager's pending target immediately so that first layout is
+    // built at the preserved lyric position instead of drawing a transient top frame.
+    resolveRestoreTarget()?.let { target ->
+        val observed = blurHooks.appleLyricsRestorePositionedObservation(
+            recycler, target.anchor.position,
+        )
+        val shouldDispatch = attemptGate.shouldDispatch(
+                target.anchor.position,
+                target.anchor.offset,
+                observed.position,
+                observed.offset,
+            )
+        val resolvedMethod = if (shouldDispatch &&
+            scrollPresentationState.ownsPendingRestore(listener) &&
+            currentAppleLyricsSongId == songId &&
+            AppleLyricsScrollStatePolicy.mayRestore(blurHooks.appleLyricsRecyclerScrollState(recycler))
+        ) blurHooks.appleLyricsScrollToPositionWithOffset(
+            layoutManager = target.layoutManager,
+            position = target.anchor.position,
+            offset = target.anchor.offset,
+        ) else null
+        if (!scrollPresentationState.ownsPendingRestore(listener)) return@let
+        if (resolvedMethod != null) recycler.postInvalidateOnAnimation()
+        if (shouldDispatch) attemptGate.noteDispatchResult(
+            target.anchor.position, target.anchor.offset,
+            observed.position, observed.offset, dispatched = resolvedMethod != null,
+        )
+        if (BuildConfig.DEBUG) {
+            ProviderLogger.diagnostic(
+                "Apple Music 歌词滚动预定位: id=$songId, " +
+                    "target=${target.anchor.position}, offset=${target.anchor.offset}, " +
+                    "activePositions=${target.activePositions.sorted()}, " +
+                    "activeTarget=${target.anchor.activePosition ?: "none"}, " +
+                    "playbackTarget=${target.playbackMappedPosition ?: "none"}, " +
+                    "itemCount=${target.itemCount}, " +
+                    "method=${resolvedMethod ?: "unresolved"}, " +
+                    "savedSource=[${snapshot.sourceTimingDebug ?: "none"}], " +
+                    "currentSource=[${target.sourceTimingDebug ?: "none"}], " +
+                    "savedAdapter=[${snapshot.adapterTimingDebug ?: "none"}], " +
+                    "currentAdapter=[${target.adapterTimingDebug ?: "none"}]"
+            )
+        }
+    }
+
     recycler.postOnAnimation {
         if (!recycler.isAttachedToWindow && !completed) {
             finishRestore()

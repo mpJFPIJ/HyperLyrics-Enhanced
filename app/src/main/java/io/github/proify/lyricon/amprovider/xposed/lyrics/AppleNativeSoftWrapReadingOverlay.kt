@@ -270,6 +270,34 @@ internal object AppleSoftWrapInkPlacementPolicy {
             effectiveTop - effectiveBottom
     }
 
+    /** Setting lineSpacingExtra is not proof that the rebuilt native
+     * Layout actually reserved the slot. Test the final baseline advance
+     * against the same ink envelope and separation used by originY. */
+    fun hasMeasuredInkRoom(
+        currentBaseline: Int,
+        nextBaseline: Int,
+        currentSourceBottom: Float,
+        nextSourceTop: Float,
+        readingFirstBaseline: Int,
+        readingLastBaseline: Int,
+        readingFontTop: Int,
+        readingFontBottom: Int,
+        readingTextPx: Float,
+    ): Boolean {
+        if (nextBaseline <= currentBaseline ||
+            !currentSourceBottom.isFinite() || !nextSourceTop.isFinite() ||
+            readingLastBaseline < readingFirstBaseline ||
+            readingFontBottom < readingFontTop ||
+            !readingTextPx.isFinite() || readingTextPx <= 0f
+        ) return false
+        val clearance = (nextBaseline.toLong() - currentBaseline.toLong()).toDouble() +
+            nextSourceTop.toDouble() - currentSourceBottom.toDouble()
+        val inkHeight = readingLastBaseline.toLong() - readingFirstBaseline.toLong() +
+            readingFontBottom.toLong() - readingFontTop.toLong()
+        val separation = ceil(readingTextPx.toDouble() * 0.12)
+        return clearance >= inkHeight.toDouble() + separation
+    }
+
     fun originY(
         sourceBaseline: Float,
         sourceFontBottom: Float,
@@ -346,6 +374,7 @@ internal class AppleNativeSoftWrapReadingOverlay(
         val fontTop: Int,
         val fontBottom: Int,
         val sourceFontBottom: Float,
+        val nextSourceFontTop: Float,
         val styles: List<Pair<Int, AppleReadingKaraokeStyle>>,
         val variantOwners: List<Map<Int, AppleReadingGlyphCoveragePolicy.GlyphOwner>>,
         val variantGeometry: List<Map<Int, AppleMeasuredReadingGlyph>>,
@@ -441,7 +470,26 @@ internal class AppleNativeSoftWrapReadingOverlay(
                 currentLineCount = native.lineCount,
                 getLineStart = { native.getLineStart(it) },
                 getLineEnd = { native.getLineEnd(it) },
-            ) && matchesOriginalSourceLineMetrics(native)
+            ) && matchesOriginalSourceLineMetrics(native) &&
+            hasInstalledInkRoom(native)
+
+    private fun hasInstalledInkRoom(native: Layout): Boolean {
+        if (native.lineCount != rows.size) return false
+        return paintedRows.all { row ->
+            AppleSoftWrapInkPlacementPolicy.hasMeasuredInkRoom(
+                currentBaseline = native.getLineBaseline(row.visualLine),
+                nextBaseline = native.getLineBaseline(row.visualLine + 1),
+                currentSourceBottom = row.sourceFontBottom,
+                nextSourceTop = row.nextSourceFontTop,
+                readingFirstBaseline = row.firstBaseline,
+                readingLastBaseline = row.lastBaseline,
+                readingFontTop = row.fontTop,
+                readingFontBottom = row.fontBottom,
+                readingTextPx = readingTextPx,
+            )
+        }
+    }
+
     private val paintedRows: List<PaintedRow>
     private val reservedGapPx: Int
     private val ownership = AppleOverlayPaintOwnership()
@@ -536,6 +584,10 @@ internal class AppleNativeSoftWrapReadingOverlay(
                 sourceFontBottom = AppleSoftWrapInkPlacementPolicy.nativeSourceBottomPx(
                     sourceMetrics.bottom,
                     originalSourceLineMetrics[row.insertAfterSourceCell].second,
+                ),
+                nextSourceFontTop = minOf(
+                    sourceMetrics.top,
+                    originalSourceLineMetrics[row.insertAfterSourceCell + 1].first.toFloat(),
                 ),
                 styles = styles,
                 variantOwners = variants.map { units ->
@@ -664,7 +716,11 @@ internal class AppleNativeSoftWrapReadingOverlay(
         // Same text and UTF-16 wrap offsets can still be rebuilt with a
         // taller fallback or MetricAffectingSpan. Never reinstall the old
         // gap after such a source-line metric change.
-        if (source.layout?.let(::matchesOriginalSourceLineMetrics) != true) {
+        if (source.layout?.let { native ->
+                matchesOriginalSourceLineMetrics(native) &&
+                    (!installed || hasInstalledInkRoom(native))
+            } != true
+        ) {
             clear()
             return AppleSoftWrapResumeDecision.REBIND
         }

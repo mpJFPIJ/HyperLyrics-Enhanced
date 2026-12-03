@@ -425,6 +425,27 @@ class AppleSoftWrapResumePolicyTest {
         ))
     }
 
+    @Test fun installedSpacingMustActuallyReserveTheMeasuredReadingInk() {
+        fun hasRoom(next: Int, bottom: Float = 9f, nextTop: Float = -20f): Boolean =
+            AppleSoftWrapInkPlacementPolicy.hasMeasuredInkRoom(
+                currentBaseline = 100, nextBaseline = next,
+                currentSourceBottom = bottom, nextSourceTop = nextTop,
+                readingFirstBaseline = 15, readingLastBaseline = 35,
+                readingFontTop = -18, readingFontBottom = 7,
+                readingTextPx = 25f,
+            )
+        // Reading ink: 20 + 18 + 7 = 45 px, separation: 3 px.
+        // Required baseline advance: 9 + 20 + 48 = 77 px.
+        assertFalse(hasRoom(176))
+        assertTrue(hasRoom(177))
+        assertTrue(hasRoom(190))
+        assertFalse(hasRoom(177, nextTop = -24f))
+        assertFalse(hasRoom(177, bottom = 13f))
+        assertFalse(hasRoom(100))
+        assertFalse(hasRoom(90))
+        assertFalse(hasRoom(200, bottom = Float.NaN))
+    }
+
     @Test fun compactJapaneseLineAdvanceMustNotCollideWithReadingInkBelowPreviousLine() {
         // A Japanese font envelope can exceed the *measured* adjacent baseline
         // advance even when the StaticLayout that paints the Korean is fine.

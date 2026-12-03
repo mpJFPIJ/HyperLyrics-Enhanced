@@ -467,8 +467,15 @@ internal object AppleNativeTranslationHighlightPolicy {
         height: Int,
         lineCount: Int,
         transformSupported: Boolean = true,
+        layoutPending: Boolean = false,
     ): Boolean = attached && shown && width > 0 && height > 0 && lineCount > 0 &&
-        transformSupported
+        transformSupported && !layoutPending
+
+    /** The native child and copied foreground must never be concurrent
+     * paint owners. A host alpha reclaim can occur between shared pulses;
+     * do not paint that fragment again until the pulse restores ownership. */
+    fun nativeFragmentHidden(nativeAlpha: Float): Boolean =
+        nativeAlpha.isFinite() && nativeAlpha <= 0f
 
     /** Keep one foreground painter through active/inactive color changes. */
     fun paintOwners(lineActive: Boolean, foregroundReady: Boolean): AppleTranslationPaintOwners {
@@ -1275,10 +1282,7 @@ internal class AppleNativeTranslationHighlight(
         liveMeaningEligible: () -> Boolean = { true },
     ): Boolean {
         root ?: return false
-        if (!isCurrent()) {
-            stopWatching(root)
-            return false
-        }
+        if (!isCurrent()) return false
         if (!enabled) stopWatching(root)
         // Keep an identical live row's foreground across repeated native
         // onBind callbacks. Restoring its old text and alpha on every bind
@@ -1293,6 +1297,8 @@ internal class AppleNativeTranslationHighlight(
         // Register even that initial generation so its first valid painter
         // has an observable owner rather than failing the draw gate forever.
         val generation = bindingGenerations.getOrPut(root) { 0L }
+        fun ownsBind(): Boolean = bindingGenerations[root] == generation &&
+            runCatching { isCurrent() }.getOrDefault(false)
         // No callback stored under a weak holder key may close over the root
         // or holder. The getter wake and layout watcher can share this safe
         // rebound path while using different (initial/late) retry levels.
@@ -1319,7 +1325,7 @@ internal class AppleNativeTranslationHighlight(
             }
         }
         fun retryAfterLayout(knownContext: Boolean = false) {
-            if (!enabled) return
+            if (!enabled || !ownsBind()) return
             val attached = root.isAttachedToWindow
             val watchWindow = retry == 3 || retry == 0 && !attached
             if (watchWindow && AppleTranslationLateWatchArmPolicy.shouldWatch(
@@ -1379,6 +1385,7 @@ internal class AppleNativeTranslationHighlight(
                         ?: candidate.sourceText)
             },
         )
+        if (!ownsBind()) return false
         if (ctx == null) {
             // Apple may invoke a redundant bind before its translation getter.
             // Keep the existing painter only while the same host text is intact.
@@ -1555,13 +1562,15 @@ internal class AppleNativeTranslationHighlight(
             retryAfterLayout(knownContext = true)
             return false
         }
+        if (!ownsBind()) return false
         val existing = pulseAt(root)
         val lifecycle = bindingLifecycle.getOrPut(root) { AppleTranslationBindingLifecycle() }
         val canReuse = existing?.matches(
             ctx, translationView, holderAdapterPosition, adapterOwner,
         ) == true
+        if (!ownsBind()) return false
         val lifecycleResult = lifecycle.completeHolderBind(
-            bindingGenerations[root] ?: 0L, ctx,
+            generation, ctx,
             sameViews = canReuse,
             controlledTextsIntact = canReuse,
         )
@@ -1573,6 +1582,7 @@ internal class AppleNativeTranslationHighlight(
             return true
         }
         pulses.remove(root)?.get()?.stop()
+        if (!ownsBind()) return false
         lifecycle.painterStopped()
         AppleLyricUiRuntimeProbe.record(
             "translation_cells_bound",
@@ -1604,8 +1614,10 @@ internal class AppleNativeTranslationHighlight(
             },
             onScheduleRefresh = { scheduleRefresh() },
             onDetach = { old, detached ->
-                if (pulseAt(detached) === old) pulses.remove(detached)
-                bindingLifecycle[detached]?.painterStopped()
+                if (pulseAt(detached) === old) {
+                    pulses.remove(detached)
+                    bindingLifecycle[detached]?.painterStopped()
+                }
                 stopRefreshIfIdle()
             },
             onPark = { stopRefreshIfIdle() },
@@ -1876,7 +1888,8 @@ internal class AppleNativeTranslationHighlight(
             // If any wrapped cell has no measurable layout yet, keep Apple's
             // original meaning fully visible until the overlay can draw all
             // cells. Never hide the native fallback on a partial bind.
-            if (root !is ViewGroup || root.width <= 0 || root.height <= 0 || originals.any { saved ->
+            if (root !is ViewGroup || root.width <= 0 || root.height <= 0 ||
+                root.isLayoutRequested || originals.any { saved ->
                     !AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
                         attached = saved.view.isAttachedToWindow,
                         shown = saved.view.isShown,
@@ -1884,6 +1897,7 @@ internal class AppleNativeTranslationHighlight(
                         height = saved.view.height,
                         lineCount = saved.view.layout?.lineCount ?: 0,
                         transformSupported = foregroundTransform.capture(saved.view, root),
+                        layoutPending = saved.view.isLayoutRequested,
                     )
                 }
             ) {
@@ -1903,6 +1917,9 @@ internal class AppleNativeTranslationHighlight(
                         // 100-ms owner sample. Ask the existing coalesced
                         // presentation refresh to restore the native owner
                         // immediately, scoped to this exact live generation.
+                        if (ownsCurrentPaint() && textsIntact()) onScheduleRefresh()
+                    },
+                    onNativePaintReclaimed = {
                         if (ownsCurrentPaint() && textsIntact()) onScheduleRefresh()
                     },
                 )
@@ -2017,8 +2034,10 @@ internal class AppleNativeTranslationHighlight(
                         // already owns paint can explain a double-layer gap.
                         nativeAlphaReclaims++
                     }
-                    if (kotlin.math.abs(view.alpha - nativeAlpha) > 0.01f)
-                        view.alpha = nativeAlpha
+                    // Exact zero is the transfer boundary, not a tolerance.
+                    // A partially visible native glyph must not coexist with
+                    // the copied foreground even at very low alpha.
+                    if (view.alpha != nativeAlpha) view.alpha = nativeAlpha
                     saved.hiddenByPulse = !owners.nativeVisible
                 }
                 if (nativeAlphaReclaims > 0 && BuildConfig.DEBUG) {

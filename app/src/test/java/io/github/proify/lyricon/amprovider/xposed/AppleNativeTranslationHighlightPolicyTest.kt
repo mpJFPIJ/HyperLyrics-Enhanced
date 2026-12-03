@@ -8,6 +8,23 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppleNativeTranslationHighlightPolicyTest {
+    @Test fun foregroundCannotPaintAReclaimedNativeFragment() {
+        val policy = AppleNativeTranslationHighlightPolicy
+        assertTrue(policy.nativeFragmentHidden(0f))
+        assertFalse(policy.nativeFragmentHidden(0.001f))
+        assertFalse(policy.nativeFragmentHidden(0.5f))
+        assertFalse(policy.nativeFragmentHidden(1f))
+        assertFalse(policy.nativeFragmentHidden(Float.NaN))
+        assertFalse(policy.canPaintMeaningFragment(
+            attached = true, shown = true, width = 200, height = 50,
+            lineCount = 1, layoutPending = true,
+        ))
+        assertTrue(policy.canPaintMeaningFragment(
+            attached = true, shown = true, width = 200, height = 50,
+            lineCount = 1, layoutPending = false,
+        ))
+    }
+
     @Test fun lateNativeTranslationLayoutRebindsOnlyWhenTheMeaningTreeChanges() {
         // A real holder can finish binding before its native translation
         // TextView settles. The old 24/96/220-ms retries are already spent.

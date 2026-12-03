@@ -27,6 +27,7 @@ internal class AppleKoreanTranslationForeground(
     private val translatedViews: List<TextView>,
     initialForegroundColor: Int,
     private val onTransformUnsupported: (() -> Unit)? = null,
+    private val onNativePaintReclaimed: (() -> Unit)? = null,
 ) : Drawable() {
     private var opacity: Int = 255
     private var foregroundColor: Int = initialForegroundColor
@@ -36,6 +37,7 @@ internal class AppleKoreanTranslationForeground(
     private val viewport = AppleOverlayHolderViewport()
     private val translationOffset = AppleOverlayTranslationOffset()
     private var sampledClip = false
+    private var reclaimReported = false
     private val ownership = AppleOverlayPaintOwnership()
     // The native Flex can relayout one wrapped meaning fragment without
     // changing another fragment or the shared pulse's active/inactive tone.
@@ -90,6 +92,12 @@ internal class AppleKoreanTranslationForeground(
     override fun draw(canvas: Canvas) {
         if (!ownership.isCurrent()) return
         val parent = holderRoot as? ViewGroup ?: return
+        if (parent.isLayoutRequested) return
+        val reclaimed = translatedViews.any {
+            !AppleNativeTranslationHighlightPolicy.nativeFragmentHidden(it.alpha)
+        }
+        if (reclaimed && !reclaimReported) onNativePaintReclaimed?.invoke()
+        reclaimReported = reclaimed
         syncBounds()
         // Measure all native meaning fragments in one draw. Sampling only
         // the first TextView misses a clipped last wrapped translation row.
@@ -112,12 +120,17 @@ internal class AppleKoreanTranslationForeground(
         for (index in translatedViews.indices) {
             val text = translatedViews[index]
             val motionWatcher = motionWatchers[index]
+            // Do not double-paint a child the host has made visible again.
+            // Other still-hidden fragments retain their existing foreground.
+            if (!AppleNativeTranslationHighlightPolicy.nativeFragmentHidden(text.alpha))
+                continue
             if (!AppleNativeTranslationHighlightPolicy.canPaintMeaningFragment(
                     attached = text.isAttachedToWindow,
                     shown = text.isShown,
                     width = text.width,
                     height = text.height,
                     lineCount = text.layout?.lineCount ?: 0,
+                    layoutPending = text.isLayoutRequested,
                 )
             ) continue
             val layout = text.layout ?: continue

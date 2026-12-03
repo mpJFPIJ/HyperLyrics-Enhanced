@@ -7,6 +7,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleLineWidePronunciationRowPolicyTest {
+    @Test fun failedInlineOverlayRemainsDegradedForBoundedLayoutRecovery() {
+        assertFalse(AppleLineWidePronunciationRowPolicy.completedReadingInstall(
+            inlineRowsPlanned = true, inlineOverlayInstalled = false,
+        ))
+        assertTrue(AppleLineWidePronunciationRowPolicy.completedReadingInstall(
+            inlineRowsPlanned = true, inlineOverlayInstalled = true,
+        ))
+        assertTrue(AppleLineWidePronunciationRowPolicy.completedReadingInstall(
+            inlineRowsPlanned = false, inlineOverlayInstalled = false,
+        ))
+        assertTrue(AppleLineWidePronunciationRowPolicy.shouldObserveSourceLayout(
+            readingShown = false, canInterleave = true,
+        ))
+    }
+
     @Test fun soleTerminalWrappedSourceRowMustExcludeLaterNativeFlexPeers() {
         val source = 60 to 145
         assertTrue(AppleLineWidePronunciationRowPolicy.terminalWrapHasNoFollowingPeer(

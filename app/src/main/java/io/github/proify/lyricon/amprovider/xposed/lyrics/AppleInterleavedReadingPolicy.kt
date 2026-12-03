@@ -611,8 +611,8 @@ internal object AppleInterleavedReadingPolicy {
         } else if (completeSourceReadingSpans(sourceText, pronunciation, spans)) {
             spans
         } else {
-            // Individually anchored residual Kanji fragments may own their
-            // whole sounds only when EACH stays on one measured Flexbox row.
+            // Residual sounds must stay on one measured row or have an
+            // independently proven phonetic partition at each measured cut.
             recoverIsolatedHanGaps(sourceText, pronunciation, spans, sourceRow)
                 ?: return null
         }
@@ -728,8 +728,9 @@ internal object AppleInterleavedReadingPolicy {
 
 /** Project a single native TextView's *measured* internal soft lines into the
  * same source↔reading rows used by flexbox wraps. A partial source map may
- * recover separately anchored Han gaps each within ONE actual Layout line;
- * the soft-wrap painter still requires every Layout line to have its own
+ * recover separately anchored Han gaps on one actual Layout line, or at
+ * independently verified boundaries across lines; the soft-wrap painter
+ * still requires every Layout line to have its own
  * row before reserving native line spacing. The caller must
  * supply TextView.Layout's UTF-16 lineStart/lineEnd offsets, never estimates
  * based on font width or Japanese character count. A changed visual script

@@ -342,6 +342,13 @@ internal object AppleLineWidePronunciationRowPolicy {
 
     /** A verified split needs native row measurements, but even an unsplit
      * displayed fallback must observe later source font/size changes. */
+    /** A readable degraded block is not a successfully installed inline
+     * overlay. Return false to the existing bounded layout retry mechanism
+     * while preserving that block until a valid replacement can be installed. */
+    fun completedReadingInstall(
+        inlineRowsPlanned: Boolean, inlineOverlayInstalled: Boolean,
+    ): Boolean = !inlineRowsPlanned || inlineOverlayInstalled
+
     fun shouldObserveSourceLayout(readingShown: Boolean, canInterleave: Boolean): Boolean =
         readingShown || canInterleave
 
@@ -2396,7 +2403,17 @@ internal class AppleLineWidePronunciationRow {
             committed = insertedReadings, inlineSoftWrapVisible = visibleSoftRows != null,
         )
         recordCommittedInterleaving()
-        return true
+        if (softWrapRows != null && visibleSoftRows == null) {
+            AppleLyricUiRuntimeProbe.record(
+                "linewide_inline_install_degraded",
+                "sourceCells=${sourceChildren.size} plannedRows=${softWrapRows.size}",
+                root,
+            )
+        }
+        return AppleLineWidePronunciationRowPolicy.completedReadingInstall(
+            inlineRowsPlanned = softWrapRows != null,
+            inlineOverlayInstalled = visibleSoftRows != null,
+        )
     }
 
     /** Used only as an ambiguity-checked fallback when native getters run before bind. */

@@ -130,9 +130,9 @@ internal class AppleNativeOnlineTranslationStore {
             preservePronunciation(candidate, requireNotNull(overlay))
         } else candidate
         // AI-first rows read aiOverlay even if the general provider already supplied identical text.
-        val aiContentChanged = previousAi?.exactContent != aiOverlay?.exactContent
+        val aiContentChanged = presentationContentChanged(previousAi, aiOverlay)
         val displayChanged = next != null &&
-            (aiContentChanged || overlay?.songId != next.songId || overlay?.exactContent != next.exactContent)
+            (aiContentChanged || presentationContentChanged(overlay, next))
         val updated = next != null && (overlay != next || previousAi != aiOverlay)
         if (updated) {
             overlay = next
@@ -144,6 +144,13 @@ internal class AppleNativeOnlineTranslationStore {
             update = AppleLyricsPresentationUpdate(song.id, contentRevision),
         )
     }
+
+    /** Negative occurrence evidence also affects lookup even if every
+     * unambiguous displayed row remains byte-for-byte identical. */
+    private fun presentationContentChanged(previous: Overlay?, next: Overlay?): Boolean =
+        previous?.songId != next?.songId ||
+            previous?.exactContent != next?.exactContent ||
+            previous?.conflictingLineKeys != next?.conflictingLineKeys
 
     /**
      * A translation-only AI callback must not clear pronunciation supplied by
@@ -323,7 +330,7 @@ internal class AppleNativeOnlineTranslationStore {
         end: Long,
         text: String?,
     ): List<LyricWordPronunciation>? = content(songId, begin, end, text, aiOverlay)
-        ?.takeIf { RomanizationPolicy.isHangulPronunciation(it.pronunciation) }
+        ?.takeIf { it.sourceText == text && RomanizationPolicy.isHangulPronunciation(it.pronunciation) }
         ?.wordPronunciations
 
     fun aiHangulPronunciationSpans(
@@ -332,7 +339,7 @@ internal class AppleNativeOnlineTranslationStore {
         end: Long,
         text: String?,
     ): List<LyricPronunciationSpan>? = content(songId, begin, end, text, aiOverlay)
-        ?.takeIf { RomanizationPolicy.isHangulPronunciation(it.pronunciation) }
+        ?.takeIf { it.sourceText == text && RomanizationPolicy.isHangulPronunciation(it.pronunciation) }
         ?.pronunciationSpans
 
     /** A provider switch must not throw away valid AI/native source↔sound anchors
@@ -594,7 +601,14 @@ internal class AppleNativeOnlineTranslationStore {
         // unrelated Japanese text. Match identity even on exact time.
         val identity = normalizedSourceIdentity(text)
         if (identity.isEmpty()) return null
-        current.translationsByTiming[timing]?.singleOrNull()
+        // Preservation can rebuild the timing index using only unambiguous
+        // rows. A conflicting normalized alias at this exact clock must not
+        // disappear simply because it is absent from that rebuilt index.
+        if (current.conflictingLineKeys.any {
+                it.timing == timing && normalizedSourceIdentity(it.text) == identity
+            }
+        ) return null
+        current.translationsByTiming[timing]?.distinct()?.singleOrNull()
             ?.takeIf { normalizedSourceIdentity(it.text) == identity }
             ?.content?.let { return it }
 

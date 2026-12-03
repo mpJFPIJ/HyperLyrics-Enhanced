@@ -1145,20 +1145,15 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     val (text, whitespace) = nativeReadouts[index]
                     whitespace && text?.isBlank() == true
                 }.toSet()
-                val isAiReading = userPronunciation == null &&
-                    selectedPronunciation.fromSupplement &&
-                    mainTimingPronunciation == onlinePronunciation && begin != null && end != null &&
-                    mainTimingPronunciation == nativeOnlineTranslationStore.aiHangulPronunciation(
-                        currentAppleLyricsSongId, begin, end, originalText,
-                    )
+                // Raw AI anchors are not render evidence. Both full and
+                // partial spans must pass the same raw-source and sound checks
+                // regardless of which provider supplied the selected reading.
                 val sourceSpans = if (begin != null && end != null) {
                     nativeOnlineTranslationStore.soundMatchedPronunciationSpans(
                         currentAppleLyricsSongId, begin, end, originalText, pronunciation,
                     ) ?: nativeOnlineTranslationStore.soundMatchedPartialPronunciationSpans(
                         currentAppleLyricsSongId, begin, end, originalText, pronunciation,
-                    ) ?: if (isAiReading) nativeOnlineTranslationStore.aiHangulPronunciationSpans(
-                        currentAppleLyricsSongId, begin, end, originalText,
-                    ) else null
+                    )
                 } else null
                 val nativeProjection = AppleNativeReadingProjection.projectForNativeKaraoke(
                     original = originalText.orEmpty(),

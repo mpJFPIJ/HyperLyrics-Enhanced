@@ -575,6 +575,52 @@ class AppleNativeOnlineTranslationStoreTest {
         assertEquals("너", repeatedIdentically.translation("A", 1_000, 2_000, "君"))
     }
 
+    @Test fun `new conflicting occurrence invalidates previously bound nearby meaning`() {
+        val first = RichLyricLine(
+            begin = 1_040, end = 2_040, text = "君", translation = "너",
+        )
+        val alias = first.copy(begin = 1_020, end = 2_020)
+        val conflicting = alias.copy(translation = "그대")
+        for (standalone in listOf(false, true)) {
+            val store = AppleNativeOnlineTranslationStore()
+            fun receive(vararg lines: RichLyricLine) = store.receive(
+                Song(id = "A", lyrics = lines.toList()),
+                preserveExistingPronunciation = standalone,
+            )
+            receive(first)
+            val initialRevision = store.revision()
+            assertEquals("너", store.translation("A", 1_000, 2_000, "君"))
+            val changed = receive(first, alias, conflicting)
+            assertTrue(changed.displayContentChanged)
+            assertEquals(initialRevision + 1, store.revision())
+            assertNull(store.translation("A", 1_000, 2_000, "君"))
+            val restored = receive(first)
+            assertTrue(restored.displayContentChanged)
+            assertEquals("너", store.translation("A", 1_000, 2_000, "君"))
+        }
+    }
+
+    @Test fun `AI raw offset access requires exact source even when display text matches`() {
+        val store = AppleNativeOnlineTranslationStore()
+        val spans = listOf(
+            LyricPronunciationSpan(0, 2, "君の", "키미노"),
+            LyricPronunciationSpan(3, 5, "名は", "나와"),
+        )
+        val words = listOf(
+            LyricWordPronunciation("君の", "키미노"),
+            LyricWordPronunciation("名は", "나와"),
+        )
+        store.receive(song("A", RichLyricLine(
+            begin = 1_000, end = 2_000, text = "君の 名は", roma = "키미노나와",
+            pronunciationSpans = spans, pronunciationWords = words,
+        )), preserveExistingPronunciation = true)
+        assertEquals("키미노나와", store.aiHangulPronunciation("A", 1_000, 2_000, "君の  名は"))
+        assertNull(store.aiHangulPronunciationSpans("A", 1_000, 2_000, "君の  名は"))
+        assertNull(store.aiHangulPronunciationWords("A", 1_000, 2_000, "君の  名は"))
+        assertEquals(spans, store.aiHangulPronunciationSpans("A", 1_000, 2_000, "君の 名は"))
+        assertEquals(words, store.aiHangulPronunciationWords("A", 1_000, 2_000, "君の 名は"))
+    }
+
     @Test fun agreeingNearbyDuplicateCannotHideConflictingThirdTranslation() {
         val aNearest = RichLyricLine(
             begin = 1_040, end = 2_040, text = "君", translation = "너",

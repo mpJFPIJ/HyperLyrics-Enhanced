@@ -486,13 +486,34 @@ internal object AppleNativeTranslationHighlightPolicy {
         )
     }
 
+    /** A raw line getter can disagree with a COMPLETE, ordered native
+     * main-word vector. Use the same verified window as reading paint only
+     * when the native words reproduce this exact source occurrence and the
+     * two time ranges overlap. Never widen an unrelated clock or infer
+     * a missing word's time. No correction is needed for a containing line. */
+    fun correctedFocusWindow(
+        source: String,
+        rawBeginMs: Long,
+        rawEndMs: Long,
+        nativeWords: List<AppleTimedSourceWord>,
+    ): AppleTimedReadingOccurrenceWindow? {
+        if (rawBeginMs < 0 || rawEndMs <= rawBeginMs) return null
+        val native = AppleTimedPronunciationHighlightPolicy.occurrenceWindow(
+            source, nativeWords,
+        ) ?: return null
+        if (native.endMs <= rawBeginMs || native.beginMs >= rawEndMs) return null
+        if (rawBeginMs <= native.beginMs && rawEndMs >= native.endMs) return null
+        return native
+    }
+
     /** Exact repeated binds must not briefly restore the old native painter. */
     fun canReusePulse(
         existingContext: AppleTranslationLineContext,
         requestedContext: AppleTranslationLineContext,
         sameViews: Boolean,
         controlledTextsIntact: Boolean,
-    ): Boolean = existingContext == requestedContext && sameViews && controlledTextsIntact
+    ): Boolean = existingContext.sameMeaningOccurrence(requestedContext) &&
+        sameViews && controlledTextsIntact
 
     /** A pending translation has no new getter context yet. A recycled holder
      * must not keep its previous meaning merely because the song and cache
@@ -595,7 +616,7 @@ internal object AppleNativeTranslationHighlightPolicy {
         boundAdapterOwner: Any? = null,
         currentAdapterOwner: Any? = null,
         displayedSource: String = pending.sourceText,
-    ): Boolean = pending != requested || !mayKeepPendingPainter(
+    ): Boolean = !pending.sameMeaningOccurrence(requested) || !mayKeepPendingPainter(
         pending, boundAdapterPosition, currentSongId, currentRevision,
         currentAdapterPosition, observedSourceCells,
         boundAdapterOwner, currentAdapterOwner, displayedSource,
@@ -963,13 +984,14 @@ internal class AppleNativeTranslationHighlight(
         adapterPosition: Int? = null,
         adapterOwner: Any? = null,
         displayedSourceText: String? = null,
+        nativeFocusWindow: AppleTimedReadingOccurrenceWindow? = null,
     ) {
         if (songId.isNullOrBlank() || sourceText.isNullOrBlank() ||
             beginMs < 0L || endMs <= beginMs || translation.isBlank()
         ) return
         val ctx = AppleTranslationLineContext(
             songId, sourceText, beginMs, endMs, translation, revision,
-            displayedSourceText,
+            displayedSourceText, nativeFocusWindow,
         )
         byHolder.remember(holder, ctx, adapterOwner, adapterPosition)
         occurrenceIndex.remember(
@@ -1576,7 +1598,9 @@ internal class AppleNativeTranslationHighlight(
         )
         if (canReuse && lifecycleResult == AppleTranslationBindResult.REUSE) {
             existing?.updatePlaybackPosition(playbackPositionMs)
+            existing?.updateVerifiedContext(ctx)
             existing?.authorizeVerifiedBinding(generation)
+            lifecycle.painterInstalled(ctx)
             stopWatching(root)
             scheduleRefresh()
             return true
@@ -1708,7 +1732,7 @@ internal class AppleNativeTranslationHighlight(
             val positionMs = songRows.firstOrNull()?.currentPlaybackPosition()
             val candidateRows = songRows.map { pulse ->
                 AppleTranslationFocusCandidate(
-                    pulse.adapterPosition, pulse.ctx.beginMs, pulse.ctx.endMs,
+                    pulse.adapterPosition, pulse.ctx.focusBeginMs, pulse.ctx.focusEndMs,
                     paintOwned = pulse.hasVerifiedPaintOwnership(),
                 )
             }
@@ -1766,7 +1790,7 @@ internal class AppleNativeTranslationHighlight(
 
     private class Pulse(
         val root: View,
-        val ctx: AppleTranslationLineContext,
+        context: AppleTranslationLineContext,
         val adapterPosition: Int?,
         val adapterOwner: Any?,
         views: List<TextView>,
@@ -1777,6 +1801,13 @@ internal class AppleNativeTranslationHighlight(
         private val onDetach: (Pulse, View) -> Unit,
         private val onPark: () -> Unit,
     ) : View.OnAttachStateChangeListener {
+        var ctx: AppleTranslationLineContext = context
+            private set
+
+        fun updateVerifiedContext(candidate: AppleTranslationLineContext) {
+            if (ctx.sameMeaningOccurrence(candidate)) ctx = candidate
+        }
+
         private data class SavedStyle(
             val view: TextView,
             val colors: android.content.res.ColorStateList,

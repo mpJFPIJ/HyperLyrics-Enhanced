@@ -8,6 +8,35 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppleNativeTranslationHighlightPolicyTest {
+    @Test fun completeOverlappingNativeWordClockCanCorrectMeaningFocusWithoutChangingIdentity() {
+        val policy = AppleNativeTranslationHighlightPolicy
+        val words = listOf(
+            AppleTimedSourceWord("君", 1_000L, 1_400L),
+            AppleTimedSourceWord("へ", 1_500L, 2_000L),
+        )
+        val corrected = policy.correctedFocusWindow("君へ", 1_100L, 1_800L, words)
+        assertEquals(AppleTimedReadingOccurrenceWindow(1_000L, 2_000L), corrected)
+        assertNull(policy.correctedFocusWindow("君へ", 900L, 2_100L, words))
+        assertNull(policy.correctedFocusWindow("君へ", 2_100L, 3_000L, words))
+        assertNull(policy.correctedFocusWindow("君へ", 1_100L, 1_800L, words.take(1)))
+        assertNull(policy.correctedFocusWindow("君へ", 1_100L, 1_800L,
+            words.mapIndexed { index, word -> if (index == 1) word.copy(endMs = -1L) else word }))
+        assertNull(policy.correctedFocusWindow("君を", 1_100L, 1_800L, words))
+        val raw = AppleTranslationLineContext("song", "君へ", 1_100L, 1_800L, "너에게", 9L)
+        val adjusted = raw.copy(nativeFocusWindow = corrected)
+        assertTrue(raw.sameMeaningOccurrence(adjusted))
+        assertTrue(policy.canReusePulse(raw, adjusted, true, true))
+        assertFalse(raw.sameMeaningOccurrence(adjusted.copy(beginMs = 900L)))
+        assertFalse(policy.lineActive(1_900L, raw.focusBeginMs, raw.focusEndMs))
+        assertTrue(policy.lineActive(1_900L, adjusted.focusBeginMs, adjusted.focusEndMs))
+        assertFalse(policy.lineActive(2_000L, adjusted.focusBeginMs, adjusted.focusEndMs))
+        val candidates = listOf(AppleTranslationFocusCandidate(
+            12, adjusted.focusBeginMs, adjusted.focusEndMs,
+        ))
+        assertEquals(0, AppleTranslationFocusPolicy.select(candidates, setOf(12), 1_900L))
+        assertNull(AppleTranslationFocusPolicy.select(candidates, setOf(13), 1_900L, 13))
+    }
+
     @Test fun foregroundCannotPaintAReclaimedNativeFragment() {
         val policy = AppleNativeTranslationHighlightPolicy
         assertTrue(policy.nativeFragmentHidden(0f))

@@ -14,7 +14,16 @@ internal data class AppleTranslationLineContext(
     /** Displayed native word-getter concatenation (if verified). This may
      * differ from whole-line Traditional→Simplified phrase conversion. */
     val displayedSourceText: String? = null,
-)
+    /** Optional paint lifetime proved by the complete native main-word
+     * vector. Raw line begin/end remain the occurrence/cache identity. */
+    val nativeFocusWindow: AppleTimedReadingOccurrenceWindow? = null,
+) {
+    val focusBeginMs: Long get() = nativeFocusWindow?.beginMs ?: beginMs
+    val focusEndMs: Long get() = nativeFocusWindow?.endMs ?: endMs
+
+    fun sameMeaningOccurrence(other: AppleTranslationLineContext): Boolean =
+        copy(nativeFocusWindow = null) == other.copy(nativeFocusWindow = null)
+}
 
 /** A renderer can bind the same holder more than once before it is recycled. */
 internal class AppleTranslationLineContextStore {

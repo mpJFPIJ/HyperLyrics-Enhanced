@@ -192,6 +192,20 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                             displayWord = { AppleLyricTextTransform.transform(it) ?: it },
                         )
                     } else null
+                    // Read a complete native word vector only for a real
+                    // Korean meaning consumer. Retain raw line identity even
+                    // when its displayed focus window needs correction.
+                    val nativeFocusWindow = if (rawNativeSource != null &&
+                        hasNativeContextConsumer && koreanTranslationTargetSelected()
+                    ) runCatching {
+                        val nativeWords = AppleLyricTextTransform.withRawReads {
+                            lyricsNativeCall(chain.thisObject,
+                                AppleMusicRuntimeMember.LYRICS_NATIVE_WORDS_METHOD)
+                        }
+                        AppleNativeTranslationHighlightPolicy.correctedFocusWindow(
+                            rawNativeSource, lineBegin, lineEnd, nativeMainWordTimings(nativeWords),
+                        )
+                    }.getOrNull() else null
                     // The native getter may have reentered a different song
                     // while resolving text or a transformed source word. A
                     // holder-only scoped call is valid, but a stale scoped
@@ -213,6 +227,13 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                             adapterPosition = meaningPosition,
                             adapterOwner = meaningAdapter,
                             displayedSourceText = displayedNativeSource,
+                            nativeFocusWindow = nativeFocusWindow,
+                        )
+                        if (nativeFocusWindow != null) AppleLyricUiRuntimeProbe.record(
+                            "meaning_verified_word_window",
+                            "rawDurationMs=${lineEnd - lineBegin} " +
+                                "wordDurationMs=${nativeFocusWindow.endMs - nativeFocusWindow.beginMs}",
+                            null,
                         )
                     }
                 }

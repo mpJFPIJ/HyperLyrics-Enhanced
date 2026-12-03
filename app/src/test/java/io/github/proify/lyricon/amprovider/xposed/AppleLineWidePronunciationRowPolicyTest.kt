@@ -327,6 +327,29 @@ class AppleLineWidePronunciationRowPolicyTest {
         ))
     }
 
+    @Test fun `same width internal wrap or horizontal metrics invalidate reading projection`() {
+        val measured = AppleNativeSourceMeasureKey(
+            flexWidth = 720, contentWidth = 720,
+            sourceCellWidths = listOf(300, 320),
+            sourceTextSizes = listOf(39f, 39f),
+            sourceCellVisualRows = listOf(0, 1),
+            sourceWordLineEnds = listOf(listOf(2, 4), listOf(3)),
+            sourceWordHorizontalMetrics = listOf(listOf(300, 0, 0, 0, 1f.toBits())),
+        )
+        fun changed(current: AppleNativeSourceMeasureKey, verified: Boolean = true) =
+            AppleLineWidePronunciationRowPolicy.measurementChanged(
+                previous = listOf(measured), current = current, hasVerifiedProjection = verified,
+            )
+        assertFalse(changed(measured))
+        assertTrue(changed(measured.copy(sourceWordLineEnds = listOf(listOf(1, 4), listOf(3)))))
+        assertTrue(changed(measured.copy(sourceWordLineEnds = listOf(listOf(4), listOf(3)))))
+        assertFalse(changed(measured.copy(sourceWordLineEnds = null)))
+        assertFalse(changed(measured.copy(sourceCellVisualRows = null, sourceWordLineEnds = null)))
+        assertTrue(changed(measured.copy(sourceWordHorizontalMetrics =
+            listOf(listOf(300, 6, 0, 0, 1f.toBits())))))
+        assertFalse(changed(measured.copy(sourceWordLineEnds = listOf(listOf(4), listOf(3))), false))
+    }
+
     @Test fun `same-size native typeface replacement invalidates measured Hangul projection`() {
         // A font/style update can preserve TextView widths and measured row
         // membership; source font identity is still part of reading geometry.

@@ -94,6 +94,11 @@ internal data class AppleNativeSourceMeasureKey(
     /** Typeface can change at a fixed text size/width; stale reading layouts
      * must not inherit the preceding native font after a source font switch. */
     val sourceTypefaceIdentities: List<Int> = emptyList(),
+    /** UTF-16 line topology and horizontal text metrics can change at a
+     * fixed cell width, font size, and physical Flex row membership. Null
+     * means the native layout is not yet settled, never an empty layout. */
+    val sourceWordLineEnds: List<List<Int>>? = null,
+    val sourceWordHorizontalMetrics: List<List<Int>> = emptyList(),
 )
 
 /** One content-free diagnosis of why a grouped Hangul row remained after the
@@ -372,8 +377,12 @@ internal object AppleLineWidePronunciationRowPolicy {
             // While Apple is laying out, its rows may have zero height. Do
             // not invalidate a valid insertion on an unknown row signature;
             // the layout listener will retry after native measurement.
-            val comparable = if (current.sourceCellVisualRows == null)
-                saved?.copy(sourceCellVisualRows = null) else saved
+            val comparable = saved?.copy(
+                sourceCellVisualRows = if (current.sourceCellVisualRows == null) null
+                    else saved.sourceCellVisualRows,
+                sourceWordLineEnds = if (current.sourceWordLineEnds == null) null
+                    else saved.sourceWordLineEnds,
+            )
             comparable != current
         }
 
@@ -1879,6 +1888,19 @@ internal class AppleLineWidePronunciationRow {
             sourceTypefaceIdentities = sourceWords.map {
                 System.identityHashCode(it.typeface)
             },
+            sourceWordLineEnds = if (anchor.isLayoutRequested ||
+                root?.isLayoutRequested == true ||
+                sourceChildren.any { it.isLayoutRequested } ||
+                sourceWords.any { it.isLayoutRequested || it.layout == null ||
+                    (it.layout?.lineCount ?: 0) <= 0 }
+            ) null else sourceWords.map { word ->
+                val layout = requireNotNull(word.layout)
+                (0 until layout.lineCount).map(layout::getLineEnd)
+            },
+            sourceWordHorizontalMetrics = sourceWords.map { word ->
+                listOf(word.width, word.compoundPaddingLeft, word.compoundPaddingRight,
+                    word.letterSpacing.toBits(), word.textScaleX.toBits())
+            },
         )
         val existing = (0 until anchor.childCount)
             .map(anchor::getChildAt).filterIsInstance<ReadingView>()
@@ -2264,6 +2286,9 @@ internal class AppleLineWidePronunciationRow {
                     (inlineRows == null || view.inlineWrapOverlay != null) &&
                     view.sourceMeasureKey?.sourceTypefaceIdentities ==
                         nativeMeasureKey.sourceTypefaceIdentities &&
+                    view.sourceMeasureKey?.sourceWordLineEnds == nativeMeasureKey.sourceWordLineEnds &&
+                    view.sourceMeasureKey?.sourceWordHorizontalMetrics ==
+                        nativeMeasureKey.sourceWordHorizontalMetrics &&
                     kotlin.math.abs(view.targetReadingTextPx - targetTextSize) < 0.8f &&
                     (inlineRows == null || view.inlineWrapOverlay?.resumeIfCompatible(
                         currentHolder = root as? ViewGroup,

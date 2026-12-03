@@ -1561,8 +1561,8 @@ internal class AppleLineWidePronunciationRow {
             // The native flexbox measures this view but an outer holder
             // foreground paints its Layout outside the host's alpha mask.
             val activeVariantIndex = positionMs?.let {
-                AppleTimedPronunciationHighlightPolicy.activeVariant(
-                    it, timedVariants, occurrenceWindows,
+                AppleTimedPronunciationHighlightPolicy.activePaintVariant(
+                    it, cadenceVariants, occurrenceWindows,
                 )
             }
             val activeVariant = activeVariantIndex?.let(timedVariantLookups::get)
@@ -2426,7 +2426,7 @@ internal class AppleLineWidePronunciationRow {
                         row = row,
                         verifiedCrossRow = visibleSoftRows != null || rows != null,
                     ), occurrenceWindows, pulseVariants =
-                        if (inlineOverlay != null) timedVariants else null)
+                        timedVariants)
                     inheritSeekRecovery(seekDeadline)
                 }
                 // Register before addView: host attachment callbacks may run

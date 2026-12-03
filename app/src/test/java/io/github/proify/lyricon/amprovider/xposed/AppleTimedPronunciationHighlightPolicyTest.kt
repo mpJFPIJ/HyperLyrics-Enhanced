@@ -6,6 +6,39 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class AppleTimedPronunciationHighlightPolicyTest {
+    @Test fun visualFragmentsCannotIndependentlyChooseDifferentChorusOwners() {
+        val first = listOf(
+            AppleTimedReadingUnit(0, 1, 1_000L, 1_300L),
+            AppleTimedReadingUnit(1, 2, 1_700L, 2_000L),
+        )
+        val second = listOf(
+            AppleTimedReadingUnit(0, 1, 1_800L, 2_100L),
+            AppleTimedReadingUnit(1, 2, 2_400L, 2_700L),
+        )
+        val full = listOf(first, second)
+        val policy = AppleTimedPronunciationHighlightPolicy
+        assertEquals(0, policy.activePaintVariant(1_500L, full))
+        assertEquals(null, policy.activePaintVariant(1_850L, full))
+        assertEquals(1, policy.activePaintVariant(2_200L, full))
+        assertEquals(null, policy.activePaintVariant(2_700L, full))
+        // First fragment only sees the first word, but ownership remains
+        // with the complete occurrence throughout the intervening rest.
+        val fragment = listOf(listOf(first.first()), listOf(second.first()))
+        assertEquals(null, policy.activeVariant(1_500L, fragment))
+        assertEquals(1f, policy.progress(1_500L, first.first()))
+        // Unknown phonetic coverage must not erase an overlapping native
+        // occurrence from the focus decision.
+        val sparse = listOf(first, emptyList())
+        val windows = listOf(
+            AppleTimedReadingOccurrenceWindow(1_000L, 2_000L),
+            AppleTimedReadingOccurrenceWindow(1_800L, 2_700L),
+        )
+        assertEquals(null, policy.activePaintVariant(1_850L, sparse, windows))
+        assertEquals(1, policy.activePaintVariant(2_200L, sparse, windows))
+        assertEquals(0, policy.activePaintVariant(1_000L, sparse, windows))
+        assertEquals(null, policy.activePaintVariant(2_700L, sparse, windows))
+    }
+
     @Test fun missingRawSourceIdentityNeverBorrowsANativeKanjiWordClock() {
         val source = "世あ"
         val nativeWords = listOf(

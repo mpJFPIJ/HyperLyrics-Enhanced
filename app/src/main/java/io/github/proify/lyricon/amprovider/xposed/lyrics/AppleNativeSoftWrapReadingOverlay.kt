@@ -815,7 +815,7 @@ internal class AppleNativeSoftWrapReadingOverlay(
     fun refresh(positionMs: Long?) {
         if (!installed || !ownership.isCurrent()) return
         val variant = positionMs?.let {
-            AppleTimedPronunciationHighlightPolicy.activeVariant(
+            AppleTimedPronunciationHighlightPolicy.activePaintVariant(
                 it, timedVariants, occurrenceWindows,
             )
         }

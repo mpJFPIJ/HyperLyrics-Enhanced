@@ -670,6 +670,26 @@ internal object AppleTimedPronunciationHighlightPolicy {
             positionMs < (window?.endMs ?: timed.last().endMs)
     }
 
+    /** Paint ownership belongs to the complete source occurrence, not to
+     * the subset of its glyphs on one visual row. An occurrence with no
+     * proven syllables may still compete for ownership via its verified
+     * native lifetime. It never gains a new glyph timing from that window.
+     * Return no paint owner if two such occurrences overlap. */
+    fun activePaintVariant(
+        positionMs: Long,
+        fullVariants: List<List<AppleTimedReadingUnit>>,
+        occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
+    ): Int? = uniqueVariant(fullVariants) { index, timed ->
+        val window = occurrenceWindows.getOrNull(index)?.takeIf {
+            it.beginMs >= 0L && it.endMs > it.beginMs &&
+                (timed.isEmpty() || orderedNativeClocks(timed) &&
+                    it.beginMs <= timed.first().beginMs && it.endMs >= timed.last().endMs)
+        }
+        if (window != null) positionMs >= window.beginMs && positionMs < window.endMs
+        else orderedNativeClocks(timed) &&
+            positionMs >= timed.first().beginMs && positionMs < timed.last().endMs
+    }
+
     /** Two identical choruses have the same text but different native timecodes. */
     fun closestVariant(
         positionMs: Long,

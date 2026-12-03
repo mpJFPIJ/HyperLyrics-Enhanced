@@ -2102,7 +2102,7 @@ internal class AppleLineWidePronunciationRow {
         // Report both settled reuse and fresh insertion, but only AFTER one
         // succeeds. A rejected host addView must never claim a rendered row
         // or a usable timing map.
-        fun recordCommittedInterleaving() {
+        fun recordCommittedInterleaving(inlineCommitted: Boolean = false) {
             if (BuildConfig.DEBUG) AppleLyricUiRuntimeProbe.recordLazy(
                 "linewide_timing_coverage", root,
             ) {
@@ -2123,6 +2123,7 @@ internal class AppleLineWidePronunciationRow {
                     "timingCoarseVariants=${coverage.count { it.coarseClockSyllables > 0 }} " +
                     "timingMissingMax=${coverage.maxOfOrNull { it.unownedSyllables } ?: 0}"
             }
+            if (inlineCommitted) return // mixed-wrap evidence is reported separately
             val verifiedRows = rows ?: return
             AppleLyricUiRuntimeProbe.recordLazy("linewide_visual_rows_interleaved", root) {
                 // Native Flex row placement can succeed while one host word
@@ -2290,7 +2291,7 @@ internal class AppleLineWidePronunciationRow {
                 reading.resumePulseAfterRebind()
                 readingViews.add(reading)
             }
-            recordCommittedInterleaving()
+            recordCommittedInterleaving(inlineCommitted = softWrapRows != null)
             recordCommittedFallbackGeometry(
                 committed = existing, inlineSoftWrapVisible = softWrapRows != null,
             )
@@ -2339,7 +2340,8 @@ internal class AppleLineWidePronunciationRow {
             ),
         ) else desiredRows
         val insertedReadings = mutableListOf<ReadingView>()
-        val insertionResult = runCatching { committedRows.forEach { row ->
+        val insertionResult = runCatching {
+            committedRows.forEach { row ->
             check(ownerCurrent())
             val precedingNativeCell = sourceChildren[row.insertAfterSourceCell]
             val inlineOverlay = inlineOverlays[row.insertAfterSourceCell]
@@ -2401,6 +2403,14 @@ internal class AppleLineWidePronunciationRow {
                     if (inlineOverlay != null) timedVariants else null)
                 inheritSeekRecovery(seekDeadline)
             }
+            // Register before addView: host attachment callbacks may run
+            // synchronously, fail, or replace the current holder generation.
+            insertedReadings += reading
+            if (inlineOverlay != null) {
+                reading.inlineWrapOverlay = inlineOverlay
+                inlineOverlay.bindOwner { reading.nativeSourcePaintCurrent() }
+            }
+            check(ownerCurrent())
             // Source rows remain unmodified and in their original order.
             // Inserting after each native row means the next native row now
             // naturally follows its preceding Korean reading.
@@ -2412,17 +2422,12 @@ internal class AppleLineWidePronunciationRow {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ),
             )
-            if (inlineOverlay != null) {
-                reading.inlineWrapOverlay = inlineOverlay
-                // Read the *live* ReadingView callback. An identical chorus
-                // rebound to a new holder generation updates that callback
-                // without constructing another native soft-wrap painter.
-                inlineOverlay.bindOwner { reading.nativeSourcePaintCurrent() }
-            }
+            check(ownerCurrent())
             readingViews.add(reading)
-            insertedReadings += reading
-        } }
-        if (insertionResult.isFailure) {
+            }
+            check(ownerCurrent())
+        }
+        if (insertionResult.isFailure || !ownerCurrent()) {
             // A partially inserted reading must not leave an outer drawable
             // or modified native TextView spacing behind on an unknown host.
             inlineOverlays.values.forEach { it.clear() }
@@ -2438,7 +2443,6 @@ internal class AppleLineWidePronunciationRow {
             )
             return false
         }
-        if (!ownerCurrent()) return false
         if (visibleSoftRows != null) AppleLyricUiRuntimeProbe.record(
             "linewide_internal_wrap_interleaved",
             "sourceCells=${sourceChildren.size} visualRows=${visibleSoftRows.size} " +
@@ -2448,7 +2452,7 @@ internal class AppleLineWidePronunciationRow {
         recordCommittedFallbackGeometry(
             committed = insertedReadings, inlineSoftWrapVisible = visibleSoftRows != null,
         )
-        recordCommittedInterleaving()
+        recordCommittedInterleaving(inlineCommitted = visibleSoftRows != null)
         if (softWrapRows != null && visibleSoftRows == null) {
             AppleLyricUiRuntimeProbe.record(
                 "linewide_inline_install_degraded",

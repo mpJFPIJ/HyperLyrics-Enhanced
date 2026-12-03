@@ -6,6 +6,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleSoftWrapResumePolicyTest {
+    @Test fun oldInlinePainterCannotRestoreAReusedSourcesSpacing() {
+        val owners = AppleSoftWrapSpacingOwners()
+        val source = Any()
+        val otherSource = Any()
+        val first = Any()
+        val later = Any()
+        var restored = 0
+        assertTrue(owners.claim(source, first))
+        assertTrue(owners.claim(otherSource, later))
+        assertFalse(owners.claim(source, later))
+        assertFalse(owners.restoreAndRelease(source, later) { restored++ })
+        assertTrue(owners.restoreAndRelease(source, first) {
+            restored++
+            assertFalse(owners.claim(source, later))
+        })
+        assertTrue(owners.claim(source, later))
+        assertFalse(owners.restoreAndRelease(source, first) { restored++ })
+        assertTrue(owners.restoreAndRelease(source, later) { restored++ })
+        assertTrue(owners.restoreAndRelease(otherSource, later) { restored++ })
+        assertEquals(3, restored)
+    }
+
+    @Test fun failedSpacingRestorationDoesNotLeakTheClaim() {
+        val owners = AppleSoftWrapSpacingOwners()
+        val source = Any()
+        val token = Any()
+        assertTrue(owners.claim(source, token))
+        assertTrue(runCatching {
+            owners.restoreAndRelease(source, token) { error("restore failure") }
+        }.isFailure)
+        assertTrue(owners.claim(source, Any()))
+    }
+
     private val original = AppleSoftWrapResumeGeometry(
         text = "かなかな",
         width = 410,

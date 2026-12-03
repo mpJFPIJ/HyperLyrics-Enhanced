@@ -16,6 +16,7 @@ import android.view.View
 import android.widget.TextView
 import android.view.ViewGroup
 import com.juren233.hyperlyricsenhanced.BuildConfig
+import io.github.proify.lyricon.amprovider.xposed.internal.WeakIdentityMap
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -348,6 +349,29 @@ internal object AppleSoftWrapInkPlacementPolicy {
     }
 }
 
+/** One source View may have only one owner of its temporary extra leading.
+ * Weak identity keys and opaque tokens never retain a host View or Drawable.
+ * Hold the claim during restoration so a reentrant install cannot capture
+ * the temporarily modified spacing as its original value. */
+internal class AppleSoftWrapSpacingOwners {
+    private val tokens = WeakIdentityMap<Any, Any>()
+
+    fun claim(source: Any, token: Any): Boolean = synchronized(tokens) {
+        tokens.putIfAbsent(source, token)
+    }
+
+    fun restoreAndRelease(source: Any, token: Any, restore: () -> Unit): Boolean =
+        synchronized(tokens) {
+            if (tokens[source] !== token) return@synchronized false
+            try {
+                restore()
+            } finally {
+                tokens.remove(source)
+            }
+            true
+        }
+}
+
 /** Paint the readings of all but the last *measured* line of one native
  * internally wrapped TextView. Android still draws the original Japanese
  * TextView, including its own word shader and click target; extra line spacing
@@ -380,6 +404,10 @@ internal class AppleNativeSoftWrapReadingOverlay(
         val variantGeometry: List<Map<Int, AppleMeasuredReadingGlyph>>,
     )
 
+    private companion object {
+        val spacingOwners = AppleSoftWrapSpacingOwners()
+    }
+    private val spacingToken = Any()
     private val originalLineSpacingExtra = source.lineSpacingExtra
     private val originalLineSpacingMultiplier = source.lineSpacingMultiplier
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -623,7 +651,10 @@ internal class AppleNativeSoftWrapReadingOverlay(
         // Installation must be atomic. If the holder rejects its drawable,
         // keeping the extra line spacing would permanently displace Japanese
         // rows even though no Hangul is being painted in the reserved slots.
+        if (!spacingOwners.claim(source, spacingToken)) return false
         return runCatching {
+            check(abs(source.lineSpacingExtra - originalLineSpacingExtra) < 0.5f &&
+                abs(source.lineSpacingMultiplier - originalLineSpacingMultiplier) < 0.01f)
             syncViewportBounds()
             source.setLineSpacing(originalLineSpacingExtra + reservedGapPx,
                 originalLineSpacingMultiplier)
@@ -753,10 +784,13 @@ internal class AppleNativeSoftWrapReadingOverlay(
     }
 
     private fun restoreOriginalSpacingIfOwned() {
-        if (abs(source.lineSpacingExtra - (originalLineSpacingExtra + reservedGapPx)) < 0.5f &&
-            abs(source.lineSpacingMultiplier - originalLineSpacingMultiplier) < 0.01f
-        ) runCatching {
-            source.setLineSpacing(originalLineSpacingExtra, originalLineSpacingMultiplier)
+        spacingOwners.restoreAndRelease(source, spacingToken) {
+            // A host-authored change is not our spacing to undo.
+            if (abs(source.lineSpacingExtra - (originalLineSpacingExtra + reservedGapPx)) < 0.5f &&
+                abs(source.lineSpacingMultiplier - originalLineSpacingMultiplier) < 0.01f
+            ) runCatching {
+                source.setLineSpacing(originalLineSpacingExtra, originalLineSpacingMultiplier)
+            }
         }
     }
 

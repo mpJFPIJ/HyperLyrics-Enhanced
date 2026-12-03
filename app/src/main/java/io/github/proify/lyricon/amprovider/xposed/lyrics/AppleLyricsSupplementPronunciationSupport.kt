@@ -922,8 +922,14 @@ internal fun AppleLyricsSupplementHooks.hookApplePronunciationWordRendering() {
                                 attempt.observedWordKeys, attempt.nativeWordCount,
                             )
                             if (fallback != null && owner?.holder != null && silentWords != null) {
+                                val nativeTimings = nativeMainWordTimings(vector)
+                                if (diagnostics.currentBindingContext() !== owner ||
+                                    currentAppleLyricsSongId != fallback.songId ||
+                                    nativeOnlineTranslationStore.revision() != fallback.revision ||
+                                    pronunciationSourcePriority() != fallback.sourcePriority
+                                ) return@enter false
                                 pronunciationState.rememberLateLineWideForHolder(
-                                    fallback.copy(timedWords = nativeMainWordTimings(vector)),
+                                    fallback.copy(timedWords = nativeTimings),
                                     owner.holder,
                                     owner.adapterInstance,
                                     owner.position,
@@ -1301,25 +1307,29 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                 } else {
                     if (onlineFallback) forgetLineWideApplePronunciation(originalText)
                     mainWords?.takeIf { nativeVectorSize(it) > 0 }?.also { vector ->
+                        val lateFallback = if (onlineFallback &&
+                            RomanizationPolicy.isHangulPronunciation(pronunciation)
+                        ) lineWideApplePronunciationPayload(
+                            originalText, pronunciation, begin, end,
+                            timedWords = emptyList(),
+                            phoneticSpans = sourceSpans.orEmpty().map { span ->
+                                ApplePronunciationSourceToken(
+                                    sourceStart = span.start,
+                                    sourceEnd = span.end,
+                                    hangul = span.hangul,
+                                    sourceText = span.source,
+                                )
+                            },
+                            rawWords = nativeTexts,
+                        ) else null
+                        // Source display conversion above can invoke native
+                        // getters. Check again at the actual publication edge.
+                        if (!getterIsCurrent()) return@installResultOverrideHook original
                         registerApplePronunciationRenderPlan(
                             vector = vector,
                             pronunciation = pronunciation,
                             alignedWords = safeWordReadings,
-                            lateLineWideFallback = if (onlineFallback &&
-                                RomanizationPolicy.isHangulPronunciation(pronunciation)
-                            ) lineWideApplePronunciationPayload(
-                                originalText, pronunciation, begin, end,
-                                timedWords = emptyList(),
-                                phoneticSpans = sourceSpans.orEmpty().map { span ->
-                                    ApplePronunciationSourceToken(
-                                        sourceStart = span.start,
-                                        sourceEnd = span.end,
-                                        hangul = span.hangul,
-                                        sourceText = span.source,
-                                    )
-                                },
-                                rawWords = nativeTexts,
-                            ) else null,
+                            lateLineWideFallback = lateFallback,
                         )
                         reportApplePronunciationRuntimeDiagnostic(
                             stage = "word_track_registered",

@@ -17,30 +17,33 @@ internal data class AppleMeasuredReadingGlyph(
     val glyphWidthPx: Float,
     val unitStartPx: Float,
     val unitWidthPx: Float,
+    /** Clock-space width must share the same scale as unitStart/total.
+     * The real Layout glyph width above is used only to paint its pixels. */
+    val unitGlyphWidthPx: Float = glyphWidthPx,
 )
 
 /** A single native timed word continues across verified Japanese wrap rows.
  * Calculate cumulative Hangul advance using the actual TextPaint rather than
  * splitting its clock according to Japanese characters or syllable counts. */
 internal object AppleVerifiedReadingSweepPolicy {
-    data class Bounds(val glyphStartPx: Float, val wordWidthPx: Float)
+    data class Bounds(val glyphStartPx: Float, val wordWidthPx: Float, val glyphWidthPx: Float)
     class MeasuredWord internal constructor(
-        private val starts: Map<Int, Float>,
+        private val starts: Map<Int, Pair<Float, Float>>,
         private val total: Float,
     ) {
         fun bounds(glyphOffset: Int): Bounds? = starts[glyphOffset]?.let {
-            Bounds(it, total)
+            Bounds(it.first, total, it.second)
         }
     }
 
     fun measure(word: String, glyphAdvance: (Int) -> Float): MeasuredWord? {
-        val starts = mutableMapOf<Int, Float>()
+        val starts = mutableMapOf<Int, Pair<Float, Float>>()
         var total = 0f
         for (index in word.indices) {
             if (!word[index].isLetterOrDigit()) continue
             val width = glyphAdvance(index)
             if (!width.isFinite() || width <= 0f) return null
-            starts[index] = total
+            starts[index] = total to width
             total += width
         }
         return if (total.isFinite() && total > 0f) MeasuredWord(starts, total) else null
@@ -105,6 +108,7 @@ internal object AppleReadingSweepLayout {
                         glyphWidthPx = width,
                         unitStartPx = crossRow?.glyphStartPx ?: wordOffset,
                         unitWidthPx = crossRow?.wordWidthPx ?: total,
+                        unitGlyphWidthPx = crossRow?.glyphWidthPx ?: width,
                     )
                 }
                 wordOffset += width
@@ -218,7 +222,7 @@ internal object AppleReadingUnmeasuredSweepPolicy {
         measured: AppleMeasuredReadingGlyph?,
     ): Float = measured?.let { glyph ->
         AppleReadingSweepGeometry.glyphCoverage(
-            nativeWordProgress, glyph.unitStartPx, glyph.glyphWidthPx, glyph.unitWidthPx,
+            nativeWordProgress, glyph.unitStartPx, glyph.unitGlyphWidthPx, glyph.unitWidthPx,
         )
     } ?: visibleProgress(nativeWordProgress, coarseLineClock = false, hasMeasuredGlyph = false)
 

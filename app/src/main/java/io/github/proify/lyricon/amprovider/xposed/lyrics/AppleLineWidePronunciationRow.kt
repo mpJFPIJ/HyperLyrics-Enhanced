@@ -1013,6 +1013,7 @@ internal class AppleLineWidePronunciationRow {
         private var plainReading = ""
         private var timedVariants: List<List<AppleTimedReadingUnit>> = emptyList()
         private var cadenceVariants: List<List<AppleTimedReadingUnit>> = emptyList()
+        private var ownershipVariants: List<List<AppleTimedReadingUnit>> = emptyList()
         private var occurrenceWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList()
         private val nativeWordOpacity = AppleNativeWordOpacityBuffer()
         private val sweepMeasureTracker = AppleReadingSweepMeasureTracker()
@@ -1117,6 +1118,7 @@ internal class AppleLineWidePronunciationRow {
             variants: List<List<AppleTimedReadingUnit>>,
             lineWindows: List<AppleTimedReadingOccurrenceWindow?> = emptyList(),
             pulseVariants: List<List<AppleTimedReadingUnit>>? = null,
+            fullOwnershipVariants: List<List<AppleTimedReadingUnit>>? = null,
         ) {
             seekRecoveryUntilElapsedMs = 0L
             plainReading = value
@@ -1126,6 +1128,7 @@ internal class AppleLineWidePronunciationRow {
                 units.filter { it.start >= 0 && it.end <= value.length && it.start < it.end }
             }
             cadenceVariants = pulseVariants ?: timedVariants
+            ownershipVariants = fullOwnershipVariants ?: cadenceVariants
             timedVariantLookups = timedVariants.map { units ->
                 AppleReadingGlyphCoveragePolicy.glyphOwners(value, units)
             }
@@ -1562,7 +1565,7 @@ internal class AppleLineWidePronunciationRow {
             // foreground paints its Layout outside the host's alpha mask.
             val activeVariantIndex = positionMs?.let {
                 AppleTimedPronunciationHighlightPolicy.activePaintVariant(
-                    it, cadenceVariants, occurrenceWindows,
+                    it, ownershipVariants, occurrenceWindows,
                 )
             }
             val activeVariant = activeVariantIndex?.let(timedVariantLookups::get)
@@ -2425,8 +2428,9 @@ internal class AppleLineWidePronunciationRow {
                         rows = visibleSoftRows ?: committedRows,
                         row = row,
                         verifiedCrossRow = visibleSoftRows != null || rows != null,
-                    ), occurrenceWindows, pulseVariants =
-                        timedVariants)
+                    ), occurrenceWindows,
+                        pulseVariants = if (inlineOverlay != null) timedVariants else null,
+                        fullOwnershipVariants = timedVariants)
                     inheritSeekRecovery(seekDeadline)
                 }
                 // Register before addView: host attachment callbacks may run

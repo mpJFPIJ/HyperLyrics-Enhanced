@@ -6,23 +6,37 @@ import org.junit.Test
 class AppleReadingSweepGeometryTest {
     @Test fun `verified wrapped word keeps cumulative glyph width across visual rows`() {
         val widths = listOf(21f, 28f, 23f)
-        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(0f, 72f),
+        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(0f, 72f, 21f),
             AppleVerifiedReadingSweepPolicy.bounds("노미소", 0) { widths[it] })
-        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(21f, 72f),
+        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(21f, 72f, 28f),
             AppleVerifiedReadingSweepPolicy.bounds("노미소", 1) { widths[it] })
-        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(49f, 72f),
+        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(49f, 72f, 23f),
             AppleVerifiedReadingSweepPolicy.bounds("노미소", 2) { widths[it] })
         var measuredGlyphs = 0
         val cachedWord = AppleVerifiedReadingSweepPolicy.measure("노미소") {
             measuredGlyphs++
             widths[it]
         }!!
-        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(21f, 72f), cachedWord.bounds(1))
-        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(49f, 72f), cachedWord.bounds(2))
+        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(21f, 72f, 28f), cachedWord.bounds(1))
+        assertEquals(AppleVerifiedReadingSweepPolicy.Bounds(49f, 72f, 23f), cachedWord.bounds(2))
         assertEquals(3, measuredGlyphs)
         // The second row only starts lighting once the first row has swept.
         assertEquals(0f, AppleReadingSweepGeometry.glyphCoverage(0.2f, 21f, 28f, 72f), 0f)
         assertEquals(1f, AppleReadingSweepGeometry.glyphCoverage(0.9f, 21f, 28f, 72f), 0f)
+    }
+
+    @Test fun `clock glyph width must not use a different layout pixel scale`() {
+        // The actual last glyph was shaped 30 px wide, but its canonical
+        // full-word advance is 23 px. Using 30 with the 72 px total makes
+        // start+width exceed the word width and rejects every frame.
+        val glyph = AppleMeasuredReadingGlyph(
+            glyphX = 4f, glyphWidthPx = 30f,
+            unitStartPx = 49f, unitWidthPx = 72f, unitGlyphWidthPx = 23f,
+        )
+        assertEquals(0f, AppleReadingSweepGeometry.glyphCoverage(1f, 49f, 30f, 72f), 0f)
+        assertEquals(0f, AppleReadingUnmeasuredSweepPolicy.wordCoverage(0.5f, glyph), 0f)
+        assertEquals(0.5f, AppleReadingUnmeasuredSweepPolicy.wordCoverage(60.5f / 72f, glyph), 0.0001f)
+        assertEquals(1f, AppleReadingUnmeasuredSweepPolicy.wordCoverage(1f, glyph), 0f)
     }
 
     @Test fun `cross row width refuses an invalid glyph`() {

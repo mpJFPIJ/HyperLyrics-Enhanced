@@ -899,7 +899,12 @@ internal class AppleHangulReadingForeground(
         )
         for (index in 0 until flex.childCount) {
             val child = flex.getChildAt(index) ?: return null
-            if (child.isLayoutRequested || child.width <= 0 || child.height <= 0) return null
+            // Hidden native supplement cells can legitimately be zero-size.
+            // Keep their identity and visibility, but do not block the mask
+            // capture waiting for a GONE child to acquire measured ink.
+            if (child.visibility != View.GONE &&
+                (child.isLayoutRequested || child.width <= 0 || child.height <= 0)
+            ) return null
             owners += child
             geometry += listOf(child.left, child.top, child.right, child.bottom, child.visibility)
         }

@@ -383,6 +383,44 @@ class SourceReadingSpanTest {
         assertEquals(2, calls)
     }
 
+    @Test fun unknownMiddleTokenDoesNotDiscardVerifiedSuffixAnchors() {
+        val source = "花未知の夢"
+        val tokens = listOf(
+            RawReadingToken(0, 1, "ハナ"),
+            RawReadingToken(1, 3, "*"),
+            RawReadingToken(3, 4, "ノ", isParticle = true),
+            RawReadingToken(4, 5, "ユメ"),
+        )
+        for (candidate in listOf(tokens, tokens.filterIndexed { index, _ -> index != 1 })) {
+            val partial = SourceReadingAssembler.assemble(source, candidate)
+            assertEquals(LineReadingStatus.MISSING_UNSUPPORTED, partial.status)
+            assertNull(partial.text)
+            assertEquals(listOf("花", "の", "夢"), partial.spans.map { it.sourceText })
+            assertEquals(listOf("하나", "노", "유메"), partial.spans.map { it.hangul })
+            assertEquals(listOf(0 to 1, 3 to 4, 4 to 5),
+                partial.spans.map { it.sourceStart to it.sourceEnd })
+        }
+        val leading = SourceReadingAssembler.assemble("未知の夢", listOf(
+            RawReadingToken(0, 2, "*"),
+            RawReadingToken(2, 3, "ノ"),
+            RawReadingToken(3, 4, "ユメ"),
+        ))
+        assertNull(leading.text)
+        assertEquals(listOf("の", "夢"), leading.spans.map { it.sourceText })
+    }
+
+    @Test fun malformedTokenOffsetsStillTerminatePartialAnalysis() {
+        val partial = SourceReadingAssembler.assemble("花未知の夢", listOf(
+            RawReadingToken(0, 1, "ハナ"),
+            RawReadingToken(0, 3, "*"),
+            RawReadingToken(3, 4, "ノ"),
+            RawReadingToken(4, 5, "ユメ"),
+        ))
+        assertEquals(LineReadingStatus.MISSING_UNSUPPORTED, partial.status)
+        assertNull(partial.text)
+        assertEquals(listOf("花"), partial.spans.map { it.sourceText })
+    }
+
     @Test fun everyUnsupportedDictionarySplitStillFailsClosed() {
         val result = SourceReadingAssembler.retryModes("未知語", 3) {
             listOf(RawReadingToken(0, 3, "*"))

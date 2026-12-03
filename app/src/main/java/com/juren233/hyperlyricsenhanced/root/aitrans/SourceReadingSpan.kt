@@ -317,6 +317,10 @@ internal object SourceReadingAssembler {
         val spans = mutableListOf<SourceReadingSpan>()
         var previousEnd = 0
         var pendingSpace = false
+        // Unsupported content makes the LINE incomplete, not every later
+        // independently analyzed token. Keep exact suffix anchors from
+        // the same full-context pass without generating a partial reading.
+        var missingSound = false
         for (token in tokens) {
             if (token.sourceStart < previousEnd || token.sourceStart < 0 ||
                 token.sourceEnd <= token.sourceStart || token.sourceEnd > source.length ||
@@ -324,7 +328,7 @@ internal object SourceReadingAssembler {
                 !isCodePointBoundary(source, token.sourceEnd)
             ) return unsupported(spans)
             val gap = source.substring(previousEnd, token.sourceStart)
-            if (gap.hasSourceContent()) return unsupported(spans)
+            if (gap.hasSourceContent()) missingSound = true
             if (gap.any(::isSeparator)) pendingSpace = true
             val surface = source.substring(token.sourceStart, token.sourceEnd)
             if (surface.all { it == 'ー' || it == 'ｰ' }) {
@@ -366,32 +370,38 @@ internal object SourceReadingAssembler {
                         token.isParticle && surface == "を" -> "オ"
                         token.readingForm.isNotBlank() && token.readingForm != "*" -> token.readingForm
                         surface.all { it in '\u3040'..'\u30ff' || it in '\uFF66'..'\uFF9F' } -> surface
-                        else -> return unsupported(spans)
+                        else -> null
                     }
-                    val hangul = JapaneseToHangul.fromKana(kana) ?: return unsupported(spans)
-                    spans += SourceReadingSpan(token.sourceStart, token.sourceEnd, surface, kana, hangul)
+                    val hangul = kana?.let(JapaneseToHangul::fromKana)
+                    if (kana != null && hangul != null) {
+                        spans += SourceReadingSpan(token.sourceStart, token.sourceEnd, surface, kana, hangul)
+                    }
                     hangul
                 }
                 surface.all { it in 'A'..'Z' || it in 'a'..'z' } -> {
-                    val hangul = english[surface.lowercase()] ?: return unsupported(spans)
-                    spans += SourceReadingSpan(token.sourceStart, token.sourceEnd, surface, surface, hangul)
+                    val hangul = english[surface.lowercase()]
+                    if (hangul != null) {
+                        spans += SourceReadingSpan(token.sourceStart, token.sourceEnd, surface, surface, hangul)
+                    }
                     hangul
                 }
-                surface.hasSourceContent() -> return unsupported(spans)
                 else -> null
             }
             if (sound != null) {
                 if (result.isNotEmpty() && pendingSpace) result.append(' ')
                 result.append(sound)
                 pendingSpace = false
-            } else if (surface.any(::isSeparator)) {
-                // Sudachi may emit punctuation/space as its own token. Its
-                // source gap is then empty for the next sounding token.
-                pendingSpace = true
+            } else {
+                if (surface.hasSourceContent()) missingSound = true
+                if (surface.any(::isSeparator)) {
+                    // Sudachi may emit punctuation/space as its own token. Its
+                    // source gap is then empty for the next sounding token.
+                    pendingSpace = true
+                }
             }
             previousEnd = token.sourceEnd
         }
-        if (source.substring(previousEnd).hasSourceContent()) return unsupported(spans)
+        if (missingSound || source.substring(previousEnd).hasSourceContent()) return unsupported(spans)
         val value = result.toString().trim().takeIf(String::isNotEmpty)
         return if (value == null) LineReadingResult(null, emptyList(), LineReadingStatus.EMPTY)
         else LineReadingResult(value, spans, LineReadingStatus.COMPLETE)

@@ -388,6 +388,16 @@ private fun AppleLyricsSupplementHooks.lineWideApplePronunciationPayload(
 }
 
 /** Cache the full reading before Apple renders its native word cells. */
+private fun AppleLyricsSupplementHooks.forgetLineWideApplePronunciation(originalText: String?) {
+    val binding = diagnostics.currentBindingContext()
+    pronunciationState.forgetLineWide(
+        currentAppleLyricsSongId, originalText, binding?.holder,
+        revision = nativeOnlineTranslationStore.revision(),
+        adapterOwner = binding?.adapterInstance,
+        adapterPosition = binding?.position,
+    )
+}
+
 private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
     originalText: String?,
     pronunciation: String,
@@ -1094,9 +1104,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
         // A background-vocal getter may run during the foreground holder bind.
         // Only the foreground track registers or promotes a line-wide reading.
         if (onlineFallback && wordTrack != ApplePronunciationWordTrack.MAIN_LINE_TIMING) {
-            pronunciationState.forgetLineWide(
-                currentAppleLyricsSongId, originalText, diagnostics.currentBindingContext()?.holder,
-            )
+            forgetLineWideApplePronunciation(originalText)
         }
         val resolvedWords = when (wordTrack) {
             ApplePronunciationWordTrack.OFFICIAL -> {
@@ -1228,10 +1236,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     // Hangul jamo. Do not route it to the Latin word splitter
                     // or silently display its Japanese main-word vector as
                     // another phonetic line. Wait for a valid refreshed track.
-                    if (onlineFallback) pronunciationState.forgetLineWide(
-                        currentAppleLyricsSongId, originalText,
-                        diagnostics.currentBindingContext()?.holder,
-                    )
+                    if (onlineFallback) forgetLineWideApplePronunciation(originalText)
                     emptyApplePronunciationWords(original, mainWords) ?: original
                 } else if (presentation == ApplePronunciationPresentationMode.LINE_WIDE) {
                     if (onlineFallback) {
@@ -1271,9 +1276,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     }
                     empty ?: original
                 } else {
-                    if (onlineFallback) pronunciationState.forgetLineWide(
-                        currentAppleLyricsSongId, originalText, diagnostics.currentBindingContext()?.holder,
-                    )
+                    if (onlineFallback) forgetLineWideApplePronunciation(originalText)
                     mainWords?.takeIf { nativeVectorSize(it) > 0 }?.also { vector ->
                         registerApplePronunciationRenderPlan(
                             vector = vector,

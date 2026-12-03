@@ -245,6 +245,30 @@ class AppleLyricsSupplementStateOwnersTest {
         ))
     }
 
+    @Test fun `reading invalidation only revokes its known adapter row and revision`() {
+        val state = AppleLyricsPronunciationState()
+        val holder = Any()
+        val adapter = Any()
+        val payload = AppleLineWidePronunciationPayload(
+            songId = "song", lineKey = "first", sourceText = "愛",
+            pronunciation = "아이", revision = 9L,
+        )
+        state.rememberLineWide(payload, holder, adapter, 12)
+        state.forgetLineWide("song", "愛", holder, 9L, adapter, 13)
+        state.forgetLineWide("song", "愛", holder, 8L, adapter, 12)
+        state.forgetLineWide("song", "愛", holder, 9L, Any(), 12)
+        assertSame(payload, state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        assertEquals(payload, state.lineWideForHolder(
+            Any(), "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        state.forgetLineWide("song", "愛", holder, 9L, adapter, 12)
+        assertNull(state.lineWideForHolder(
+            holder, "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+    }
+
     @Test
     fun `lyric object context is addressed by identity`() {
         class Line {

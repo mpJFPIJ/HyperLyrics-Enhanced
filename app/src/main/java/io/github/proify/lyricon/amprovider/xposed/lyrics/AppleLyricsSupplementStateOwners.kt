@@ -293,8 +293,10 @@ internal class AppleLyricsPronunciationState {
         val exactHolder = holder?.let { lineWideByHolder[it] }
         if (exactHolder != null && exactHolder.payload.songId == songId &&
             exactHolder.payload.revision == revision && exactHolder.payload.rawSourceKey == sourceKey
-        ) return exactHolder.scope.matches(adapterOwner, adapterPosition) &&
-            exactHolder.payload.sourcePriority == sourcePriority
+        ) {
+            if (!exactHolder.scope.matches(adapterOwner, adapterPosition)) return false
+            if (exactHolder.payload.sourcePriority == sourcePriority) return true
+        }
         synchronized(lineWideBySource) {
             if (lineWideSongId != songId || lineWideRevision != revision) return false
             val display = displayKeyByRawSource[sourceKey] ?: return false
@@ -306,18 +308,33 @@ internal class AppleLyricsPronunciationState {
     }
 
     /** Official/verified native words must never inherit an older line-wide fallback. */
-    fun forgetLineWide(songId: String?, sourceText: String?, holder: Any? = null) {
+    fun forgetLineWide(
+        songId: String?, sourceText: String?, holder: Any? = null,
+        revision: Long? = null, adapterOwner: Any? = null, adapterPosition: Int? = null,
+    ) {
         if (songId.isNullOrBlank() || sourceText.isNullOrBlank()) return
         val source = AppleLineWidePronunciationRowPolicy.sourceKey(sourceText)
         synchronized(lineWideBySource) {
             if (holder != null) {
-                val bound = lineWideByHolder[holder]?.payload
-                if (bound != null && bound.songId == songId && bound.rawSourceKey == source) {
+                val entry = lineWideByHolder[holder]
+                val bound = entry?.payload
+                if (bound != null && bound.songId == songId && bound.rawSourceKey == source &&
+                    (revision == null || bound.revision == revision) &&
+                    entry.scope.matches(adapterOwner, adapterPosition)
+                ) {
                     lineWideByHolder.remove(holder)
                 }
             }
-            if (songId == lineWideSongId) {
-                displayKeyByRawSource.remove(source)?.let(lineWideBySource::remove)
+            if (songId == lineWideSongId && (revision == null || lineWideRevision == revision)) {
+                val display = displayKeyByRawSource[source]
+                val entry = display?.let(lineWideBySource::get)
+                // A native word plan for one chorus does not revoke a
+                // different known row's reading. Unknown legacy entries
+                // retain the existing source-based invalidation semantics.
+                if (entry != null && entry.scope.matches(adapterOwner, adapterPosition)) {
+                    displayKeyByRawSource.remove(source)
+                    lineWideBySource.remove(display)
+                }
                 // Conflicting display aliases stay ambiguous for this revision.
             }
         }

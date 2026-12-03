@@ -790,29 +790,41 @@ internal class AppleTranslationContextResolver(
         displaySource: (AppleTranslationLineContext) -> String = { ctx ->
             ctx.displayedSourceText ?: ctx.sourceText
         },
-    ): AppleTranslationLineContext? = byHolder.forHolder(
-        holder, adapterOwner, adapterPosition,
-    )?.takeIf { context ->
-        // An outgoing getter can survive a missed holder-bind entry. It must
-        // not mask a newer occurrence verified by this adapter, row and native
-        // source. Genuine current holder getters retain their precedence.
-        context.songId == currentSongId && context.revision == revision &&
-            // RecyclerView can rebind this SAME holder to a different row
-            // without changing the song or the translation revision. Once
-            // actual Japanese source cells are readable, a stale direct
-            // getter must not mask a different row's independently verified
-            // adapter-position/source occurrence. Empty/unready cells do
-            // not disprove the genuine holder getter.
-            (!AppleNativeTranslationHighlightPolicy.sourceCellsHaveReadableText(
-                observedSourceCells,
-            ) || AppleNativeTranslationHighlightPolicy.sourceCellsMatchExactly(
-                context.sourceText, observedSourceCells, displaySource(context),
-            ))
-    } ?:
-        occurrenceIndex.verifiedFallback(
+    ): AppleTranslationLineContext? {
+        val direct = byHolder.forHolder(holder, adapterOwner, adapterPosition)
+            ?.takeIf { context ->
+                // An outgoing getter can survive a missed holder-bind entry. It must
+                // not mask a newer occurrence verified by this adapter, row and native
+                // source. Genuine current holder getters retain their precedence.
+                context.songId == currentSongId && context.revision == revision &&
+                    // RecyclerView can rebind this SAME holder to a different row
+                    // without changing the song or the translation revision. Once
+                    // actual Japanese source cells are readable, a stale direct
+                    // getter must not mask a different row's independently verified
+                    // adapter-position/source occurrence. Empty/unready cells do
+                    // not disprove the genuine holder getter.
+                    (!AppleNativeTranslationHighlightPolicy.sourceCellsHaveReadableText(
+                        observedSourceCells,
+                    ) || AppleNativeTranslationHighlightPolicy.sourceCellsMatchExactly(
+                        context.sourceText, observedSourceCells, displaySource(context),
+                    ))
+            }
+        // A real getter is useful before its native row is measurable. But
+        // an unscoped getter and a verified adapter row may contain identical
+        // chorus text with different clocks. The source text alone cannot
+        // promote that getter into ownership of the newly measured row.
+        if (direct != null && byHolder.forHolder(
+                holder, adapterOwner, adapterPosition, requireExactRow = true,
+            ) === direct
+        ) return direct
+        val indexed = occurrenceIndex.verifiedFallback(
             currentSongId, revision, adapterOwner, adapterPosition,
             observedSourceCells, displaySource,
         )
+        return if (direct != null && indexed != null &&
+            (direct.beginMs != indexed.beginMs || direct.endMs != indexed.endMs)
+        ) indexed else direct ?: indexed
+    }
 }
 
 internal class AppleNativeTranslationHighlight(

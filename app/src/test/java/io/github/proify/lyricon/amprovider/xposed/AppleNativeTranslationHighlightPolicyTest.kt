@@ -971,6 +971,32 @@ class AppleNativeTranslationHighlightPolicyTest {
         ))
     }
 
+    @Test fun unscopedMeaningGetterCannotOverrideVerifiedRepeatedChorusClock() {
+        val holder = Any()
+        val adapter = Any()
+        val contexts = AppleTranslationLineContextStore()
+        val index = AppleTranslationOccurrenceIndex()
+        val resolver = AppleTranslationContextResolver(contexts, index)
+        val first = AppleTranslationLineContext(
+            "song", "君の名は", 1_000L, 2_000L, "너의 이름은", 9L,
+        )
+        val later = first.copy(beginMs = 20_000L, endMs = 21_000L)
+        contexts.remember(holder, first)
+        index.remember(later, adapter, 13)
+        assertSame(later, resolver.resolve(
+            holder, "song", 9L, adapter, 13, listOf("君の名は"),
+        ))
+        // Before readable cells arrive, do not manufacture adapter proof.
+        assertSame(first, resolver.resolve(
+            holder, "song", 9L, adapter, 13, emptyList(),
+        ))
+        // A current getter explicitly tied to this exact row retains priority.
+        contexts.remember(holder, first, adapter, 13)
+        assertSame(first, resolver.resolve(
+            holder, "song", 9L, adapter, 13, listOf("君の名は"),
+        ))
+    }
+
     @Test fun reusedHolderWithIdenticalChorusTextMustNotBorrowOlderRowClock() {
         val holder = Any()
         val adapter = Any()

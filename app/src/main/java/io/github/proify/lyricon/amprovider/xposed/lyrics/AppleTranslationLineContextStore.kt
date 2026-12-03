@@ -39,8 +39,13 @@ internal class AppleTranslationLineContextStore {
 
     fun forHolder(
         holder: Any?, adapterOwner: Any? = null, adapterPosition: Int? = null,
+        requireExactRow: Boolean = false,
     ): AppleTranslationLineContext? {
         val entry = holder?.let { contexts[it] } ?: return null
+        if (requireExactRow && (adapterOwner == null || adapterPosition == null ||
+                adapterPosition < 0 || entry.adapterOwner?.get() !== adapterOwner ||
+                entry.adapterPosition != adapterPosition)
+        ) return null
         if (adapterOwner != null && entry.adapterOwner != null &&
             entry.adapterOwner.get() !== adapterOwner
         ) return null

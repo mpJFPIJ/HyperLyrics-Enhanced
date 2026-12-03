@@ -340,8 +340,17 @@ internal object AppleLineWidePronunciationRowPolicy {
     ): Boolean = hasVerifiedProjection && currentWidth > 0 &&
         observedWidths.any { it != currentWidth }
 
-    /** A verified split needs native row measurements, but even an unsplit
-     * displayed fallback must observe later source font/size changes. */
+    enum class BindAdmission { STALE, CLEAR, BIND }
+
+    /** Visibility and ownership are distinct: an outgoing callback must
+     * not clear the incoming owner's rows, even if its visibility is false. */
+    fun bindAdmission(ownerCurrent: Boolean, paintCurrent: Boolean): BindAdmission =
+        when {
+            !ownerCurrent -> BindAdmission.STALE
+            !paintCurrent -> BindAdmission.CLEAR
+            else -> BindAdmission.BIND
+        }
+
     /** A readable degraded block is not a successfully installed inline
      * overlay. Return false to the existing bounded layout retry mechanism
      * while preserving that block until a valid replacement can be installed. */
@@ -349,6 +358,8 @@ internal object AppleLineWidePronunciationRowPolicy {
         inlineRowsPlanned: Boolean, inlineOverlayInstalled: Boolean,
     ): Boolean = !inlineRowsPlanned || inlineOverlayInstalled
 
+    /** A verified split needs native row measurements, but even an unsplit
+     * displayed fallback must observe later source font/size changes. */
     fun shouldObserveSourceLayout(readingShown: Boolean, canInterleave: Boolean): Boolean =
         readingShown || canInterleave
 
@@ -1780,15 +1791,23 @@ internal class AppleLineWidePronunciationRow {
         timelineAdvancing: () -> Boolean = { true },
         isCurrentBinding: () -> Boolean = { true },
         onNeedsRebind: () -> Unit = {},
+        isBindingOwnerCurrent: () -> Boolean = { true },
     ): Boolean {
         val anchor = anchor(root) ?: return false
         // An adapter bind advances the holder generation even when this is
         // still exactly the same lyric row. The incoming bind owns the new
         // generation; the existing ReadingView's OLD callback must not veto
         // safe row reuse before we replace it with the new callback below.
-        if (!runCatching { isCurrentBinding() }.getOrDefault(false)) {
-            clear(root)
-            return false
+        fun ownerCurrent(): Boolean =
+            runCatching { isBindingOwnerCurrent() }.getOrDefault(false)
+        val paintCurrent = runCatching { isCurrentBinding() }.getOrDefault(false)
+        when (AppleLineWidePronunciationRowPolicy.bindAdmission(ownerCurrent(), paintCurrent)) {
+            AppleLineWidePronunciationRowPolicy.BindAdmission.STALE -> return false
+            AppleLineWidePronunciationRowPolicy.BindAdmission.CLEAR -> {
+                clear(root)
+                return false
+            }
+            AppleLineWidePronunciationRowPolicy.BindAdmission.BIND -> Unit
         }
         if (!AppleLineWidePronunciationRowPolicy.shouldDisplay(
                 payload, currentSongId, currentRevision, visible, currentSourcePriority,
@@ -1803,6 +1822,7 @@ internal class AppleLineWidePronunciationRow {
             .map(anchor::getChildAt).filterNot { it is ReadingView }
         val childWords = nativeChildren.map(::nativeWordTexts)
         val childText = childWords.map { words -> words.joinToString("") { it.text.toString() } }
+        if (!ownerCurrent()) return false
         val insertionIndex = (if (trustedHolder)
             AppleLineWidePronunciationRowPolicy.insertionIndex(
                 payload?.displayedSourceText.orEmpty(), childText,
@@ -1862,6 +1882,7 @@ internal class AppleLineWidePronunciationRow {
         )
         val existing = (0 until anchor.childCount)
             .map(anchor::getChildAt).filterIsInstance<ReadingView>()
+        if (!ownerCurrent()) return false
         if (AppleLineWidePronunciationRowPolicy.needsSourceOnlyRemeasure(
                 observedWidths = existing.map(ReadingView::measuredSourceWidth),
                 currentWidth = anchor.width,
@@ -2246,6 +2267,7 @@ internal class AppleLineWidePronunciationRow {
                         installWhenReady = false,
                     ) != AppleSoftWrapResumeDecision.REBIND)
             }
+        if (!ownerCurrent()) return false
         if (canReuse) {
             existing.forEach { reading ->
                 reading.boundSourceWordTexts = observedWordTexts

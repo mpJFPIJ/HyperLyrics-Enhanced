@@ -675,10 +675,13 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
         nativeOnlineTranslationStore.revision() != revision ||
         (root != null && lineWideBindingGeneration[root] != bindingGeneration)
     ) return
-    val bindingIsCurrent = {
+    val bindingOwnerIsCurrent = {
         currentAppleLyricsSongId == songId &&
             nativeOnlineTranslationStore.revision() == revision &&
-            (root == null || lineWideBindingGeneration[root] == bindingGeneration) &&
+            (root == null || lineWideBindingGeneration[root] == bindingGeneration)
+    }
+    val bindingIsCurrent = {
+        bindingOwnerIsCurrent() &&
             requestedAppleLyricsRowVisibility().pronunciation &&
             showHangulSupplementPronunciation() && !shouldHideMandarinPronunciation()
     }
@@ -721,6 +724,7 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             )
         }) != null
     }.getOrDefault(false)
+    if (!bindingOwnerIsCurrent()) return
     val shown = AppleRowBindFailureIsolation.bindPronunciation(bind = {
         val result = lineWidePronunciationRow.bind(
             root = root,
@@ -734,6 +738,7 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             playbackPositionMs = { appleLyricsCurrentPlaybackPositionMs() },
             timelineAdvancing = { playbackHooks().isTimelineAdvancing() },
             isCurrentBinding = bindingIsCurrent,
+            isBindingOwnerCurrent = bindingOwnerIsCurrent,
             onNeedsRebind = {
                 if (root != null && root.isAttachedToWindow && bindingIsCurrent()) {
                     // ReadingView already posts this outside layout; binding at
@@ -744,12 +749,13 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             },
         )
         // Preserve Apple's native position and timing while scaling text.
-        lineWidePronunciationRow.fitNativeHangulSize(root)
+        if (bindingOwnerIsCurrent()) lineWidePronunciationRow.fitNativeHangulSize(root)
         result
     }, recover = { failure ->
-        runCatching { lineWidePronunciationRow.clear(root) }
+        if (bindingOwnerIsCurrent()) runCatching { lineWidePronunciationRow.clear(root) }
         runCatching { Log.w("AppleLyricsSupplement", "Pronunciation bind failed", failure) }
     })
+    if (!bindingOwnerIsCurrent()) return
     if (retry == 0) {
         val meaningEnabled = AppleNativeTranslationHighlightPolicy.eligibleKoreanMeaning(
             translationVisible = requestedAppleLyricsRowVisibility().translation,
@@ -770,10 +776,7 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             },
             holderAdapterPosition = context.position,
             adapterOwner = context.adapterInstance,
-            isCurrent = {
-                currentAppleLyricsSongId == songId &&
-                    nativeOnlineTranslationStore.revision() == revision
-            },
+            isCurrent = bindingOwnerIsCurrent,
             liveMeaningEligible = {
                 AppleNativeTranslationHighlightPolicy.mayRunQueuedMeaningBind(
                     originallyEnabled = meaningEnabled,
@@ -783,6 +786,7 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
             },
         )
     }
+    if (!bindingOwnerIsCurrent()) return
     // The holder may bind before the flexbox has its measured line breaks.
     // Even when the first single-block reading was shown, re-check native
     // geometry after layout so wrapped Japanese receives per-row Hangul.

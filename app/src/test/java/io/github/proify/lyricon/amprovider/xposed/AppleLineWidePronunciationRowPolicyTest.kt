@@ -7,6 +7,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleLineWidePronunciationRowPolicyTest {
+    @Test fun staleBindCannotClearTheIncomingOwnersReading() {
+        val policy = AppleLineWidePronunciationRowPolicy
+        val stale = AppleLineWidePronunciationRowPolicy.BindAdmission.STALE
+        assertEquals(stale, policy.bindAdmission(ownerCurrent = false, paintCurrent = false))
+        assertEquals(stale, policy.bindAdmission(ownerCurrent = false, paintCurrent = true))
+        assertEquals(AppleLineWidePronunciationRowPolicy.BindAdmission.CLEAR,
+            policy.bindAdmission(ownerCurrent = true, paintCurrent = false))
+        assertEquals(AppleLineWidePronunciationRowPolicy.BindAdmission.BIND,
+            policy.bindAdmission(ownerCurrent = true, paintCurrent = true))
+    }
+
     @Test fun failedInlineOverlayRemainsDegradedForBoundedLayoutRecovery() {
         assertFalse(AppleLineWidePronunciationRowPolicy.completedReadingInstall(
             inlineRowsPlanned = true, inlineOverlayInstalled = false,

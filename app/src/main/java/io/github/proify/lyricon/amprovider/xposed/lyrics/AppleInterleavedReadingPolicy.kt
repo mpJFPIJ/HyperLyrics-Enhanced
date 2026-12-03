@@ -778,6 +778,95 @@ internal object AppleNativeSoftWrapReadingPolicy {
     }
 }
 
+/** Global phonetic ranges are retained when physical Flex rows contain
+ * independently wrapped native TextViews. Each inline group uses local
+ * Layout line indices; its final fragment is inserted after its real cell. */
+internal data class AppleMixedNativeWrapPlan(
+    val allRows: List<AppleInterleavedReadingRow>,
+    val terminalRows: List<AppleInterleavedReadingRow>,
+    val inlineRowsByCell: Map<Int, List<AppleInterleavedReadingRow>>,
+)
+
+internal object AppleMixedNativeWrapPolicy {
+    fun plan(
+        sourceText: String,
+        pronunciation: String,
+        cells: List<AppleVisualSourceCell>,
+        measuredLineRanges: Map<Int, List<IntRange>>,
+        spans: List<ApplePronunciationSourceToken>,
+    ): AppleMixedNativeWrapPlan? {
+        val physicalRows = AppleMeasuredFlexRowPolicy.rows(cells.map { it.top to it.bottom })
+            ?: return null
+        val wrapped = cells.indices.filter { cells[it].nativeLineCount > 1 }
+        if (wrapped.isEmpty() || measuredLineRanges.keys != wrapped.toSet()) return null
+        // Adding space to one of several horizontally sharing children
+        // cannot establish a common slot for the other children's ink.
+        val physicalCounts = physicalRows.toList().groupingBy { it }.eachCount()
+        if (wrapped.any { physicalCounts[physicalRows[it]] != 1 }) return null
+        val virtualCells = mutableListOf<AppleVisualSourceCell>()
+        val realCellByVirtual = mutableListOf<Int>()
+        val localLineByVirtual = mutableListOf<Int?>()
+        var virtualRow = -1
+        for (index in cells.indices) {
+            if (index == 0 || physicalRows[index] != physicalRows[index - 1]) virtualRow++
+            val cell = cells[index]
+            val ranges = measuredLineRanges[index]
+            if (ranges == null) {
+                if (cell.nativeLineCount != 1) return null
+                virtualCells += AppleVisualSourceCell(cell.text, virtualRow * 2, virtualRow * 2 + 1)
+                realCellByVirtual += index
+                localLineByVirtual += null
+                continue
+            }
+            if (ranges.size != cell.nativeLineCount) return null
+            var nextStart = 0
+            for ((line, range) in ranges.withIndex()) {
+                if (range.first != nextStart || range.isEmpty() ||
+                    range.last >= cell.text.length ||
+                    !isSourceCodePointBoundary(cell.text, range.first) ||
+                    !isSourceCodePointBoundary(cell.text, range.last + 1)
+                ) return null
+                nextStart = range.last + 1
+                if (line > 0) virtualRow++
+                virtualCells += AppleVisualSourceCell(
+                    cell.text.substring(range.first, nextStart),
+                    virtualRow * 2, virtualRow * 2 + 1,
+                )
+                realCellByVirtual += index
+                localLineByVirtual += line
+            }
+            if (nextStart != cell.text.length) return null
+        }
+        val allRows = AppleInterleavedReadingPolicy.plan(
+            sourceText, pronunciation, virtualCells, spans,
+        ) ?: return null
+        val terminal = mutableListOf<AppleInterleavedReadingRow>()
+        val inline = linkedMapOf<Int, MutableList<AppleInterleavedReadingRow>>()
+        for (row in allRows) {
+            val virtual = row.insertAfterSourceCell
+            val real = realCellByVirtual[virtual]
+            val line = localLineByVirtual[virtual]
+            if (line == null) {
+                terminal += row.copy(insertAfterSourceCell = real)
+            } else {
+                inline.getOrPut(real) { mutableListOf() } += row.copy(insertAfterSourceCell = line)
+                if (line == cells[real].nativeLineCount - 1)
+                    terminal += row.copy(insertAfterSourceCell = real)
+            }
+        }
+        // The existing painter reserves every internal slot. A silent or
+        // ambiguous internal line must not silently shift its local indices.
+        if (wrapped.any { cell ->
+                val group = inline[cell] ?: return@any true
+                group.size != cells[cell].nativeLineCount ||
+                    group.indices.any { group[it].insertAfterSourceCell != it }
+            } || terminal.isEmpty() ||
+            terminal.zipWithNext().any { (a, b) -> a.insertAfterSourceCell >= b.insertAfterSourceCell }
+        ) return null
+        return AppleMixedNativeWrapPlan(allRows, terminal, inline)
+    }
+}
+
 /** Project verified windows only where the entire sound is visible. */
 internal object AppleInterleavedReadingTimingPolicy {
     fun project(

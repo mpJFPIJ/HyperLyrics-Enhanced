@@ -1981,31 +1981,36 @@ internal class AppleLineWidePronunciationRow {
             )
         } else null
         val targetTextSize = AppleLineWidePronunciationRowPolicy.readingTextPx(sourceStyle.textSize)
-        // A flex cell can itself contain several TextView.Layout lines. Flex
-        // children cannot be injected BETWEEN those lines. Only for one exact
-        // native source TextView, use its REAL UTF-16 soft-line offsets to
-        // reserve an inline reading slot without cloning Japanese words or
-        // replacing Apple's native shader/click target.
-        val softWrapRows = if (!geometryPending && rows == null && root is ViewGroup &&
-            sourceChildren.size == 1 && sourceWords.size == 1 &&
-            wrappedSourceCellsIsolated &&
-            (sourceStyle.layout?.lineCount ?: 0) > 1 &&
-            sourceStyle.text.toString() == payload.sourceText
-        ) {
-            val nativeLayout = requireNotNull(sourceStyle.layout)
-            AppleNativeSoftWrapReadingPolicy.plan(
-                sourceText = payload.sourceText,
-                displayedText = sourceStyle.text.toString(),
-                pronunciation = text,
-                visualLineRanges = (0 until nativeLayout.lineCount).map { index ->
-                    nativeLayout.getLineStart(index) until nativeLayout.getLineEnd(index)
-                },
-                spans = payload.phoneticSpans,
-            )?.takeIf { verified ->
-                verified.size == nativeLayout.lineCount &&
-                    verified.indices.all { verified[it].insertAfterSourceCell == it }
+        // Expand measured internal lines only for isolated single-word
+        // Flex cells. Keep Apple-owned native source views and their clocks.
+        // One plan covers every physical row so no per-cell phonetic guess
+        // or duplicate reading range is introduced across cell boundaries.
+        val mixedWrap = if (!geometryPending && root is ViewGroup &&
+            rawCells != null && nativeDisplay == null && wrappedSourceCellsIsolated &&
+            sourceNativeLineCounts.any { it > 1 }
+        ) run {
+            val lineRanges = linkedMapOf<Int, List<IntRange>>()
+            for (index in sourceChildren.indices) {
+                if (sourceNativeLineCounts[index] <= 1) continue
+                val word = childWords[index].singleOrNull() ?: return@run null
+                val layout = word.layout ?: return@run null
+                if (word.text.toString() != rawCells[index] ||
+                    layout.text.toString() != rawCells[index]
+                ) return@run null
+                lineRanges[index] = (0 until layout.lineCount).map { line ->
+                    layout.getLineStart(line) until layout.getLineEnd(line)
+                }
             }
+            AppleMixedNativeWrapPolicy.plan(
+                payload.sourceText, text,
+                sourceChildren.mapIndexed { index, child ->
+                    AppleVisualSourceCell(
+                        rawCells[index], child.top, child.bottom, sourceNativeLineCounts[index],
+                    )
+                }, lineRanges, payload.phoneticSpans,
+            )
         } else null
+        val softWrapRows = mixedWrap?.allRows
         // Compute native TextView.Layout topology only inside the bounded
         // DEBUG recordLazy lambdas below. A successful Flex interleave can
         // still contain one internally wrapped source TextView with peers;
@@ -2085,9 +2090,7 @@ internal class AppleLineWidePronunciationRow {
                 }
         }
         val desiredRows = when {
-            softWrapRows != null -> listOf(
-                softWrapRows.last().copy(insertAfterSourceCell = insertionIndex - 1),
-            )
+            mixedWrap != null -> mixedWrap.terminalRows
             rows != null -> rows
             else -> listOf(AppleInterleavedReadingRow(
                 insertAfterSourceCell = insertionIndex - 1,
@@ -2246,6 +2249,7 @@ internal class AppleLineWidePronunciationRow {
         val canReuse = existing.size == desiredRows.size &&
             existing.zip(desiredRows).all { (view, row) ->
                 val previous = sourceChildren[row.insertAfterSourceCell]
+                val inlineRows = mixedWrap?.inlineRowsByCell?.get(row.insertAfterSourceCell)
                 view.boundPayload == payload && view.sourceCellAbove === previous &&
                     !view.staleWrapSnapshot &&
                     view.readingStart == row.readingStart &&
@@ -2255,12 +2259,12 @@ internal class AppleLineWidePronunciationRow {
                     anchor.indexOfChild(view) == anchor.indexOfChild(previous) + 1 &&
                     view.layoutParams?.width ==
                         AppleLineWidePronunciationRowPolicy.fullWidth(nativeMeasureKey.contentWidth) &&
-                    view.inlineVisualRows == softWrapRows &&
-                    (softWrapRows == null || view.inlineWrapOverlay != null) &&
+                    view.inlineVisualRows == inlineRows &&
+                    (inlineRows == null || view.inlineWrapOverlay != null) &&
                     view.sourceMeasureKey?.sourceTypefaceIdentities ==
                         nativeMeasureKey.sourceTypefaceIdentities &&
                     kotlin.math.abs(view.targetReadingTextPx - targetTextSize) < 0.8f &&
-                    (softWrapRows == null || view.inlineWrapOverlay?.resumeIfCompatible(
+                    (inlineRows == null || view.inlineWrapOverlay?.resumeIfCompatible(
                         currentHolder = root as? ViewGroup,
                         readingAttached = view.isAttachedToWindow,
                         ownerCurrent = true,
@@ -2304,18 +2308,29 @@ internal class AppleLineWidePronunciationRow {
             return false
         }
         clear(root)
-        val softWrapOverlay = softWrapRows?.let { verified ->
-            runCatching {
-                AppleNativeSoftWrapReadingOverlay(
-                    root as ViewGroup, sourceStyle, targetTextSize, text, verified, timedVariants,
-                    occurrenceWindows,
+        val inlineOverlays = linkedMapOf<Int, AppleNativeSoftWrapReadingOverlay>()
+        val inlineInstalled = mixedWrap != null && runCatching {
+            for ((cell, verified) in mixedWrap.inlineRowsByCell) {
+                val overlay = AppleNativeSoftWrapReadingOverlay(
+                    root as ViewGroup, childWords[cell].single(), targetTextSize,
+                    text, verified, timedVariants, occurrenceWindows,
                 )
-            }.getOrNull()?.takeIf { it.install() }
+                // Register before install so rollback also covers a failed
+                // current install, not just earlier successful groups.
+                inlineOverlays[cell] = overlay
+                check(ownerCurrent() && overlay.install())
+            }
+            check(ownerCurrent())
+        }.isSuccess
+        if (!inlineInstalled) {
+            inlineOverlays.values.forEach { it.clear() }
+            inlineOverlays.clear()
         }
-        // Installation can fail on an unfamiliar host. Fall back to the full
-        // reading rather than leaving the earlier Hangul line fragments blank.
-        val visibleSoftRows = softWrapRows.takeIf { softWrapOverlay != null }
-        val committedRows = if (softWrapRows != null && visibleSoftRows == null) listOf(
+        if (!ownerCurrent()) return false
+        // All inline groups are committed together, or none are. On failure
+        // prefer an already verified coarse Flex plan over a whole block.
+        val visibleSoftRows = softWrapRows.takeIf { inlineInstalled }
+        val committedRows = if (mixedWrap != null && !inlineInstalled) rows ?: listOf(
             AppleInterleavedReadingRow(
                 insertAfterSourceCell = insertionIndex - 1,
                 text = text,
@@ -2325,7 +2340,11 @@ internal class AppleLineWidePronunciationRow {
         ) else desiredRows
         val insertedReadings = mutableListOf<ReadingView>()
         val insertionResult = runCatching { committedRows.forEach { row ->
+            check(ownerCurrent())
             val precedingNativeCell = sourceChildren[row.insertAfterSourceCell]
+            val inlineOverlay = inlineOverlays[row.insertAfterSourceCell]
+            val inlineRows = mixedWrap?.inlineRowsByCell?.get(row.insertAfterSourceCell)
+                .takeIf { inlineOverlay != null }
             val reading = ReadingView(anchor.context).apply {
                 this.playbackPositionMs = playbackPositionMs
                 this.timelineAdvancing = timelineAdvancing
@@ -2346,7 +2365,7 @@ internal class AppleLineWidePronunciationRow {
                 this.measuredSourceWidth = anchor.width
                 this.sourceMeasureKey = nativeMeasureKey
                 this.targetReadingTextPx = targetTextSize
-                this.inlineVisualRows = visibleSoftRows
+                this.inlineVisualRows = inlineRows
                 bindPaintRoot(root)
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, targetTextSize)
                 // Any syllable with no verified native timing stays visibly dim.
@@ -2379,7 +2398,7 @@ internal class AppleLineWidePronunciationRow {
                     row = row,
                     verifiedCrossRow = visibleSoftRows != null || rows != null,
                 ), occurrenceWindows, pulseVariants =
-                    if (visibleSoftRows != null) timedVariants else null)
+                    if (inlineOverlay != null) timedVariants else null)
                 inheritSeekRecovery(seekDeadline)
             }
             // Source rows remain unmodified and in their original order.
@@ -2393,12 +2412,12 @@ internal class AppleLineWidePronunciationRow {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ),
             )
-            if (visibleSoftRows != null) {
-                reading.inlineWrapOverlay = softWrapOverlay
+            if (inlineOverlay != null) {
+                reading.inlineWrapOverlay = inlineOverlay
                 // Read the *live* ReadingView callback. An identical chorus
                 // rebound to a new holder generation updates that callback
                 // without constructing another native soft-wrap painter.
-                softWrapOverlay?.bindOwner { reading.nativeSourcePaintCurrent() }
+                inlineOverlay.bindOwner { reading.nativeSourcePaintCurrent() }
             }
             readingViews.add(reading)
             insertedReadings += reading
@@ -2406,8 +2425,12 @@ internal class AppleLineWidePronunciationRow {
         if (insertionResult.isFailure) {
             // A partially inserted reading must not leave an outer drawable
             // or modified native TextView spacing behind on an unknown host.
-            softWrapOverlay?.clear()
-            runCatching { clear(root) }
+            inlineOverlays.values.forEach { it.clear() }
+            if (ownerCurrent()) runCatching { clear(root) }
+            else insertedReadings.forEach { reading ->
+                if (reading.parent === anchor) runCatching { anchor.removeView(reading) }
+                readingViews.remove(reading)
+            }
             AppleLyricUiRuntimeProbe.record(
                 "linewide_bind_rollback",
                 "error=${insertionResult.exceptionOrNull()?.javaClass?.simpleName ?: "unknown"}",
@@ -2415,6 +2438,7 @@ internal class AppleLineWidePronunciationRow {
             )
             return false
         }
+        if (!ownerCurrent()) return false
         if (visibleSoftRows != null) AppleLyricUiRuntimeProbe.record(
             "linewide_internal_wrap_interleaved",
             "sourceCells=${sourceChildren.size} visualRows=${visibleSoftRows.size} " +

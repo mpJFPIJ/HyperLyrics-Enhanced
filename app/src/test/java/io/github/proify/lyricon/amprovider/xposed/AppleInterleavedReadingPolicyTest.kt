@@ -18,6 +18,38 @@ class AppleInterleavedReadingPolicyTest {
         ApplePronunciationSourceToken(9, 13, "시니소", "死にそう"),
     )
 
+    @Test fun isolatedWrappedCellsShareOneVerifiedGlobalReadingPlan() {
+        val cells = listOf(
+            AppleVisualSourceCell("あい", 0, 80, 2),
+            AppleVisualSourceCell("う", 90, 125),
+            AppleVisualSourceCell("えお", 135, 215, 2),
+        )
+        val plan = requireNotNull(AppleMixedNativeWrapPolicy.plan(
+            "あいうえお", "아이우에오", cells,
+            mapOf(0 to listOf(0..0, 1..1), 2 to listOf(0..0, 1..1)),
+            emptyList(),
+        ))
+        assertEquals(listOf("아", "이", "우", "에", "오"), plan.allRows.map { it.text })
+        assertEquals(listOf(0, 1, 2), plan.terminalRows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("이", "우", "오"), plan.terminalRows.map { it.text })
+        assertEquals(listOf("아", "이"), plan.inlineRowsByCell.getValue(0).map { it.text })
+        assertEquals(listOf("에", "오"), plan.inlineRowsByCell.getValue(2).map { it.text })
+        assertEquals(3, plan.inlineRowsByCell.getValue(2).first().readingStart)
+        assertNull(AppleMixedNativeWrapPolicy.plan(
+            "あいうえお", "아이우에오",
+            cells.mapIndexed { index, cell -> if (index == 1) cell.copy(top = 10, bottom = 45) else cell },
+            mapOf(0 to listOf(0..0, 1..1), 2 to listOf(0..0, 1..1)), emptyList(),
+        ))
+        assertNull(AppleMixedNativeWrapPolicy.plan(
+            "あいうえお", "아이우에오", cells,
+            mapOf(0 to listOf(0..0, 1..1)), emptyList(),
+        ))
+        assertNull(AppleMixedNativeWrapPolicy.plan(
+            "あいうえお", "아이우에오", cells,
+            mapOf(0 to listOf(0..0, 0..1), 2 to listOf(0..0, 1..1)), emptyList(),
+        ))
+    }
+
     @Test fun uniqueKanaSubstringCannotAuthenticateMissingSourcePhoneticOwnership() {
         // D review: a globally unique Hangul syllable is not evidence that
         // the matching literal Kana owns it. In 問う歌, the selected 우 is

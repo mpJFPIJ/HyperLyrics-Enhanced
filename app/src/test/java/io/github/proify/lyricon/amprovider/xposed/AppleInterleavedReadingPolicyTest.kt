@@ -220,6 +220,40 @@ class AppleInterleavedReadingPolicyTest {
         ))
     }
 
+    @Test fun silentSourceSeparatorsDoNotUnpinTerminalOrAdjacentAnchors() {
+        val terminal = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "野 の！", "노 노",
+            listOf(
+                AppleVisualSourceCell("野", 0, 40),
+                AppleVisualSourceCell("の！", 52, 92),
+            ),
+            listOf(ApplePronunciationSourceToken(2, 3, "노", "の")),
+        ))
+        assertEquals(listOf("노", "노"), terminal.map { it.text })
+        val adjacent = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            "愛の に恋", "아이노니니코이",
+            listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+                AppleVisualSourceCell("に", 104, 144),
+                AppleVisualSourceCell("恋", 156, 196),
+            ),
+            listOf(
+                ApplePronunciationSourceToken(1, 2, "노", "の"),
+                ApplePronunciationSourceToken(3, 4, "니", "に"),
+            ),
+        ))
+        assertEquals(listOf("아이", "노", "니", "니코이"), adjacent.map { it.text })
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            "愛の恋", "아이노노코이",
+            listOf(
+                AppleVisualSourceCell("愛", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+                AppleVisualSourceCell("恋", 104, 144),
+            ), listOf(ApplePronunciationSourceToken(1, 2, "노", "の")),
+        ))
+    }
+
     @Test fun adjacentSourceAnchorsKeepOneCombinedSoundPlacementDespiteRepeatedSuffix() {
         // の/に are contiguous raw-source tokens. Once の owns its unique 노,
         // に MUST own the immediately following 니, even though 恋 can also

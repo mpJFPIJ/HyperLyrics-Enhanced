@@ -339,23 +339,33 @@ internal object AppleInterleavedReadingPolicy {
         sourceAnchors: List<ApplePronunciationSourceToken>,
         anchorSounds: List<String>,
         sourceLength: Int,
+        sourceLetters: List<Int>,
     ): List<Int>? {
         if (anchorSounds.isEmpty() || sourceAnchors.size != anchorSounds.size ||
-            anchorSounds.any(String::isEmpty)
+            anchorSounds.any(String::isEmpty) || sourceAnchors.any {
+                it.sourceStart < 0 || it.sourceEnd <= it.sourceStart || it.sourceEnd > sourceLength
+            } || sourceAnchors.zipWithNext().any { (a, b) -> a.sourceEnd > b.sourceStart }
         ) return null
+        // Only offsets counted as phonetic content by the existing source
+        // policy can license an intervening sound. Punctuation and spacing
+        // do not break an otherwise contiguous verified anchor group.
+        fun hasSourceSound(start: Int, end: Int): Boolean =
+            sourceLetters.any { it >= start && it < end }
         val groups = mutableListOf<IntRange>()
         var groupStart = 0
         for (index in 1 until sourceAnchors.size) {
-            if (sourceAnchors[index].sourceStart == sourceAnchors[index - 1].sourceEnd)
-                continue
+            if (!hasSourceSound(
+                    sourceAnchors[index - 1].sourceEnd, sourceAnchors[index].sourceStart,
+                )
+            ) continue
             groups += (groupStart until index)
             groupStart = index
         }
         groups += (groupStart until sourceAnchors.size)
         val sounds = groups.map { group -> group.joinToString("") { anchorSounds[it] } }
         val earliest = IntArray(groups.size)
-        val leadingSourceAnchor = sourceAnchors.first().sourceStart == 0
-        val trailingSourceAnchor = sourceAnchors.last().sourceEnd == sourceLength
+        val leadingSourceAnchor = !hasSourceSound(0, sourceAnchors.first().sourceStart)
+        val trailingSourceAnchor = !hasSourceSound(sourceAnchors.last().sourceEnd, sourceLength)
         var cursor = 0
         for (index in groups.indices) {
             val sound = sounds[index]
@@ -419,7 +429,7 @@ internal object AppleInterleavedReadingPolicy {
         val sourceLetters = sourceLetterOffsets(sourceText)
         val anchorSounds = spans.map { it.hangul.filter(Char::isLetterOrDigit) }
         val anchorStarts = uniqueOrderedAnchorOffsets(
-            fullSound, spans, anchorSounds, sourceText.length,
+            fullSound, spans, anchorSounds, sourceText.length, sourceLetters,
         ) ?: return null
 
         var sourceCursor = 0

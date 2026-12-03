@@ -12,6 +12,36 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class ApplePlaybackClockEventGateTest {
+    @Test fun olderReadCannotPublishAfterLaterReadInTheSamePlaybackGeneration() {
+        val gate = ApplePlaybackClockEventGate()
+        val old = gate.readTicket()
+        val newer = gate.readTicket()
+        val events = mutableListOf<Long>()
+        assertTrue(gate.publishIfCurrent(newer, { true }) { events += 150L })
+        assertFalse(gate.publishIfCurrent(old, { true }) { events += 100L })
+        assertNull(gate.readIfCurrent(old, { true }) { 100L })
+        assertEquals(150L, gate.readIfCurrent(newer, { true }) { 150L })
+        assertFalse(gate.publishIfCurrent(newer, { true }) { events += 151L })
+        assertEquals(listOf(150L), events)
+        val latest = gate.readTicket()
+        assertTrue(gate.publishIfCurrent(latest, { true }) { events += 200L })
+        assertEquals(listOf(150L, 200L), events)
+    }
+
+    @Test fun readOwnerCanBeRevokedInsideTheNativeIdentityCheck() {
+        val gate = ApplePlaybackClockEventGate()
+        val ticket = gate.readTicket()
+        assertFalse(gate.publishIfCurrent(ticket, {
+            gate.acceptSeek { }
+            true
+        }) { error("outgoing read published") })
+        val later = gate.readTicket()
+        assertNull(gate.readIfCurrent(later, { true }) {
+            gate.invalidate()
+            123L
+        })
+    }
+
     @Test fun synchronousPlayerGetterMustDiscardValueFromBeforeAnAcceptedSeek() {
         val gate = ApplePlaybackClockEventGate()
         val ticket = gate.readTicket()

@@ -16,18 +16,28 @@ internal class ApplePlaybackClockEventGate {
     private val lock = Any()
     private var generation = 0L
     private var sequence = 0L
+    private var readOrder = 0L
+    private var lastPublishedReadOrder = 0L
 
-    fun readTicket(): Long = synchronized(lock) { generation }
+    internal data class ReadTicket(val generation: Long, val order: Long)
+
+    fun readTicket(): ReadTicket = synchronized(lock) {
+        ReadTicket(generation, ++readOrder)
+    }
+
+    private fun isCurrent(ticket: ReadTicket): Boolean =
+        ticket.generation == generation && ticket.order >= lastPublishedReadOrder
 
     /** A synchronous UI getter must obey the same seek/player generation as
      * coroutine publications. Run only a bounded, side-effect-free selection
      * under the gate; the potentially slow native getter runs outside it. */
     fun <T> readIfCurrent(
-        ticket: Long,
+        ticket: ReadTicket,
         stillCurrent: () -> Boolean,
         select: () -> T,
     ): T? = synchronized(lock) {
-        if (ticket != generation || !stillCurrent()) null else select()
+        if (!isCurrent(ticket) || !stillCurrent() || !isCurrent(ticket)) null
+        else select().takeIf { isCurrent(ticket) }
     }
 
     fun invalidate() {
@@ -45,11 +55,17 @@ internal class ApplePlaybackClockEventGate {
     }
 
     fun publishIfCurrent(
-        ticket: Long,
+        ticket: ReadTicket,
         stillCurrent: () -> Boolean,
         publish: (sequence: Long) -> Unit,
     ): Boolean = synchronized(lock) {
-        if (ticket != generation || !stillCurrent()) return@synchronized false
+        // A read that began earlier must not rewind a newer committed
+        // sample even when no seek or player replacement occurred. Recheck
+        // after stillCurrent in case a host callback reentered the gate.
+        if (!isCurrent(ticket) || !stillCurrent() || !isCurrent(ticket) ||
+            ticket.order <= lastPublishedReadOrder
+        ) return@synchronized false
+        lastPublishedReadOrder = ticket.order
         publish(++sequence)
         true
     }

@@ -269,6 +269,39 @@ class AppleLyricsSupplementStateOwnersTest {
         ))
     }
 
+    @Test fun `unscoped changed timing cannot inherit a proven reading row`() {
+        val state = AppleLyricsPronunciationState()
+        val holder = Any()
+        val adapter = Any()
+        val first = AppleLineWidePronunciationPayload(
+            songId = "song", lineKey = "same", sourceText = "愛",
+            pronunciation = "아이", revision = 9L,
+            lineBeginMs = 1_000L, lineEndMs = 2_000L,
+            timedWords = listOf(AppleTimedSourceWord("愛", 1_000L, 1_500L)),
+        )
+        val changed = first.copy(
+            timedWords = listOf(AppleTimedSourceWord("愛", 1_100L, 1_900L)),
+        )
+        state.rememberLineWide(first, holder, adapter, 12)
+        state.rememberLineWide(changed, null)
+        assertSame(first, state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        assertNull(state.lineWideForHolder(
+            Any(), "song", "愛", 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        // A weaker observation on the same holder cannot overwrite its proof.
+        state.rememberLineWide(changed, holder)
+        assertNull(state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+        state.beginHolderBinding(holder)
+        state.rememberLineWide(changed, holder, adapter, 12)
+        assertSame(changed, state.lineWideForHolder(
+            holder, "song", null, 9L, adapterOwner = adapter, adapterPosition = 12,
+        ))
+    }
+
     @Test
     fun `lyric object context is addressed by identity`() {
         class Line {

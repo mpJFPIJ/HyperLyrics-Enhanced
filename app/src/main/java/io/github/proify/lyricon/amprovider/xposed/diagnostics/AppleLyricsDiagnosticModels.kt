@@ -28,7 +28,13 @@ internal data class AppleLyricsBindingDiagnosticContext(
     val adapterInstance: Any? = null,
     /** Translation/source revision captured on entry to this native holder bind. */
     val presentationRevision: Long = -1L,
-)
+) {
+    /** Legacy/unavailable fields are not evidence of a mismatch. A known
+     * song or revision from an outgoing bind must never be relabelled. */
+    fun contradictsPresentation(currentSongId: String?, currentRevision: Long): Boolean =
+        (songId != null && songId != currentSongId) ||
+            (presentationRevision >= 0L && presentationRevision != currentRevision)
+}
 
 /** Two- and three-parameter native bind methods often call each other. */
 internal object AppleLyricsBindingPassPolicy {

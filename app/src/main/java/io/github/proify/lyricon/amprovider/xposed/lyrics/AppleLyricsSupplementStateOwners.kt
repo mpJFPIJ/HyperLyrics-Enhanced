@@ -152,10 +152,13 @@ internal class AppleLyricsPronunciationState {
         synchronized(lineWideBySource) {
             holder?.let {
                 val previous = lineWideByHolder[it]
-                val retainedScope = previous?.scope?.takeIf {
-                    scope.isUnscoped && previous.payload == payload
-                } ?: scope
-                lineWideByHolder[it] = LineWideEntry(payload, retainedScope)
+                // An observation without row proof cannot replace a
+                // proven holder's payload and inherit its row identity.
+                if (scope.isUnscoped && previous != null && !previous.scope.isUnscoped) {
+                    if (previous.payload != payload) lineWideByHolder.remove(it)
+                } else {
+                    lineWideByHolder[it] = LineWideEntry(payload, scope)
+                }
             }
             if (lineWideSongId != payload.songId || lineWideRevision != payload.revision) {
                 lineWideBySource.clear()
@@ -179,7 +182,12 @@ internal class AppleLyricsPronunciationState {
                     previous.rawSourceKey != raw ||
                     previous.lineKey != payload.lineKey ||
                     previous.lineBeginMs != payload.lineBeginMs ||
-                    previous.lineEndMs != payload.lineEndMs)
+                    previous.lineEndMs != payload.lineEndMs ||
+                    // An unscoped refresh may not lend a changed word map or
+                    // reading plan to the previous adapter row.
+                    (previousEntry?.scope?.isUnscoped == false && scope.isUnscoped &&
+                        previous.copy(repeatTimings = emptyList()) !=
+                            payload.copy(repeatTimings = emptyList())))
             ) {
                 lineWideBySource.remove(source)
                 displayKeyByRawSource.remove(previous.rawSourceKey)

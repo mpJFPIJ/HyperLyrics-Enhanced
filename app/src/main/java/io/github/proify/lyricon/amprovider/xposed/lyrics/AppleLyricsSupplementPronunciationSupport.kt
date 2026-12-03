@@ -387,12 +387,15 @@ private fun AppleLyricsSupplementHooks.lineWideApplePronunciationPayload(
     )
 }
 
-/** Cache the full reading before Apple renders its native word cells. */
+/** Revoke only a reading belonging to the current native presentation. */
 private fun AppleLyricsSupplementHooks.forgetLineWideApplePronunciation(originalText: String?) {
     val binding = diagnostics.currentBindingContext()
+    val songId = currentAppleLyricsSongId
+    val revision = nativeOnlineTranslationStore.revision()
+    if (binding?.contradictsPresentation(songId, revision) == true) return
     pronunciationState.forgetLineWide(
-        currentAppleLyricsSongId, originalText, binding?.holder,
-        revision = nativeOnlineTranslationStore.revision(),
+        songId, originalText, binding?.holder,
+        revision = revision,
         adapterOwner = binding?.adapterInstance,
         adapterPosition = binding?.position,
     )
@@ -411,6 +414,10 @@ private fun AppleLyricsSupplementHooks.rememberLineWideApplePronunciation(
         originalText, pronunciation, begin, end, timedWords, phoneticSpans, rawWords,
     ) ?: return
     val binding = diagnostics.currentBindingContext()
+    if (currentAppleLyricsSongId != payload.songId ||
+        nativeOnlineTranslationStore.revision() != payload.revision ||
+        binding?.contradictsPresentation(payload.songId, payload.revision) == true
+    ) return
     pronunciationState.rememberLineWide(
         payload, binding?.holder, binding?.adapterInstance, binding?.position,
     )
@@ -658,11 +665,16 @@ internal fun AppleLyricsSupplementHooks.bindLineWidePronunciation(
     retry: Int = 0,
 ) {
     val songId = currentAppleLyricsSongId
+    val revision = nativeOnlineTranslationStore.revision()
+    if (context.contradictsPresentation(songId, revision)) return
+    val bindingGeneration = root?.let { lineWideBindingGeneration[it] }
     val observedCells = runCatching {
         lineWidePronunciationRow.visibleNativeCellTexts(root).orEmpty()
     }.getOrDefault(emptyList())
-    val revision = nativeOnlineTranslationStore.revision()
-    val bindingGeneration = root?.let { lineWideBindingGeneration[it] }
+    if (currentAppleLyricsSongId != songId ||
+        nativeOnlineTranslationStore.revision() != revision ||
+        (root != null && lineWideBindingGeneration[root] != bindingGeneration)
+    ) return
     val bindingIsCurrent = {
         currentAppleLyricsSongId == songId &&
             nativeOnlineTranslationStore.revision() == revision &&
@@ -998,6 +1010,15 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
             return@installResultOverrideHook original
         }
         val line = chain.thisObject ?: return@installResultOverrideHook original
+        val observedSongId = currentAppleLyricsSongId
+        val observedRevision = nativeOnlineTranslationStore.revision()
+        val observedBinding = diagnostics.currentBindingContext()
+        fun getterIsCurrent(): Boolean =
+            currentAppleLyricsSongId == observedSongId &&
+                nativeOnlineTranslationStore.revision() == observedRevision &&
+                diagnostics.currentBindingContext() === observedBinding &&
+                observedBinding?.contradictsPresentation(observedSongId, observedRevision) != true
+        if (!getterIsCurrent()) return@installResultOverrideHook original
         if (!requestedAppleLyricsRowVisibility().pronunciation ||
             shouldHideMandarinPronunciation(lyricObject = line) ||
             (!onlineFallback && !showNativeApplePronunciation())
@@ -1101,6 +1122,9 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
             hasValidOfficialPronunciation = hasCompatibleOfficialWords,
             hasOnlinePronunciation = mainTimingPronunciation != null,
         )
+        // Reflected host getters can reenter a new presentation. Never
+        // publish or revoke the previous presentation's computed reading.
+        if (!getterIsCurrent()) return@installResultOverrideHook original
         // A background-vocal getter may run during the foreground holder bind.
         // Only the foreground track registers or promotes a line-wide reading.
         if (onlineFallback && wordTrack != ApplePronunciationWordTrack.MAIN_LINE_TIMING) {
@@ -1226,6 +1250,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     nativeWords = nativeTexts,
                     alignedWords = safeWordReadings,
                 )
+                if (!getterIsCurrent()) return@installResultOverrideHook original
                 if (presentation == ApplePronunciationPresentationMode.HIDDEN) {
                     // The old-cache pronunciation can contain an unattached
                     // Hangul jamo. Do not route it to the Latin word splitter
@@ -1235,6 +1260,8 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                     emptyApplePronunciationWords(original, mainWords) ?: original
                 } else if (presentation == ApplePronunciationPresentationMode.LINE_WIDE) {
                     if (onlineFallback) {
+                        val nativeTimings = nativeMainWordTimings(mainWords)
+                        if (!getterIsCurrent()) return@installResultOverrideHook original
                         rememberLineWideApplePronunciation(
                             originalText = originalText,
                             pronunciation = pronunciation,
@@ -1244,7 +1271,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                             // Missing native word clocks remain explicit gaps.
                             // A separately supplied line clock must not become
                             // a fake word covering the entire source string.
-                            timedWords = nativeMainWordTimings(mainWords),
+                            timedWords = nativeTimings,
                             phoneticSpans = sourceSpans.orEmpty().map { span ->
                                 ApplePronunciationSourceToken(
                                     sourceStart = span.start,
@@ -1255,6 +1282,7 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                             },
                         )
                     }
+                    if (!getterIsCurrent()) return@installResultOverrideHook original
                     reportApplePronunciationRuntimeDiagnostic(
                         stage = "safe_line_reading_registered",
                         details = "words=${nativeTexts.size},readingChars=${pronunciation.length}," +

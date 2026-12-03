@@ -141,6 +141,19 @@ internal data class AppleNativeGradientMaskProbeShape(
     val boundSourceLayoutsReady: Boolean = false,
 )
 
+/** The posted mask observation must still refer to the geometry that
+ * queued it. This does not prove that shader state or pixels were identical
+ * at draw time; never label a posted mask snapshot as same-frame evidence. */
+internal data class AppleNativeMaskCaptureGeometry(
+    val owners: List<Any>,
+    val geometry: List<Int>,
+) {
+    fun matches(other: AppleNativeMaskCaptureGeometry?): Boolean =
+        other != null && owners.size == other.owners.size &&
+            owners.indices.all { owners[it] === other.owners[it] } &&
+            geometry == other.geometry
+}
+
 internal class AppleNativeGradientMaskProbeGate {
     private var previousShape: AppleNativeGradientMaskProbeShape? = null
     private var submitted = false

@@ -8,6 +8,22 @@ import org.junit.Test
 import java.io.File
 
 class AppleUiProbeSamplingPolicyTest {
+    @Test fun postedMaskCaptureRequiresTheSameOwnersAndMeasuredGeometry() {
+        val first = Any()
+        val second = Any()
+        val sameValueDifferentIdentity = String(charArrayOf('a'))
+        val originalValue = String(charArrayOf('a'))
+        val drawn = AppleNativeMaskCaptureGeometry(listOf(first, second), listOf(10, 20, 30))
+        assertTrue(drawn.matches(AppleNativeMaskCaptureGeometry(
+            listOf(first, second), listOf(10, 20, 30))))
+        assertFalse(drawn.matches(null))
+        assertFalse(drawn.matches(drawn.copy(geometry = listOf(10, 21, 30))))
+        assertFalse(drawn.matches(drawn.copy(owners = listOf(second, first))))
+        assertFalse(drawn.matches(drawn.copy(owners = listOf(first, second, Any()))))
+        assertFalse(AppleNativeMaskCaptureGeometry(listOf(originalValue), emptyList()).matches(
+            AppleNativeMaskCaptureGeometry(listOf(sameValueDifferentIdentity), emptyList())))
+    }
+
     @Test fun oneMaskCaptureIdOverridesDivergedPerStageOrdinals() {
         // If one earlier E-stage threw, stage ordinals can desynchronize.
         // A shared posted-callback capture number prevents a false offline join.

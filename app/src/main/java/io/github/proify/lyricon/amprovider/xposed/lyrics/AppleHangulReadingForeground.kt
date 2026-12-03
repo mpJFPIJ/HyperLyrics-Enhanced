@@ -888,6 +888,38 @@ internal class AppleHangulReadingForeground(
      * at most once per class/owner, without invoking
      * rendering methods or collecting lyric text.
      * This is diagnostic evidence, not a claim that the mask caused clipping. */
+    private fun maskCaptureGeometry(flex: ViewGroup): AppleNativeMaskCaptureGeometry? {
+        if (holderRoot.isLayoutRequested || flex.isLayoutRequested ||
+            reading.isLayoutRequested || flex.width <= 0 || flex.height <= 0
+        ) return null
+        val owners = mutableListOf<Any>(holderRoot, flex, reading)
+        val geometry = mutableListOf(
+            holderRoot.width, holderRoot.height, holderRoot.scrollX, holderRoot.scrollY,
+            flex.width, flex.height, flex.scrollX, flex.scrollY, flex.childCount,
+        )
+        for (index in 0 until flex.childCount) {
+            val child = flex.getChildAt(index) ?: return null
+            if (child.isLayoutRequested || child.width <= 0 || child.height <= 0) return null
+            owners += child
+            geometry += listOf(child.left, child.top, child.right, child.bottom, child.visibility)
+        }
+        for (word in nativeSourceWords + reading) {
+            val layout = word.layout ?: return null
+            if (word.isLayoutRequested || layout.lineCount <= 0) return null
+            owners += word
+            // Exact Layout identity and line boundaries: a rebuilt layout
+            // with equal dimensions must not be attributed to the old draw.
+            owners += layout
+            geometry += listOf(word.width, word.height, word.totalPaddingTop,
+                word.compoundPaddingLeft, word.compoundPaddingRight, layout.lineCount)
+            for (line in 0 until layout.lineCount) {
+                geometry += listOf(layout.getLineStart(line), layout.getLineEnd(line),
+                    layout.getLineBaseline(line))
+            }
+        }
+        return AppleNativeMaskCaptureGeometry(owners, geometry)
+    }
+
     private fun sampleNativeGradientMaskAfterDraw() {
         // Release builds cannot emit this probe (logger and rootless IPC
         // are both DEBUG-only). Avoid hierarchy and line-count walks on
@@ -900,6 +932,8 @@ internal class AppleHangulReadingForeground(
         // owner while an earlier posted snapshot is still pending.
         if (gradientProbeGate.isQueued || ordinaryGate.isQueued) return
         val flex = reading.parent as? ViewGroup ?: return
+        if (flex.isLayoutRequested || holderRoot.isLayoutRequested || reading.isLayoutRequested)
+            return
         if (generateSequence(flex.javaClass as Class<*>) { it.superclass }
                 .none { it.name ==
                     "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout" }
@@ -942,6 +976,11 @@ internal class AppleHangulReadingForeground(
         val otherGate = if (ordinary) gradientProbeGate else ordinaryGate
         otherGate.noteNonTargetShape(shape)
         if (!targetGate.shouldInspect(shape)) return
+        val drawnGeometry = runCatching { maskCaptureGeometry(flex) }.getOrNull()
+        if (drawnGeometry == null) {
+            targetGate.markAborted()
+            return
+        }
         targetGate.markQueued()
         val posted = holderRoot.post {
             if (!ownership.isCurrent() || !holderRoot.isAttachedToWindow ||
@@ -968,7 +1007,8 @@ internal class AppleHangulReadingForeground(
                 nativeSourceMaxLines = postSourceShape.maxLines,
                 allSourceLayoutsReady = postSourceShape.allLayoutsReady,
             )
-            if (postTargetClass != targetClass) {
+            val postedGeometry = runCatching { maskCaptureGeometry(flex) }.getOrNull()
+            if (postTargetClass != targetClass || !drawnGeometry.matches(postedGeometry)) {
                 targetGate.markAborted()
                 return@post
             }

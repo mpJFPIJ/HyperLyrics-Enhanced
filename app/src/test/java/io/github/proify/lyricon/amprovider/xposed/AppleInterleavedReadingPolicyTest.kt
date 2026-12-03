@@ -197,6 +197,29 @@ class AppleInterleavedReadingPolicyTest {
         assertEquals(listOf("노", "노"), rows.map { it.text })
     }
 
+    @Test fun trailingSourceAnchorStaysPinnedWhenItsSoundRepeatsInUnknownHanPrefix() {
+        val source = "野の"
+        val reading = "노노"
+        val anchor = listOf(ApplePronunciationSourceToken(1, 2, "노", "の"))
+        assertEquals(true, AppleInterleavedReadingPolicy.hasPotentialRowProjection(
+            source, reading, anchor,
+        ))
+        val rows = requireNotNull(AppleInterleavedReadingPolicy.plan(
+            source, reading, listOf(
+                AppleVisualSourceCell("野", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+            ), anchor,
+        ))
+        assertEquals(listOf(0, 1), rows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("노", "노"), rows.map { it.text })
+        assertNull(AppleInterleavedReadingPolicy.plan(
+            source, "노", listOf(
+                AppleVisualSourceCell("野", 0, 40),
+                AppleVisualSourceCell("の", 52, 92),
+            ), anchor,
+        ))
+    }
+
     @Test fun adjacentSourceAnchorsKeepOneCombinedSoundPlacementDespiteRepeatedSuffix() {
         // の/に are contiguous raw-source tokens. Once の owns its unique 노,
         // に MUST own the immediately following 니, even though 恋 can also
@@ -297,8 +320,9 @@ class AppleInterleavedReadingPolicyTest {
     }
 
     @Test fun partialAnchorsNeverSplitTwoUnknownRowsOrAnUnverifiedKanaGap() {
-        // The residual interval crosses two source Flex rows. It cannot be
-        // divided into word clocks, character ratios or guessed Japanese rows.
+        // A residual may cross two measured Flex rows only when the
+        // literal kana independently proves the boundary. This is visual
+        // ownership, not a newly inferred word clock.
         val twoRows = listOf(
             AppleVisualSourceCell("愛", 0, 40),
             AppleVisualSourceCell("し", 52, 92),
@@ -309,10 +333,12 @@ class AppleInterleavedReadingPolicyTest {
                 ApplePronunciationSourceToken(2, 3, "테", "て"),
             ),
         ))
-        assertNull(AppleInterleavedReadingPolicy.plan(
+        val provenRows = requireNotNull(AppleInterleavedReadingPolicy.plan(
             "愛して", "아이시테", twoRows,
             listOf(ApplePronunciationSourceToken(2, 3, "테", "て")),
         ))
+        assertEquals(listOf(0, 1, 2), provenRows.map { it.insertAfterSourceCell })
+        assertEquals(listOf("아이", "시", "테"), provenRows.map { it.text })
         // Each unknown Han is independently confined to one measured row;
         // the verified の token separates their sounds without guessing a
         // per-word clock. This is now a valid multi-gap recovery.
@@ -546,16 +572,21 @@ class AppleInterleavedReadingPolicyTest {
         }
     }
 
-    @Test fun singleNativeTextViewAllowsOnlyOnePhysicallyMeasuredPartialGapLine() {
+    @Test fun singleNativeTextViewAllowsOnlyProvenPartialGapBoundaries() {
         val anchor = listOf(ApplePronunciationSourceToken(2, 3, "테", "て"))
         val rows = requireNotNull(AppleNativeSoftWrapReadingPolicy.plan(
             "愛して", "愛して", "아이시테",
             listOf(0 until 2, 2 until 3), anchor,
         ))
         assertEquals(listOf("아이시", "테"), rows.map { it.text })
-        assertNull(AppleNativeSoftWrapReadingPolicy.plan(
+        val split = requireNotNull(AppleNativeSoftWrapReadingPolicy.plan(
             "愛して", "愛して", "아이시테",
             listOf(0 until 1, 1 until 2, 2 until 3), anchor,
+        ))
+        assertEquals(listOf("아이", "시", "테"), split.map { it.text })
+        assertNull(AppleNativeSoftWrapReadingPolicy.plan(
+            "愛恋て", "愛恋て",
+            "아이코이테", listOf(0 until 1, 1 until 2, 2 until 3), anchor,
         ))
     }
 

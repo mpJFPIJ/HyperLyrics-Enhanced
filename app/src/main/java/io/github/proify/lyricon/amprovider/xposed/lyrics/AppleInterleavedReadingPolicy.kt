@@ -338,6 +338,7 @@ internal object AppleInterleavedReadingPolicy {
         fullSound: String,
         sourceAnchors: List<ApplePronunciationSourceToken>,
         anchorSounds: List<String>,
+        sourceLength: Int,
     ): List<Int>? {
         if (anchorSounds.isEmpty() || sourceAnchors.size != anchorSounds.size ||
             anchorSounds.any(String::isEmpty)
@@ -354,12 +355,22 @@ internal object AppleInterleavedReadingPolicy {
         val sounds = groups.map { group -> group.joinToString("") { anchorSounds[it] } }
         val earliest = IntArray(groups.size)
         val leadingSourceAnchor = sourceAnchors.first().sourceStart == 0
+        val trailingSourceAnchor = sourceAnchors.last().sourceEnd == sourceLength
         var cursor = 0
         for (index in groups.indices) {
             val sound = sounds[index]
-            val start = if (index == 0 && leadingSourceAnchor) 0
-                else fullSound.indexOf(sound, cursor)
-            if (!fullSound.startsWith(sound, start)) return null
+            // An anchor touching the actual end of the source must end
+            // the selected reading. A repeated syllable inside a preceding
+            // Han gap cannot move that final, already verified sound.
+            val start = when {
+                index == 0 && leadingSourceAnchor -> 0
+                index == groups.lastIndex && trailingSourceAnchor -> fullSound.length - sound.length
+                else -> fullSound.indexOf(sound, cursor)
+            }
+            if (start < cursor || !fullSound.startsWith(sound, start) ||
+                (index == groups.lastIndex && trailingSourceAnchor &&
+                    start + sound.length != fullSound.length)
+            ) return null
             earliest[index] = start
             cursor = start + sound.length
         }
@@ -385,13 +396,14 @@ internal object AppleInterleavedReadingPolicy {
     /** Partial provider/dictionary anchors can locate otherwise unreadable
      * Kanji gaps by subtraction from the selected complete Hangul line.
      * Each gap must be separately bounded by unique, verified sound anchors
-     * and must occupy just one measured source row. A recovered gap never
+     * and must either occupy one measured source row or admit an exact
+     * phonetic partition at the measured boundaries. A recovered gap never
      * gains fabricated per-word clocks.
      *
      * Multiple unknown Kanji fragments *inside one gap*, genuinely ambiguous
-     * repeated sound anchors, mismatched literal Kana or a gap crossing
-     * visual rows remain unsplittable. Anchors must name raw source
-     * substrings, not just offsets. */
+     * repeated interior sound anchors, mismatched literal Kana or a gap
+     * crossing rows without a verified partition remain unsplittable.
+     * Anchors must name raw source substrings, not just offsets. */
     private fun recoverIsolatedHanGaps(
         sourceText: String,
         pronunciation: String,
@@ -406,8 +418,9 @@ internal object AppleInterleavedReadingPolicy {
         if (fullSound.isEmpty()) return null
         val sourceLetters = sourceLetterOffsets(sourceText)
         val anchorSounds = spans.map { it.hangul.filter(Char::isLetterOrDigit) }
-        val anchorStarts = uniqueOrderedAnchorOffsets(fullSound, spans, anchorSounds)
-            ?: return null
+        val anchorStarts = uniqueOrderedAnchorOffsets(
+            fullSound, spans, anchorSounds, sourceText.length,
+        ) ?: return null
 
         var sourceCursor = 0
         var soundCursor = 0
@@ -461,11 +474,17 @@ internal object AppleInterleavedReadingPolicy {
             if (!hasHan || VerifiedJapaneseFragmentReading.split(pieces, sound) == null)
                 return false
             if (sourceRow != null) {
-                var gapRow = -1
-                for (index in offsets) {
-                    val row = sourceRow[index]
-                    if (row < 0 || gapRow >= 0 && row != gapRow) return false
-                    gapRow = row
+                val rows = offsets.map { sourceRow[it] }
+                if (rows.any { it < 0 } || rows.zipWithNext().any { (a, b) -> a > b })
+                    return false
+                val byRow = offsets.groupBy { sourceRow[it] }
+                if (byRow.size > 1) {
+                    // The same conservative proof used for complete tokens
+                    // must establish every measured boundary. Two unknown
+                    // Han rows still cannot be divided. Do not create a
+                    // timed-word anchor from this visual-only recovery.
+                    if (resolveCrossRowSounds(sourceText, byRow.values.toList(), sound) == null)
+                        return false
                 }
             }
             completed += ApplePronunciationSourceToken(sourceCursor, sourceEnd, sound, fragment)

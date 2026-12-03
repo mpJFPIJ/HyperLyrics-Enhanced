@@ -326,11 +326,29 @@ internal class AppleLyricsBlurHooks(
             blurEnabled = appleLyricsBlurMode() != AppleLyricsBlurPolicy.OFF,
         )
         val pending = state.pendingOverlapFocusPoll
+        if (delay == null) {
+            pending?.let(recyclerView::removeCallbacks)
+            state.pendingOverlapFocusPoll = null
+            state.pendingOverlapFocusDeadlineMs = Long.MAX_VALUE
+            return
+        }
+        val deadline = SystemClock.uptimeMillis() + delay
+        if (AppleLyricsOverlapFocusPollPolicy.shouldKeepQueuedDeadline(
+                pending != null, state.pendingOverlapFocusDeadlineMs, deadline,
+            )
+        ) return
         pending?.let(recyclerView::removeCallbacks)
-        if (delay == null) return
-        val runnable = pending ?: createAppleLyricsOverlapFocusPoll(recyclerView)
-            .also { state.pendingOverlapFocusPoll = it }
-        recyclerView.postDelayed(runnable, delay)
+        // New callback identity also rejects a cancelled callback that was
+        // already dequeued. Do not reuse a Runnable across deadline changes.
+        val runnable = createAppleLyricsOverlapFocusPoll(recyclerView)
+        state.pendingOverlapFocusPoll = runnable
+        state.pendingOverlapFocusDeadlineMs = deadline
+        if (!recyclerView.postDelayed(runnable, delay)) {
+            if (state.pendingOverlapFocusPoll === runnable) {
+                state.pendingOverlapFocusPoll = null
+                state.pendingOverlapFocusDeadlineMs = Long.MAX_VALUE
+            }
+        }
     }
 
     private fun createAppleLyricsOverlapFocusPoll(recyclerView: View): Runnable {
@@ -341,12 +359,20 @@ internal class AppleLyricsBlurHooks(
                 val state = blurState.withExistingRuntimeState(view) { current ->
                     current.takeIf { it.pendingOverlapFocusPoll === this }
                 } ?: return
-                if (!view.isAttachedToWindow) return
+                // Consume this exact ticket before reading the host. A
+                // reentrant layout may schedule another earlier observation.
+                state.pendingOverlapFocusPoll = null
+                state.pendingOverlapFocusDeadlineMs = Long.MAX_VALUE
+                if (!view.isAttachedToWindow || state.suspendedForScroll) return
                 val adapter = appleRecyclerAdapter(view) ?: return
                 val songId = currentSongId()
                 val revision = currentRevision()
                 val active = appleLyricsNativeActiveAdapterPositionsOrNull(adapter)
                 val now = SystemClock.elapsedRealtime()
+                if (blurState.runtimeStateOrNull(view) !== state ||
+                    state.suspendedForScroll || appleRecyclerAdapter(view) !== adapter ||
+                    currentSongId() != songId || currentRevision() != revision
+                ) return
                 val activeChanged = AppleLyricsScrollIntentPolicy.observeNativeActive(
                     state, adapter, songId, revision, active, now,
                 )
@@ -371,7 +397,8 @@ internal class AppleLyricsBlurHooks(
                     // blur only at verified focus transitions, not each poll.
                     scheduleAppleLyricsBlur(view)
                 }
-                updateAppleLyricsOverlapFocusPoll(view, state, active)
+                if (blurState.runtimeStateOrNull(view) === state)
+                    updateAppleLyricsOverlapFocusPoll(view, state, active)
             }
         }
     }
@@ -395,6 +422,11 @@ internal class AppleLyricsBlurHooks(
             val previouslyBrowsing = state.suspendedForScroll
             val clear = AppleLyricsScrollIntentPolicy.recordMovement(state, scrollState)
             beganUserBrowse = !previouslyBrowsing && state.suspendedForScroll
+            if (state.suspendedForScroll) {
+                state.pendingOverlapFocusPoll?.let(recyclerViewAsView::removeCallbacks)
+                state.pendingOverlapFocusPoll = null
+                state.pendingOverlapFocusDeadlineMs = Long.MAX_VALUE
+            }
             clear
         }
         if (beganUserBrowse && BuildConfig.DEBUG) {

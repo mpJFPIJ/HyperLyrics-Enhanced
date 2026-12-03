@@ -7,6 +7,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleLyricsScrollIntentPolicyTest {
+    @Test fun repeatedLayoutCannotStarveAnAlreadyQueuedOverlapClockPoll() {
+        val policy = AppleLyricsOverlapFocusPollPolicy
+        assertFalse(policy.shouldKeepQueuedDeadline(false, Long.MAX_VALUE, 96L))
+        assertTrue(policy.shouldKeepQueuedDeadline(true, 96L, 96L))
+        for (now in 1L..95L) {
+            assertTrue(policy.shouldKeepQueuedDeadline(true, 96L, now + 96L))
+        }
+        assertFalse(policy.shouldKeepQueuedDeadline(true, 1_000L, 196L))
+        assertTrue(policy.shouldKeepQueuedDeadline(true, 96L, 1_000L))
+    }
+
     @Test fun overlapClockFocusKeepsItsOwnObserverEvenWhenVisualBlurIsDisabled() {
         val overlap = setOf(10, 11)
         // Blur OFF is purely a paint option: it must not determine whether a

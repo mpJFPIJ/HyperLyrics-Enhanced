@@ -37,6 +37,7 @@ internal data class AppleLyricsBlurRuntimeState(
     var pendingApplyBlur: Runnable? = null,
     /** Independent of visual blur; monitors a stable multi-row native clock overlap. */
     var pendingOverlapFocusPoll: Runnable? = null,
+    var pendingOverlapFocusDeadlineMs: Long = Long.MAX_VALUE,
     var lastDiagnosticSignature: String? = null,
     var blurMode: Int? = null,
     var currentBlurRadius: Float = 0f,
@@ -215,6 +216,12 @@ internal object AppleLyricsFollowRecheckPolicy {
 /** Clock overlap can advance with no new active-set, layout, or scroll callback.
  * Visual blur is deliberately irrelevant to follow observation. */
 internal object AppleLyricsOverlapFocusPollPolicy {
+    /** Repeated blur/layout events must not move an already queued sample
+     * into the future. A new, earlier deadline may replace it. */
+    fun shouldKeepQueuedDeadline(
+        queued: Boolean, queuedDeadlineMs: Long, requestedDeadlineMs: Long,
+    ): Boolean = queued && queuedDeadlineMs <= requestedDeadlineMs
+
     fun needsVisualRefresh(
         blurEnabled: Boolean, nativeActiveChanged: Boolean, focusChanged: Boolean,
     ): Boolean = blurEnabled && (nativeActiveChanged || focusChanged)

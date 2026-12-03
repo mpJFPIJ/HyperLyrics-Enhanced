@@ -8,6 +8,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppleNativeTranslationHighlightPolicyTest {
+    @Test fun outgoingPulseCleanupCannotRetireAReplacement() {
+        val policy = AppleNativeTranslationHighlightPolicy
+        assertTrue(policy.mayCompletePulseCleanup(true, false))
+        assertFalse(policy.mayCompletePulseCleanup(true, true))
+        assertFalse(policy.mayCompletePulseCleanup(false, false))
+        assertFalse(policy.mayCompletePulseCleanup(false, true))
+    }
+
     @Test fun completeOverlappingNativeWordClockCanCorrectMeaningFocusWithoutChangingIdentity() {
         val policy = AppleNativeTranslationHighlightPolicy
         val words = listOf(

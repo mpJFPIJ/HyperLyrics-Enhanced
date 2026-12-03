@@ -229,12 +229,6 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                             displayedSourceText = displayedNativeSource,
                             nativeFocusWindow = nativeFocusWindow,
                         )
-                        if (nativeFocusWindow != null) AppleLyricUiRuntimeProbe.record(
-                            "meaning_verified_word_window",
-                            "rawDurationMs=${lineEnd - lineBegin} " +
-                                "wordDurationMs=${nativeFocusWindow.endMs - nativeFocusWindow.beginMs}",
-                            null,
-                        )
                     }
                 }
                 if (BuildConfig.DEBUG) {

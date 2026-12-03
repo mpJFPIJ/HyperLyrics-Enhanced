@@ -477,6 +477,13 @@ internal object AppleNativeTranslationHighlightPolicy {
     fun nativeFragmentHidden(nativeAlpha: Float): Boolean =
         nativeAlpha.isFinite() && nativeAlpha <= 0f
 
+    /** Removing an outgoing pulse can invoke native setters and another
+     * holder bind synchronously. Only acknowledge its cleanup if the same
+     * generation still owns the root and no replacement was registered. */
+    fun mayCompletePulseCleanup(
+        generationCurrent: Boolean, replacementRegistered: Boolean,
+    ): Boolean = generationCurrent && !replacementRegistered
+
     /** Keep one foreground painter through active/inactive color changes. */
     fun paintOwners(lineActive: Boolean, foregroundReady: Boolean): AppleTranslationPaintOwners {
         return AppleTranslationPaintOwners(
@@ -1306,21 +1313,24 @@ internal class AppleNativeTranslationHighlight(
         root ?: return false
         if (!isCurrent()) return false
         if (!enabled) stopWatching(root)
-        // Keep an identical live row's foreground across repeated native
-        // onBind callbacks. Restoring its old text and alpha on every bind
-        // caused a one-frame white flash at the translation boundary.
-        fun stopOldPulse(force: Boolean = false) {
-            if (retry == 0 || force) {
-                pulses.remove(root)?.get()?.stop()
-                bindingLifecycle[root]?.painterStopped()
-            }
-        }
         // A direct native getter may reach bind before the holder-start hook.
         // Register even that initial generation so its first valid painter
         // has an observable owner rather than failing the draw gate forever.
         val generation = bindingGenerations.getOrPut(root) { 0L }
         fun ownsBind(): Boolean = bindingGenerations[root] == generation &&
             runCatching { isCurrent() }.getOrDefault(false)
+        // Keep an identical live row's foreground across repeated native
+        // onBind callbacks. An outgoing cleanup must not clear an incoming
+        // pulse's lifecycle or its late-layout observer.
+        fun stopOldPulse(force: Boolean = false) {
+            if ((retry == 0 || force) && ownsBind()) {
+                pulses.remove(root)?.get()?.stop()
+                if (AppleNativeTranslationHighlightPolicy.mayCompletePulseCleanup(
+                        ownsBind(), pulseAt(root) != null,
+                    )
+                ) bindingLifecycle[root]?.painterStopped()
+            }
+        }
         // No callback stored under a weak holder key may close over the root
         // or holder. The getter wake and layout watcher can share this safe
         // rebound path while using different (initial/late) retry levels.
@@ -1431,6 +1441,7 @@ internal class AppleNativeTranslationHighlight(
                     root,
                 )
                 stopOldPulse(force = true)
+                if (!ownsBind()) return false
                 if (enabled && holder != null && !currentSongId.isNullOrBlank() &&
                     adapterOwner != null && holderAdapterPosition != null &&
                     holderAdapterPosition >= 0
@@ -1465,7 +1476,7 @@ internal class AppleNativeTranslationHighlight(
         }
         if (!enabled || ctx.songId != currentSongId || ctx.revision != revision) {
             stopOldPulse(force = true)
-            stopWatching(root)
+            if (ownsBind()) stopWatching(root)
             return false
         }
         val old = pulseAt(root)
@@ -1480,6 +1491,7 @@ internal class AppleNativeTranslationHighlight(
                         ?: old.ctx.sourceText),
             ))
         ) stopOldPulse(force = true)
+        if (!ownsBind()) return false
 
         // Opaque/empty word views are not contradictory proof. However, when
         // actual readable Japanese cells disagree with a context (even a
@@ -1606,7 +1618,10 @@ internal class AppleNativeTranslationHighlight(
             return true
         }
         pulses.remove(root)?.get()?.stop()
-        if (!ownsBind()) return false
+        if (!AppleNativeTranslationHighlightPolicy.mayCompletePulseCleanup(
+                ownsBind(), pulseAt(root) != null,
+            )
+        ) return false
         lifecycle.painterStopped()
         AppleLyricUiRuntimeProbe.record(
             "translation_cells_bound",
@@ -1614,6 +1629,7 @@ internal class AppleNativeTranslationHighlight(
                 "lineDurationMs=${ctx.endMs - ctx.beginMs} attempt=${retry + 1}",
             root,
         )
+        if (!ownsBind()) return false
         val pulse = Pulse(
             root, ctx, holderAdapterPosition, adapterOwner,
             translationView, playbackPositionMs,
@@ -1729,7 +1745,10 @@ internal class AppleNativeTranslationHighlight(
             }
             val nativeActive = if (AppleTranslationRecyclerOwnerPolicy.isNativeRecyclerView(owner))
                 nativeActivePositions(owner) else null
-            val positionMs = songRows.firstOrNull()?.currentPlaybackPosition()
+            // Revoked painters remain useful as negative ownership evidence,
+            // but should not supply the shared player's position.
+            val positionMs = songRows.firstOrNull { it.hasVerifiedPaintOwnership() }
+                ?.let { runCatching { it.currentPlaybackPosition() }.getOrNull() }
             val candidateRows = songRows.map { pulse ->
                 AppleTranslationFocusCandidate(
                     pulse.adapterPosition, pulse.ctx.focusBeginMs, pulse.ctx.focusEndMs,
@@ -1779,9 +1798,11 @@ internal class AppleNativeTranslationHighlight(
                     )
                 }
             }
-            rows.forEach { pulse ->
-                pulse.render(selected != null && songRows.getOrNull(selected) === pulse)
-            }
+            // Retire the previously lit meaning before lighting its
+            // successor; all updates still share the same sampled clock.
+            val winner = selected?.let(songRows::getOrNull)
+            rows.forEach { pulse -> if (pulse !== winner) pulse.render(false) }
+            winner?.render(true)
         }
         return attached.any { it.root.isShown }
     }
@@ -2043,19 +2064,21 @@ internal class AppleNativeTranslationHighlight(
                 // boundary previously caused a visible one-frame flash.
                 val nativeColor = if (active) Color.WHITE else inactiveColor
                 val foregroundReady = attachForeground(nativeColor)
+                if (!ownsCurrentPaint()) return
                 val owners = AppleNativeTranslationHighlightPolicy.paintOwners(
                     lineActive = active, foregroundReady = foregroundReady,
                 )
                 var nativeAlphaReclaims = 0
                 // Avoid a fresh filtered list on every 100-ms shared pulse.
                 originals.forEach { saved ->
-                    if (!stillControls(saved)) return@forEach
+                    if (!ownsCurrentPaint() || !stillControls(saved)) return@forEach
                     val view = saved.view
                     // The native host can repaint its word gradient after we
                     // set the text color. Keep it hidden while the stable
                     // outer foreground paints white (active) or grey (other).
                     if (view.currentTextColor != nativeColor)
                         view.setTextColor(nativeColor)
+                    if (!ownsCurrentPaint() || !stillControls(saved)) return@forEach
                     val nativeAlpha = if (owners.nativeVisible) 1f else 0f
                     if (saved.hiddenByPulse && owners.foregroundVisible &&
                         view.alpha > 0.01f
